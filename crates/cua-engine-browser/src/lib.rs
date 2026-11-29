@@ -10,11 +10,17 @@
 
 mod agent;
 mod cdp;
+mod telemetry;
 
 pub use agent::{
-    parse_browser_action, run_task, BrowserAction, BrowserOutcome, BrowserReport, BrowserRunOptions,
+    parse_browser_action, run_task, BrowserAction, BrowserOutcome, BrowserReport,
+    BrowserRunOptions, BrowserTokenUsage,
 };
 pub use cdp::{
-    launch, BrowserSession, LaunchOptions, OccluderInfo, PointerMover, ScrollVisibilityResult,
-    TabInfo,
+    launch, BrowserSession, BrowserTransport, LaunchOptions, OccluderInfo, PointerMover,
+    ScrollVisibilityResult, TabInfo,
+};
+pub use telemetry::{
+    parse_devtools_active_port_contents, validate_browser_url, AxCandidate, ConsoleEntry,
+    NetworkEntry, BLOCKER_AT_JS, VISIBLE_JS,
 };

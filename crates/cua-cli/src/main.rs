@@ -159,6 +159,18 @@ enum Command {
         /// Never implied by --yes.
         #[arg(long)]
         allow_high: bool,
+        /// Attach to an existing Chromium debugger (`http://...`, `ws://...`, or `DevToolsActivePort` path).
+        #[arg(long)]
+        cdp_url: Option<String>,
+        /// Reuse a persistent `--user-data-dir` Chrome/Edge profile directory (`--disable-sync`).
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+        /// Connect via a Steel-compatible HTTP session API (`POST /v1/sessions`).
+        #[arg(long)]
+        steel_api: Option<String>,
+        /// Permit `file://`, `data:`, or `chrome://` URLs (`false` by default).
+        #[arg(long)]
+        allow_unsafe_schemes: bool,
     },
     /// Plan a task across browser/code/vision engines and execute the steps.
     Orchestrate {
@@ -406,7 +418,18 @@ fn main() -> Result<()> {
             start_url,
             yes,
             allow_high,
+            cdp_url,
+            profile_dir,
+            steel_api,
+            allow_unsafe_schemes,
         } => {
+            let transport = cua_engine_browser::BrowserTransport::from_options(
+                None,
+                profile_dir,
+                cdp_url,
+                steel_api,
+                None,
+            )?;
             let runtime = tokio::runtime::Runtime::new()?;
             let report = runtime.block_on(cua_engine_browser::run_task(
                 cua_engine_browser::BrowserRunOptions {
@@ -428,6 +451,9 @@ fn main() -> Result<()> {
                     approver: None,
                     timeout: None,
                     cancel: None,
+                    transport,
+                    target_query: None,
+                    allow_unsafe_schemes,
                 },
             ))?;
             if !report.outcome.is_success() {

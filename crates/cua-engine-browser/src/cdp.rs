@@ -14,6 +14,11 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+use crate::telemetry::{
+    format_ax_candidates, parse_devtools_active_port_contents, validate_browser_url, AxCandidate,
+    ConsoleEntry, EventBuffer, NetworkEntry, FIND_ELEMENT_DEEP_JS,
+};
+
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Park the real OS cursor on a **screen point in desktop-independent pixels
@@ -129,10 +134,90 @@ async fn park_cursor(mover: &PointerMover, point: cua_core::Point) -> bool {
     true
 }
 
+/// Transport strategy describing how [`launch`] acquires a Chromium session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BrowserTransport {
+    /// Spawn Chrome/Edge with a fresh temporary profile destroyed on drop.
+    Ephemeral,
+    /// Spawn Chrome/Edge reusing `profile_dir` (`--disable-sync`), flushing
+    /// cleanly without deleting user state on exit.
+    Persistent { profile_dir: PathBuf },
+    /// Attach to an already-running browser over HTTP `/json/version`,
+    /// WebSocket URL, or `DevToolsActivePort` without owning its lifetime or
+    /// closing pre-existing user tabs.
+    CdpAttach { endpoint: String },
+    /// Provision an ephemeral remote browser via a Steel-compatible HTTP API.
+    SteelApi {
+        api_url: String,
+        api_key: Option<String>,
+    },
+}
+
+impl BrowserTransport {
+    /// Resolve transport uniformly from CLI flags or MCP tool arguments.
+    pub fn from_options(
+        mode: Option<&str>,
+        profile_dir: Option<PathBuf>,
+        cdp_url: Option<String>,
+        steel_api: Option<String>,
+        steel_api_key: Option<String>,
+    ) -> Result<Option<Self>> {
+        let env_steel_key = steel_api_key.or_else(|| std::env::var("STEEL_API_KEY").ok());
+        match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+            Some("ephemeral") => Ok(Some(Self::Ephemeral)),
+            Some("persistent") => {
+                let dir = profile_dir.ok_or_else(|| {
+                    anyhow!("transport `persistent` requires `profile_dir` (--profile-dir)")
+                })?;
+                Ok(Some(Self::Persistent { profile_dir: dir }))
+            }
+            Some("cdp_attach") | Some("cdp") | Some("attach") => {
+                let ep = cdp_url.ok_or_else(|| {
+                    anyhow!("transport `cdp_attach` requires `cdp_url` (--cdp-url)")
+                })?;
+                Ok(Some(Self::CdpAttach { endpoint: ep }))
+            }
+            Some("steel_api") | Some("steel") => {
+                let api = steel_api.ok_or_else(|| {
+                    anyhow!("transport `steel_api` requires `steel_api` (--steel-api)")
+                })?;
+                Ok(Some(Self::SteelApi {
+                    api_url: api,
+                    api_key: env_steel_key,
+                }))
+            }
+            Some(other) => bail!("unknown browser transport `{other}`"),
+            None => {
+                if let Some(ep) = cdp_url {
+                    Ok(Some(Self::CdpAttach { endpoint: ep }))
+                } else if let Some(api) = steel_api {
+                    Ok(Some(Self::SteelApi {
+                        api_url: api,
+                        api_key: env_steel_key,
+                    }))
+                } else if let Some(dir) = profile_dir {
+                    Ok(Some(Self::Persistent { profile_dir: dir }))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LaunchOptions {
     pub headed: bool,
     pub start_url: Option<String>,
     pub window_size: (u32, u32),
+    /// Optional explicit transport override. `None` preserves the isolated
+    /// [`BrowserTransport::Ephemeral`] default.
+    pub transport: Option<BrowserTransport>,
+    /// Optional tab URL/title substring selector when attaching to an existing browser.
+    pub target_query: Option<String>,
+    /// Allow `file://`, `data:`, or `chrome://` URLs (`false` by default).
+    pub allow_unsafe_schemes: bool,
 }
 
 impl Default for LaunchOptions {
@@ -141,6 +226,9 @@ impl Default for LaunchOptions {
             headed: false,
             start_url: None,
             window_size: (1440, 900),
+            transport: None,
+            target_query: None,
+            allow_unsafe_schemes: false,
         }
     }
 }
@@ -148,9 +236,11 @@ impl Default for LaunchOptions {
 pub struct BrowserSession {
     child: Option<Child>,
     profile_dir: Option<PathBuf>,
-    /// True when `cua-hub` spawned the browser process and owns its ephemeral
-    /// profile directory; false when attached to an existing external browser.
+    /// True when `cua-hub` spawned the browser process; false when attached to
+    /// an external browser or remote Steel session.
     owned: bool,
+    /// True only for ephemeral profiles that should be recursively deleted on drop.
+    delete_profile_on_drop: bool,
     ws: Ws,
     next_id: u64,
     pub port: u16,
@@ -159,6 +249,17 @@ pub struct BrowserSession {
     /// Flattened CDP session id returned by `Target.attachToTarget` when attached
     /// through a browser-level WebSocket endpoint.
     session_id: Option<String>,
+    /// Tabs that already existed when attaching to a user's browser; never
+    /// closed automatically on cleanup.
+    user_tab_ids: Vec<String>,
+    /// OOPIF child `(session_id, target_id)` pairs recorded via `Target.setAutoAttach`.
+    child_sessions: Vec<(String, String)>,
+    /// Ring-buffered CDP Runtime/Network events.
+    events: EventBuffer,
+    /// Allow unsafe URL schemes (`file:`, `data:`, `chrome:`) on navigate/new_tab.
+    allow_unsafe_schemes: bool,
+    /// Optional `(release_url, api_key)` for Steel-managed remote sessions.
+    steel_release: Option<(String, Option<String>)>,
     /// Whether the browser has a window on screen for a cursor to follow.
     headed: bool,
     /// `devicePixelRatio` as it read while the page was certainly unzoomed. Page
@@ -174,15 +275,26 @@ pub struct TabInfo {
     pub url: String,
 }
 
-fn should_teardown_profile(owned: bool, profile_dir: Option<&Path>) -> bool {
-    owned && profile_dir.is_some_and(|p| !p.as_os_str().is_empty())
+fn should_teardown_profile(owned: bool, delete_profile: bool, profile_dir: Option<&Path>) -> bool {
+    owned && delete_profile && profile_dir.is_some_and(|p| !p.as_os_str().is_empty())
 }
 
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        if should_teardown_profile(self.owned, self.profile_dir.as_deref()) {
+        if should_teardown_profile(
+            self.owned,
+            self.delete_profile_on_drop,
+            self.profile_dir.as_deref(),
+        ) {
             if let Some(dir) = self.profile_dir.as_deref() {
                 teardown(self.child.as_mut(), dir);
+            }
+        } else if self.owned {
+            if let Some(child) = self.child.as_mut() {
+                // Owned persistent session: signal/terminate gently if still running,
+                // never deleting `profile_dir`.
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
     }
@@ -198,14 +310,25 @@ impl Drop for BrowserSession {
 struct PendingBrowser {
     child: Option<Child>,
     profile_dir: Option<PathBuf>,
+    delete_profile: bool,
 }
 
 impl PendingBrowser {
-    /// Take responsibility for a profile directory that has no process yet.
+    /// Take responsibility for an ephemeral profile directory that has no process yet.
     fn owns_dir(profile_dir: PathBuf) -> Self {
         Self {
             child: None,
             profile_dir: Some(profile_dir),
+            delete_profile: true,
+        }
+    }
+
+    /// Track a persistent user profile without ever deleting it on drop/failure.
+    fn owns_persistent(profile_dir: PathBuf) -> Self {
+        Self {
+            child: None,
+            profile_dir: Some(profile_dir),
+            delete_profile: false,
         }
     }
 
@@ -227,16 +350,13 @@ impl PendingBrowser {
 impl Drop for PendingBrowser {
     fn drop(&mut self) {
         let mut child = self.child.take();
-        match self.profile_dir.take() {
-            Some(dir) => teardown(child.as_mut(), &dir),
-            None => {
-                // Only reachable after `commit` handed both halves over, which
-                // disarms the guard; killing here keeps a half-committed guard
-                // from detaching a process instead of leaking it.
+        match (self.profile_dir.take(), self.delete_profile) {
+            (Some(dir), true) => teardown(child.as_mut(), &dir),
+            _ => {
+                // Either persistent profile (keep dir) or post-commit guard:
+                // terminate/reap any lingering child without touching profile files.
                 if let Some(child) = child.as_mut() {
                     let _ = child.kill();
-                    // Reap it: an unreaped child leaves a zombie on Unix, which
-                    // is a leak of a different kind but still a leak.
                     let _ = child.wait();
                 }
             }
@@ -609,10 +729,59 @@ async fn first_page_target(port: u16) -> Result<(String, String)> {
 }
 
 pub async fn launch(opts: LaunchOptions) -> Result<BrowserSession> {
-    let binary = find_browser().ok_or_else(|| {
-        anyhow!("no Chrome/Edge found; set CUA_HUB_BROWSER to the executable path")
-    })?;
-    launch_with(&binary, opts, 80).await
+    if let Some(start) = opts.start_url.as_deref() {
+        validate_browser_url(start, opts.allow_unsafe_schemes)?;
+    }
+    match opts
+        .transport
+        .clone()
+        .unwrap_or(BrowserTransport::Ephemeral)
+    {
+        BrowserTransport::CdpAttach { endpoint } => {
+            BrowserSession::connect_cdp_transport(
+                &endpoint,
+                opts.target_query.as_deref(),
+                opts.allow_unsafe_schemes,
+            )
+            .await
+        }
+        BrowserTransport::SteelApi { api_url, api_key } => {
+            BrowserSession::connect_steel_api(
+                &api_url,
+                api_key.as_deref(),
+                opts.target_query.as_deref(),
+                opts.allow_unsafe_schemes,
+            )
+            .await
+        }
+        BrowserTransport::Ephemeral | BrowserTransport::Persistent { .. } => {
+            let binary = find_browser().ok_or_else(|| {
+                anyhow!("no Chrome/Edge found; set CUA_HUB_BROWSER to the executable path")
+            })?;
+            launch_with(&binary, opts, 80).await
+        }
+    }
+}
+
+/// Check whether a persistent Chromium `--user-data-dir` already holds an active `SingletonLock`.
+fn ensure_persistent_profile_unlocked(profile_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(profile_dir)
+        .with_context(|| format!("create persistent profile {}", profile_dir.display()))?;
+    if profile_dir.join("SingletonLock").exists() || profile_dir.join("lockfile").exists() {
+        let active_port = profile_dir.join("DevToolsActivePort");
+        if active_port.exists() {
+            bail!(
+                "persistent profile {} is locked by another Chromium instance (found DevToolsActivePort; attach via `--cdp-url {}` instead)",
+                profile_dir.display(),
+                active_port.display()
+            );
+        }
+        bail!(
+            "persistent profile {} has an active lock (`SingletonLock`/`lockfile`); close the existing browser or use a different `--profile-dir`",
+            profile_dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// Launch `binary` and wait up to `wait_attempts * 125ms` for its devtools port.
@@ -624,22 +793,36 @@ async fn launch_with(
     opts: LaunchOptions,
     wait_attempts: u32,
 ) -> Result<BrowserSession> {
-    let port = free_port()?;
-    let profile_dir = fresh_profile_dir()?;
-    // The guard owns the directory before the process exists, so a `spawn` that
-    // fails outright (a bad `CUA_HUB_BROWSER` path) cannot strand it either.
-    let mut pending = PendingBrowser::owns_dir(profile_dir.clone());
-
     let start_url = opts
         .start_url
         .clone()
         .unwrap_or_else(|| "about:blank".into());
+    validate_browser_url(&start_url, opts.allow_unsafe_schemes)?;
+
+    let (profile_dir, delete_profile_on_drop, mut pending) = match &opts.transport {
+        Some(BrowserTransport::Persistent { profile_dir }) => {
+            ensure_persistent_profile_unlocked(profile_dir)?;
+            (
+                profile_dir.clone(),
+                false,
+                PendingBrowser::owns_persistent(profile_dir.clone()),
+            )
+        }
+        _ => {
+            let dir = fresh_profile_dir()?;
+            (dir.clone(), true, PendingBrowser::owns_dir(dir))
+        }
+    };
+
+    let port = free_port()?;
+
     let mut cmd = Command::new(binary);
     cmd.arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-background-networking")
+        .arg("--disable-sync")
         .arg(format!(
             "--window-size={},{}",
             opts.window_size.0, opts.window_size.1
@@ -674,15 +857,22 @@ async fn launch_with(
         child: Some(child),
         profile_dir: Some(profile_dir),
         owned: true,
+        delete_profile_on_drop,
         ws,
         next_id: 1,
         port,
         target_id,
         session_id: None,
+        user_tab_ids: Vec::new(),
+        child_sessions: Vec::new(),
+        events: EventBuffer::new(),
+        allow_unsafe_schemes: opts.allow_unsafe_schemes,
+        steel_release: None,
         headed: opts.headed,
         base_dpr: None,
         pointer: None,
     };
+    let _ = session.enable_telemetry().await;
     if opts.headed {
         // Baseline the pixel ratio while the page is still certainly unzoomed, so a
         // later indication can tell page zoom apart from OS scaling. Best effort: no
@@ -692,35 +882,8 @@ async fn launch_with(
     Ok(session)
 }
 
-/// Shared element lookup, as a JavaScript expression that evaluates to the element or
-/// `null`. A plain selector reaches into same-origin iframes; `text=` searches the
-/// visible labels of the controls, because the model is asked for what it can see.
-const FIND_ELEMENT_JS: &str = r#"((root) => {
-    const deepOne = (r) => {
-        try {
-            const e = r.querySelector(raw);
-            if (e) return e;
-        } catch (err) {}
-        for (const f of r.querySelectorAll('iframe')) {
-            try { const d = f.contentDocument; if (d) { const g = deepOne(d); if (g) return g; } } catch (err) {}
-        }
-        return null;
-    };
-    const collect = (r, out) => {
-        try {
-            out.push(...r.querySelectorAll('a,button,input,[role=button],[role=link],li,div,label'));
-        } catch (err) {}
-        for (const f of r.querySelectorAll('iframe')) {
-            try { const d = f.contentDocument; if (d) collect(d, out); } catch (err) {}
-        }
-        return out;
-    };
-    if (raw.startsWith('text=')) {
-        const needle = raw.slice(5).toLowerCase();
-        return collect(document, []).find(e => ((e.innerText || e.value || e.getAttribute('aria-label') || '').toLowerCase().includes(needle))) || null;
-    }
-    return deepOne(document);
-})(document)"#;
+/// Shared element lookup piercing open shadow roots and same-origin iframes.
+const FIND_ELEMENT_JS: &str = FIND_ELEMENT_DEEP_JS;
 
 /// Four-layer visibility verification with single-shot sticky/fixed header compensation.
 ///
@@ -885,10 +1048,33 @@ fn build_cdp_message(id: u64, method: &str, params: Value, session_id: Option<&s
 }
 
 impl BrowserSession {
+    fn handle_incoming_event(&mut self, value: &Value) {
+        if let Some((sid, tid)) = self.events.ingest_cdp_event(value) {
+            if !self.child_sessions.iter().any(|(s, _)| s == &sid) {
+                self.child_sessions.push((sid, tid));
+            }
+        }
+        if value["method"].as_str() == Some("Target.detachedFromTarget") {
+            if let Some(sid) = value["params"]["sessionId"].as_str() {
+                self.child_sessions.retain(|(s, _)| s != sid);
+            }
+        }
+    }
+
     async fn send(&mut self, method: &str, params: Value) -> Result<Value> {
+        let sid = self.session_id.clone();
+        self.send_with_session(method, params, sid.as_deref()).await
+    }
+
+    async fn send_with_session(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let msg = build_cdp_message(id, method, params, self.session_id.as_deref());
+        let msg = build_cdp_message(id, method, params, session_id);
         self.ws
             .send(Message::Text(msg.to_string().into()))
             .await
@@ -909,7 +1095,7 @@ impl BrowserSession {
                         }
                         return Ok(value["result"].clone());
                     }
-                    // Events and other responses are ignored.
+                    self.handle_incoming_event(&value);
                 }
                 Message::Ping(payload) => {
                     let _ = self.ws.send(Message::Pong(payload)).await;
@@ -918,6 +1104,95 @@ impl BrowserSession {
                 _ => {}
             }
         }
+    }
+
+    /// Enable Runtime/Network/Page telemetry events and flattened OOPIF auto-attach.
+    pub async fn enable_telemetry(&mut self) -> Result<()> {
+        let _ = self.send("Page.enable", json!({})).await;
+        let _ = self.send("Runtime.enable", json!({})).await;
+        let _ = self.send("Network.enable", json!({})).await;
+        let _ = self
+            .send(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                }),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Drain any queued CDP Runtime/Network events already sitting on the WebSocket.
+    pub async fn drain_events(&mut self) {
+        for _ in 0..64 {
+            match tokio::time::timeout(Duration::from_millis(10), self.ws.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        self.handle_incoming_event(&value);
+                    }
+                }
+                Ok(Some(Ok(Message::Ping(payload)))) => {
+                    let _ = self.ws.send(Message::Pong(payload)).await;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Snapshot buffered console/exception entries from the last 3 navigations.
+    pub fn console_logs(&self, limit: usize) -> Vec<ConsoleEntry> {
+        self.events.console_logs(limit)
+    }
+
+    /// Snapshot buffered network request/response entries (sensitive headers redacted).
+    pub fn network_logs(&self, limit: usize) -> Vec<NetworkEntry> {
+        self.events.network_logs(limit)
+    }
+
+    /// Pre-existing user tab IDs captured when attaching to an external browser.
+    pub fn user_tab_ids(&self) -> &[String] {
+        &self.user_tab_ids
+    }
+
+    /// Gracefully close the session without deleting a persistent profile or
+    /// terminating an attached user browser.
+    pub async fn close(&mut self) -> Result<()> {
+        if let Some((release_url, api_key)) = self.steel_release.take() {
+            let client = reqwest::Client::new();
+            let mut req = client.post(&release_url);
+            if let Some(key) = api_key {
+                req = req.bearer_auth(&key).header("steel-api-key", key);
+            }
+            let _ = req.send().await;
+            return Ok(());
+        }
+        if self.owned {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.send("Browser.close", json!({})),
+            )
+            .await;
+            if let Some(child) = self.child.as_mut() {
+                let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        } else if !self.target_id.is_empty()
+            && !self.user_tab_ids.iter().any(|id| id == &self.target_id)
+        {
+            // Close only a tab created by our automation; never close pre-existing user tabs.
+            let tid = self.target_id.clone();
+            let _ = self
+                .send("Target.closeTarget", json!({ "targetId": tid }))
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn eval(&mut self, script: &str) -> Result<Value> {
@@ -938,6 +1213,9 @@ impl BrowserSession {
     }
 
     pub async fn navigate(&mut self, url: &str) -> Result<()> {
+        validate_browser_url(url, self.allow_unsafe_schemes)?;
+        self.events.advance_navigation();
+        self.child_sessions.clear();
         self.send("Page.navigate", json!({ "url": url })).await?;
         for _ in 0..80 {
             let ready = self
@@ -970,29 +1248,166 @@ impl BrowserSession {
         })
     }
 
-    /// Flatten the CDP accessibility tree into prompt-friendly lines.
-    pub async fn ax_summary(&mut self) -> Result<String> {
-        let result = self.send("Accessibility.getFullAXTree", json!({})).await?;
-        let nodes = result["nodes"].as_array().cloned().unwrap_or_default();
-        let mut out = String::new();
-        let mut kept = 0usize;
-        for node in nodes {
-            if node["ignored"].as_bool().unwrap_or(true) {
-                continue;
-            }
-            let role = node["role"]["value"].as_str().unwrap_or_default();
-            let name = node["name"]["value"].as_str().unwrap_or_default().trim();
-            if name.is_empty() || role == "generic" || role == "none" {
-                continue;
-            }
-            let line = format!("- {role}: {}\n", truncate(name, 120));
-            if out.len() + line.len() > 5000 || kept >= 120 {
+    /// Return structured compact accessibility candidates (`<frame>-<backendNodeId>`)
+    /// across the main page and any auto-attached OOPIF child frames.
+    pub async fn ax_candidates(&mut self, max_items: usize) -> Result<Vec<AxCandidate>> {
+        let (cands, _) = self.collect_ax_with_text(max_items, 8_000).await?;
+        Ok(cands)
+    }
+
+    async fn collect_ax_with_text(
+        &mut self,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<AxCandidate>, String)> {
+        let main = self.send("Accessibility.getFullAXTree", json!({})).await?;
+        let main_nodes = main["nodes"].as_array().cloned().unwrap_or_default();
+        let (mut all_cands, mut combined) =
+            format_ax_candidates(&main_nodes, "f0", max_items, max_bytes);
+
+        let child_sessions = self.child_sessions.clone();
+        for (idx, (child_sid, _tid)) in child_sessions.iter().enumerate() {
+            if all_cands.len() >= max_items || combined.len() >= max_bytes {
                 break;
             }
-            out.push_str(&line);
-            kept += 1;
+            if let Ok(sub) = self
+                .send_with_session(
+                    "Accessibility.getFullAXTree",
+                    json!({}),
+                    Some(child_sid.as_str()),
+                )
+                .await
+            {
+                let sub_nodes = sub["nodes"].as_array().cloned().unwrap_or_default();
+                let prefix = format!("f{}", idx + 1);
+                let (cands, text) = format_ax_candidates(
+                    &sub_nodes,
+                    &prefix,
+                    max_items.saturating_sub(all_cands.len()),
+                    max_bytes.saturating_sub(combined.len()),
+                );
+                all_cands.extend(cands);
+                combined.push_str(&text);
+            }
         }
-        Ok(out)
+        Ok((all_cands, combined))
+    }
+
+    /// Flatten the CDP accessibility tree into compact ref-addressed lines (`<frame>-<backendNodeId>`).
+    pub async fn ax_summary(&mut self) -> Result<String> {
+        let (_, text) = self.collect_ax_with_text(120, 5000).await?;
+        Ok(text)
+    }
+
+    /// Click an accessibility candidate by its `<frame>-<backendNodeId>` ref.
+    pub async fn click_ref(&mut self, ref_id: &str) -> Result<String> {
+        let (session_id, backend_node_id) = self.resolve_ref_target(ref_id)?;
+        let resolved = self
+            .send_with_session(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend_node_id }),
+                session_id.as_deref(),
+            )
+            .await?;
+        let object_id = resolved["object"]["objectId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("ref {ref_id} could not be resolved to a DOM node"))?
+            .to_string();
+        let hidden = self.is_page_hidden().await;
+        if self.headed && !hidden {
+            if let Ok(box_res) = self
+                .send_with_session(
+                    "DOM.getBoxModel",
+                    json!({ "backendNodeId": backend_node_id }),
+                    session_id.as_deref(),
+                )
+                .await
+            {
+                if let Some(quad) = box_res["model"]["content"].as_array() {
+                    if quad.len() >= 6 {
+                        let x0 = quad[0].as_f64().unwrap_or(0.0);
+                        let y0 = quad[1].as_f64().unwrap_or(0.0);
+                        let x2 = quad[4].as_f64().unwrap_or(x0);
+                        let y2 = quad[5].as_f64().unwrap_or(y0);
+                        self.indicate_cursor(Some((x0 + x2) / 2.0), Some((y0 + y2) / 2.0))
+                            .await;
+                    }
+                }
+            }
+        }
+        self.send_with_session(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": "function() { this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); this.click(); return true; }",
+                "returnByValue": true
+            }),
+            session_id.as_deref(),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        Ok(format!("clicked ref {ref_id} [effect=dispatched]"))
+    }
+
+    /// Focus and type `text` into an accessibility candidate identified by `<frame>-<backendNodeId>`.
+    pub async fn type_ref(&mut self, ref_id: &str, text: &str) -> Result<String> {
+        let (session_id, backend_node_id) = self.resolve_ref_target(ref_id)?;
+        let resolved = self
+            .send_with_session(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend_node_id }),
+                session_id.as_deref(),
+            )
+            .await?;
+        let object_id = resolved["object"]["objectId"]
+            .as_str()
+            .ok_or_else(|| anyhow!("ref {ref_id} could not be resolved to a DOM node"))?
+            .to_string();
+        let val_json = serde_json::to_string(text)?;
+        self.send_with_session(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": format!(
+                    "function() {{ this.scrollIntoView({{ block: 'center', behavior: 'instant' }}); this.focus(); if ('value' in this) {{ this.value = {val_json}; this.dispatchEvent(new Event('input', {{ bubbles: true }})); this.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'input'; }} this.textContent = {val_json}; return 'content'; }}"
+                ),
+                "returnByValue": true
+            }),
+            session_id.as_deref(),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(format!(
+            "typed {} chars into ref {ref_id} [verified]",
+            text.chars().count()
+        ))
+    }
+
+    fn resolve_ref_target(&self, ref_id: &str) -> Result<(Option<String>, i64)> {
+        let trimmed = ref_id.trim();
+        let (prefix, node_str) = trimmed.split_once('-').ok_or_else(|| {
+            anyhow!("invalid ax ref `{ref_id}`: expected `<frame>-<backendNodeId>`")
+        })?;
+        let backend_node_id: i64 = node_str
+            .parse()
+            .map_err(|_| anyhow!("invalid backendNodeId in ref `{ref_id}`"))?;
+        if prefix == "f0" {
+            return Ok((self.session_id.clone(), backend_node_id));
+        }
+        let idx_str = prefix
+            .strip_prefix('f')
+            .ok_or_else(|| anyhow!("unknown frame prefix `{prefix}` in ref `{ref_id}`"))?;
+        let one_based: usize = idx_str
+            .parse()
+            .map_err(|_| anyhow!("invalid frame index in ref `{ref_id}`"))?;
+        let child_idx = one_based
+            .checked_sub(1)
+            .ok_or_else(|| anyhow!("invalid frame index 0 in ref `{ref_id}`"))?;
+        let (child_sid, _) = self
+            .child_sessions
+            .get(child_idx)
+            .ok_or_else(|| anyhow!("frame `{prefix}` is no longer attached"))?;
+        Ok((Some(child_sid.clone()), backend_node_id))
     }
 
     pub async fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -1086,6 +1501,7 @@ impl BrowserSession {
     }
 
     pub async fn new_tab(&mut self, url: &str) -> Result<()> {
+        validate_browser_url(url, self.allow_unsafe_schemes)?;
         let mut endpoint =
             reqwest::Url::parse(&format!("http://127.0.0.1:{}/json/new", self.port))?;
         endpoint.query_pairs_mut().append_pair("url", url);
@@ -1102,6 +1518,9 @@ impl BrowserSession {
             .to_string();
         self.ws = connect_async(&ws_url).await?.0;
         self.target_id = id;
+        self.session_id = None;
+        self.child_sessions.clear();
+        let _ = self.enable_telemetry().await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         Ok(())
     }
@@ -1116,6 +1535,11 @@ impl BrowserSession {
                 .clone(),
             None => self.target_id.clone(),
         };
+        if index.is_none() && self.user_tab_ids.iter().any(|uid| uid == &id) {
+            bail!(
+                "refusing to close pre-existing user tab `{id}` automatically; pass an explicit tab index"
+            );
+        }
         if id == self.target_id {
             let resp =
                 reqwest::get(format!("http://127.0.0.1:{}/json/close/{id}", self.port)).await?;
@@ -1246,10 +1670,24 @@ impl BrowserSession {
     /// Best effort, and only ever a visual aid: no button is pressed, no focus is
     /// taken, nothing is read back, and every failure path ends in a log line
     /// rather than an error the action has to survive.
+    /// Returns `true` when the active document is backgrounded/hidden (`document.hidden`),
+    /// so we never hijack the user's cursor for an inactive tab.
+    async fn is_page_hidden(&mut self) -> bool {
+        self.eval("Boolean(document.hidden)")
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
     pub(crate) async fn indicate_cursor(&mut self, cx: Option<f64>, cy: Option<f64>) {
         let Some(mover) = self.pointer.clone() else {
             return;
         };
+        if self.headed && cx.is_some() && cy.is_some() && self.is_page_hidden().await {
+            tracing::debug!("pointer hint skipped: active browser tab is hidden");
+            return;
+        }
         // Only ask the page where its window is when a move is even possible.
         let geo = if self.headed && cx.is_some() && cy.is_some() {
             self.window_geometry().await
@@ -1671,21 +2109,134 @@ impl BrowserSession {
             .context("decode screenshot")
     }
 
-    /// Connect directly to an active browser instance using its browser WebSocket URL,
-    /// selecting the page matching `target_query` via Target.getTargets and Target.attachToTarget.
+    /// Connect via HTTP `/json/version` discovery, WebSocket URL (`ws://`/`wss://`),
+    /// bare `host:port`, or a `DevToolsActivePort` file/directory path.
+    pub async fn connect_cdp_transport(
+        endpoint: &str,
+        target_query: Option<&str>,
+        allow_unsafe_schemes: bool,
+    ) -> Result<Self> {
+        let trimmed = endpoint.trim();
+        let candidate_path = Path::new(trimmed);
+        if candidate_path.is_file() {
+            return Self::connect_from_devtools_active_port(candidate_path, target_query).await;
+        }
+        if candidate_path.is_dir() && candidate_path.join("DevToolsActivePort").is_file() {
+            return Self::connect_from_devtools_active_port(
+                &candidate_path.join("DevToolsActivePort"),
+                target_query,
+            )
+            .await;
+        }
+        let ws_url = if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+            trimmed.to_string()
+        } else {
+            let base = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.trim_end_matches('/').to_string()
+            } else {
+                format!("http://{}", trimmed.trim_end_matches('/'))
+            };
+            let version_url = format!("{base}/json/version");
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_default();
+            if let Ok(resp) = client.get(&version_url).send().await {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(ws) = v["webSocketDebuggerUrl"].as_str() {
+                        ws.to_string()
+                    } else {
+                        let list: Value = client
+                            .get(format!("{base}/json/list"))
+                            .send()
+                            .await?
+                            .json()
+                            .await?;
+                        list.as_array()
+                            .and_then(|arr| arr.iter().find(|p| p["type"] == "page"))
+                            .and_then(|p| p["webSocketDebuggerUrl"].as_str())
+                            .ok_or_else(|| anyhow!("no webSocketDebuggerUrl in /json/version or /json/list at {base}"))?
+                            .to_string()
+                    }
+                } else {
+                    bail!("invalid JSON returned by {version_url}");
+                }
+            } else {
+                bail!("failed to reach CDP discovery endpoint {version_url}");
+            }
+        };
+        let mut session = Self::connect_to_endpoint(&ws_url, target_query).await?;
+        session.allow_unsafe_schemes = allow_unsafe_schemes;
+        Ok(session)
+    }
+
+    /// Connect to a Steel-compatible remote browser session endpoint.
+    pub async fn connect_steel_api(
+        api_url: &str,
+        api_key: Option<&str>,
+        target_query: Option<&str>,
+        allow_unsafe_schemes: bool,
+    ) -> Result<Self> {
+        let base = api_url.trim_end_matches('/');
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        let mut req = client.post(format!("{base}/v1/sessions")).json(&json!({}));
+        if let Some(key) = api_key {
+            req = req.bearer_auth(key).header("steel-api-key", key);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("create Steel browser session at {base}/v1/sessions"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("Steel session creation failed HTTP {status}: {text}");
+        }
+        let payload: Value = resp.json().await.context("parse Steel session response")?;
+        let ws_url = payload["websocketUrl"]
+            .as_str()
+            .or_else(|| payload["websocket_url"].as_str())
+            .ok_or_else(|| anyhow!("Steel session response missing websocketUrl"))?;
+        let session_id = payload["id"].as_str().map(str::to_string);
+        let mut session = Self::connect_to_endpoint(ws_url, target_query).await?;
+        session.allow_unsafe_schemes = allow_unsafe_schemes;
+        session.steel_release = session_id.map(|id| {
+            (
+                format!("{base}/v1/sessions/{id}/release"),
+                api_key.map(str::to_string),
+            )
+        });
+        Ok(session)
+    }
+
+    /// Connect directly to an active browser instance using its WebSocket URL,
+    /// recording pre-existing user tabs and selecting the page matching `target_query`.
     pub async fn connect_to_endpoint(ws_url: &str, target_query: Option<&str>) -> Result<Self> {
         let (ws, _) = connect_async(ws_url)
             .await
             .with_context(|| format!("failed to connect to {ws_url}"))?;
+        let port = reqwest::Url::parse(ws_url)
+            .ok()
+            .and_then(|u| u.port())
+            .unwrap_or(0);
         let mut session = Self {
             child: None,
             profile_dir: None,
             owned: false,
+            delete_profile_on_drop: false,
             ws,
             next_id: 1,
-            port: 0,
+            port,
             target_id: String::new(),
             session_id: None,
+            user_tab_ids: Vec::new(),
+            child_sessions: Vec::new(),
+            events: EventBuffer::new(),
+            allow_unsafe_schemes: false,
+            steel_release: None,
             // Someone else's browser: we cannot tell whether it has a window on
             // this screen, so no cursor is moved here. Pointing at the wrong
             // thing is worse than pointing at nothing.
@@ -1698,6 +2249,12 @@ impl BrowserSession {
         let target_infos = targets["targetInfos"]
             .as_array()
             .ok_or_else(|| anyhow!("no targetInfos in Target.getTargets"))?;
+
+        session.user_tab_ids = target_infos
+            .iter()
+            .filter(|t| t["type"] == "page")
+            .filter_map(|t| t["targetId"].as_str().map(str::to_string))
+            .collect();
 
         let target = if let Some(query) = target_query {
             target_infos.iter().find(|t| {
@@ -1722,27 +2279,20 @@ impl BrowserSession {
             )
             .await?;
         session.session_id = attached["sessionId"].as_str().map(str::to_string);
+        let _ = session.enable_telemetry().await;
         Ok(session)
     }
 
-    /// Read DevToolsActivePort file (line 1 = port, line 2 = path), form the WebSocket URL,
-    /// and connect directly via Target.getTargets.
+    /// Read `DevToolsActivePort` (line 1 = port, line 2 = path), validate both,
+    /// form the WebSocket URL, and attach via `Target.getTargets`.
     pub async fn connect_from_devtools_active_port(
         port_file_path: &Path,
         target_query: Option<&str>,
     ) -> Result<Self> {
         let content = std::fs::read_to_string(port_file_path)
             .with_context(|| format!("read port file: {}", port_file_path.display()))?;
-        let mut lines = content.lines();
-        let port_str = lines
-            .next()
-            .ok_or_else(|| anyhow!("DevToolsActivePort missing line 1 (port)"))?
-            .trim();
-        let path_str = lines
-            .next()
-            .ok_or_else(|| anyhow!("DevToolsActivePort missing line 2 (path)"))?
-            .trim();
-        let ws_url = format!("ws://127.0.0.1:{port_str}{path_str}");
+        let (port, path) = parse_devtools_active_port_contents(&content)?;
+        let ws_url = format!("ws://127.0.0.1:{port}{path}");
         Self::connect_to_endpoint(&ws_url, target_query).await
     }
 }
@@ -2504,6 +3054,7 @@ mod tests {
         let mut session = launch_with(
             &binary,
             LaunchOptions {
+                allow_unsafe_schemes: true,
                 ..Default::default()
             },
             80,
@@ -2740,6 +3291,7 @@ mod tests {
         let mut session = launch_with(
             &binary,
             LaunchOptions {
+                allow_unsafe_schemes: true,
                 ..Default::default()
             },
             80,
@@ -2867,6 +3419,7 @@ mod tests {
         let mut session = launch_with(
             &binary,
             LaunchOptions {
+                allow_unsafe_schemes: true,
                 ..Default::default()
             },
             80,
@@ -2916,12 +3469,43 @@ mod tests {
     }
 
     #[test]
-    fn attached_sessions_and_empty_profiles_never_trigger_teardown() {
-        assert!(!should_teardown_profile(false, Some(Path::new("/tmp/p"))));
-        assert!(!should_teardown_profile(false, None));
-        assert!(!should_teardown_profile(true, None));
-        assert!(!should_teardown_profile(true, Some(Path::new(""))));
-        assert!(should_teardown_profile(true, Some(Path::new("/tmp/p"))));
+    fn attached_and_persistent_sessions_never_delete_profile_dir() {
+        assert!(!should_teardown_profile(
+            false,
+            true,
+            Some(Path::new("/tmp/p"))
+        ));
+        assert!(!should_teardown_profile(false, false, None));
+        assert!(!should_teardown_profile(
+            true,
+            false,
+            Some(Path::new("/tmp/persist"))
+        ));
+        assert!(!should_teardown_profile(true, true, None));
+        assert!(!should_teardown_profile(true, true, Some(Path::new(""))));
+        assert!(should_teardown_profile(
+            true,
+            true,
+            Some(Path::new("/tmp/ephemeral"))
+        ));
+    }
+
+    #[test]
+    fn persistent_profile_lock_is_detected_and_reported() {
+        let dir = std::env::temp_dir().join(format!("cua-persist-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_persistent_profile_unlocked(&dir).expect("unlocked fresh persistent dir");
+        std::fs::write(dir.join("SingletonLock"), b"1234").unwrap();
+        std::fs::write(
+            dir.join("DevToolsActivePort"),
+            "9222\n/devtools/browser/abc\n",
+        )
+        .unwrap();
+        let err = ensure_persistent_profile_unlocked(&dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--cdp-url"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

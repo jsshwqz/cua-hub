@@ -310,6 +310,7 @@ async fn execute_step(
                 approver: opts.approver.clone(),
                 timeout: None,
                 cancel: None,
+                ..Default::default()
             })
             .await?;
             let ok = report.outcome.is_success();
