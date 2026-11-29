@@ -223,6 +223,16 @@ pub async fn replay(opts: ReplayOptions) -> Result<ReplayReport> {
             executed += 1;
             continue;
         }
+        if matches!(
+            action,
+            Action::InvokeElement { .. } | Action::SetElementValue { .. }
+        ) {
+            let note = runner::execute_semantic_action(action).await?;
+            eprintln!("      -> {note}");
+            executed += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
 
         let action = action.clone();
         let scale = record.input_scale.unwrap_or(1.0);

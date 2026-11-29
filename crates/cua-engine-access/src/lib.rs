@@ -184,6 +184,135 @@ pub struct ActionReport {
     pub state: Option<ControlState>,
 }
 
+/// UIA property-caching scope chosen for a target application root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheScope {
+    Element,
+    SubtreeShallow,
+    SubtreeFull,
+}
+
+/// Adaptive UIA cache & timeout policy for a root window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachePolicy {
+    pub scope: CacheScope,
+    pub max_depth: usize,
+    pub timeout_ms: u32,
+}
+
+impl CachePolicy {
+    /// Choose UIA cache scope, depth bound, and COM timeout adaptively for an app root.
+    ///
+    /// Virtualized Electron/Chromium/WebView trees use `CacheScope::Element` with a
+    /// strict 800ms timeout to prevent COM stalls; lightweight Win32 controls allow
+    /// slightly deeper bounds and a 1500ms budget.
+    pub fn policy_for_root(app_or_class: &str, title: &str) -> Self {
+        let hay = format!(
+            "{} {}",
+            app_or_class.to_ascii_lowercase(),
+            title.to_ascii_lowercase()
+        );
+        let heavy_web_or_electron = [
+            "chrome",
+            "msedge",
+            "edge",
+            "firefox",
+            "electron",
+            "vscode",
+            "code",
+            "cursor",
+            "antigravity",
+            "cef",
+            "webview",
+            "applicationframehost",
+        ]
+        .iter()
+        .any(|needle| hay.contains(needle));
+        if heavy_web_or_electron {
+            return Self {
+                scope: CacheScope::Element,
+                max_depth: 10,
+                timeout_ms: 800,
+            };
+        }
+        let lightweight_win32 = [
+            "notepad",
+            "calc",
+            "taskmgr",
+            "#32770",
+            "windowsterminal",
+            "cmd",
+        ]
+        .iter()
+        .any(|needle| hay.contains(needle));
+        if lightweight_win32 {
+            return Self {
+                scope: CacheScope::SubtreeShallow,
+                max_depth: 12,
+                timeout_ms: 1500,
+            };
+        }
+        Self {
+            scope: CacheScope::Element,
+            max_depth: 12,
+            timeout_ms: 1200,
+        }
+    }
+}
+
+/// Recommended next recovery strategy derived from an [`EffectWitness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryDisposition {
+    Done,
+    RetrySameTarget,
+    RefreshTreeAndRetry,
+    FallbackToCoordinates,
+    Abort,
+}
+
+/// Paired post-action readback witness + deterministic retry recommendation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectWitness {
+    pub effect: Effect,
+    pub disposition: RetryDisposition,
+    pub detail: String,
+}
+
+impl EffectWitness {
+    pub fn from_action(effect: Effect, action_supported: bool, tree_stale: bool) -> Self {
+        let (disposition, detail) = match (effect, action_supported, tree_stale) {
+            (Effect::Changed, _, _) => (
+                RetryDisposition::Done,
+                "control state changed after action".to_string(),
+            ),
+            (_, _, true) => (
+                RetryDisposition::RefreshTreeAndRetry,
+                "target tree appears stale; re-read accessibility tree before retrying".to_string(),
+            ),
+            (_, false, false) => (
+                RetryDisposition::FallbackToCoordinates,
+                "control lacks requested semantic pattern; fall back to coordinate click/type"
+                    .to_string(),
+            ),
+            (Effect::Unchanged, true, false) => (
+                RetryDisposition::RetrySameTarget,
+                "pattern succeeded but control state stayed identical".to_string(),
+            ),
+            (Effect::Unverifiable, true, false) => (
+                RetryDisposition::Done,
+                "action dispatched (readback unverifiable on this control)".to_string(),
+            ),
+        };
+        Self {
+            effect,
+            disposition,
+            detail,
+        }
+    }
+}
+
 /// The states an action is expected to be able to move.
 ///
 /// `name` and `control_type` are left out on purpose: they identify the control, so
@@ -1817,20 +1946,96 @@ mod imp {
     /// Depth-first walk in document order. `visit` returns true to stop early
     /// and receives the live element so callers can act on the exact node they
     /// matched instead of re-finding it by name.
+    static FIRST_TOUCH: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+    fn first_touch() {
+        FIRST_TOUCH.get_or_init(|| {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        });
+    }
+
+    fn create_automation(
+        timeout_ms: u32,
+    ) -> Result<windows::Win32::UI::Accessibility::IUIAutomation> {
+        use windows::core::Interface as _;
+        use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+
+        first_touch();
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if let Ok(uia2) = unsafe {
+            CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        } {
+            let _ = unsafe { uia2.SetTransactionTimeout(timeout_ms) };
+            let _ = unsafe { uia2.SetConnectionTimeout(timeout_ms) };
+            if let Ok(base) = uia2.cast::<IUIAutomation>() {
+                return Ok(base);
+            }
+        }
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|e| Error::Capture(format!("UIA init: {e}")))
+    }
+
+    fn window_is_responsive(hwnd: windows::Win32::Foundation::HWND, timeout_ms: u32) -> bool {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+        };
+        let res = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                timeout_ms.max(200),
+                None,
+            )
+        };
+        res.0 != 0
+    }
+
+    fn hwnd_labels(hwnd: windows::Win32::Foundation::HWND) -> (String, String) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
+        let mut class = [0u16; 128];
+        let clen = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+        let mut title = [0u16; 256];
+        let tlen = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
+        (
+            String::from_utf16_lossy(&class[..clen]),
+            String::from_utf16_lossy(&title[..tlen]),
+        )
+    }
+
     fn walk(
         root_kind: Root,
         max_nodes: usize,
         max_depth: usize,
         mut visit: impl FnMut(&UiNode, &IUIAutomationElement) -> bool,
     ) -> Result<(bool, bool)> {
-        // RPC_E_CHANGED_MODE is fine: COM is already initialised differently.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        use windows::Win32::UI::Accessibility::TreeScope_Children;
 
-        use windows::Win32::UI::Accessibility::{IUIAutomation, TreeScope_Children};
+        let policy = match root_kind {
+            Root::Desktop => super::CachePolicy {
+                scope: super::CacheScope::Element,
+                max_depth: 10,
+                timeout_ms: 1200,
+            },
+            Root::Window(id) => {
+                let hwnd = windows::Win32::Foundation::HWND(id as *mut _);
+                let (class, title) = hwnd_labels(hwnd);
+                let policy = super::CachePolicy::policy_for_root(&class, &title);
+                if !window_is_responsive(hwnd, policy.timeout_ms) {
+                    return Err(Error::Capture(format!(
+                        "window {id} ({class}) did not respond to SendMessageTimeoutW within {}ms (SMTO_ABORTIFHUNG)",
+                        policy.timeout_ms
+                    )));
+                }
+                policy
+            }
+        };
+        let max_depth = max_depth.min(policy.max_depth);
 
-        let automation: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| Error::Capture(format!("UIA init: {e}")))?;
+        let automation = create_automation(policy.timeout_ms)?;
         let cache = cache_request(&automation)?;
         let anywhere = unsafe { automation.CreateTrueCondition() }
             .map_err(|e| Error::Capture(format!("UIA condition: {e}")))?;
@@ -2046,7 +2251,10 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_aria_bool, toggle_state_to_checked, UiNode, UiSnapshot};
+    use super::{
+        parse_aria_bool, toggle_state_to_checked, CachePolicy, CacheScope, Effect, EffectWitness,
+        RetryDisposition, UiNode, UiSnapshot,
+    };
 
     fn sample_node(index: usize, control_type: &str, name: &str) -> UiNode {
         UiNode {
@@ -2117,5 +2325,35 @@ mod tests {
         assert_eq!(toggle_state_to_checked(0), Some(false));
         assert_eq!(toggle_state_to_checked(1), Some(true));
         assert_eq!(toggle_state_to_checked(2), None);
+    }
+
+    #[test]
+    fn adaptive_cache_policy_and_effect_witness_cover_electron_and_native() {
+        let chrome = CachePolicy::policy_for_root("Chrome_WidgetWin_1", "Google Chrome");
+        assert_eq!(chrome.scope, CacheScope::Element);
+        assert_eq!(chrome.timeout_ms, 800);
+        assert_eq!(chrome.max_depth, 10);
+
+        let electron = CachePolicy::policy_for_root("ApplicationFrameHost", "VS Code");
+        assert_eq!(electron.scope, CacheScope::Element);
+
+        let notepad = CachePolicy::policy_for_root("Notepad", "Untitled - Notepad");
+        assert_eq!(notepad.scope, CacheScope::SubtreeShallow);
+        assert_eq!(notepad.timeout_ms, 1500);
+
+        let w_ok = EffectWitness::from_action(Effect::Changed, true, false);
+        assert_eq!(w_ok.disposition, RetryDisposition::Done);
+
+        let w_stale = EffectWitness::from_action(Effect::Unchanged, true, true);
+        assert_eq!(w_stale.disposition, RetryDisposition::RefreshTreeAndRetry);
+
+        let w_fallback = EffectWitness::from_action(Effect::Unverifiable, false, false);
+        assert_eq!(
+            w_fallback.disposition,
+            RetryDisposition::FallbackToCoordinates
+        );
+
+        let w_retry = EffectWitness::from_action(Effect::Unchanged, true, false);
+        assert_eq!(w_retry.disposition, RetryDisposition::RetrySameTarget);
     }
 }

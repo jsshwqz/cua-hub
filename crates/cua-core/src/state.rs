@@ -242,6 +242,21 @@ impl StateDb {
         })
     }
 
+    /// Persist cumulative `token_usage` for a run.
+    pub fn set_run_token_usage(
+        &self,
+        run_id: &str,
+        token_usage: i64,
+    ) -> Result<(), rusqlite::Error> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE runs SET token_usage=?1 WHERE run_id=?2",
+                params![token_usage, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Insert or replace a step record.
     pub fn upsert_step(&self, step: &RunStepRow) -> Result<(), rusqlite::Error> {
         self.with_conn(|conn| {
@@ -458,6 +473,8 @@ pub fn action_type(action: &Action) -> &'static str {
         Action::Scroll { .. } => "scroll",
         Action::Wait { .. } => "wait",
         Action::RunCommand { .. } => "run_command",
+        Action::InvokeElement { .. } => "invoke_element",
+        Action::SetElementValue { .. } => "set_element_value",
         Action::Done { .. } => "done",
         Action::Fail { .. } => "fail",
     }
@@ -480,6 +497,15 @@ pub fn target_desc(action: &Action) -> Option<String> {
         Action::RunCommand { command, .. } => {
             let preview: String = command.chars().take(120).collect();
             Some(preview)
+        }
+        Action::InvokeElement { window_id, index } => Some(format!("win={window_id} elem={index}")),
+        Action::SetElementValue {
+            window_id,
+            index,
+            text,
+        } => {
+            let preview: String = text.chars().take(60).collect();
+            Some(format!("win={window_id} elem={index} text={preview:?}"))
         }
         _ => None,
     }

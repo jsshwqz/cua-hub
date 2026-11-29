@@ -85,6 +85,14 @@ pub enum Action {
         #[serde(default)]
         from_reasoning: bool,
     },
+    /// Invoke a semantic UI element (accessibility control) in a target window by observation index.
+    InvokeElement { window_id: u32, index: usize },
+    /// Set the text/value of a semantic UI element in a target window by observation index.
+    SetElementValue {
+        window_id: u32,
+        index: usize,
+        text: String,
+    },
     /// Task completed successfully.
     Done { summary: String },
     /// Task cannot continue.
@@ -114,7 +122,10 @@ impl Action {
         match self {
             Action::Screenshot | Action::Move { .. } | Action::Wait { .. } => Risk::Safe,
             Action::Done { .. } | Action::Fail { .. } => Risk::None,
-            Action::Click { .. } | Action::Scroll { .. } => Risk::Low,
+            Action::Click { .. } | Action::Scroll { .. } | Action::InvokeElement { .. } => {
+                Risk::Low
+            }
+            Action::SetElementValue { text, .. } => typed_text_risk(text),
             Action::RunCommand {
                 command,
                 from_reasoning,

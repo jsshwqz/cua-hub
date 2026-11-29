@@ -98,7 +98,9 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
         | Action::Wait { .. }
         | Action::Done { .. }
         | Action::Fail { .. }
-        | Action::RunCommand { .. } => {}
+        | Action::RunCommand { .. }
+        | Action::InvokeElement { .. }
+        | Action::SetElementValue { .. } => {}
     }
     Ok(())
 }

@@ -202,6 +202,8 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
     }
 
     let provider = resolve_provider(opts.provider)?;
+    let (want_ui_tree, want_ui_elements) =
+        effective_ui_flags(decision.kind, opts.ui_tree, opts.ui_elements);
     let mut engine = build_engine(decision.kind, provider, opts.model.clone())?;
     let vision_engine = engine.kind() == EngineKind::Vision;
 
@@ -294,7 +296,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             .as_ref()
             .map(|f| f.observation.clone())
             .unwrap_or_else(cua_core::Observation::empty);
-        if opts.ui_tree && vision_engine {
+        if want_ui_tree && vision_engine {
             // Depth 1 keeps the per-step COM cost under a second; deeper trees
             // are available through `cua-hub tree` for debugging.
             match cua_engine_access::snapshot(60, 1) {
@@ -302,7 +304,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 Err(e) => tracing::warn!(error = %e, "ui tree snapshot failed"),
             }
         }
-        if opts.ui_elements && vision_engine {
+        if want_ui_elements && vision_engine {
             // Reuse the frame this step already captured — OCR and the tree
             // walk read the same pixels the model is about to see, while UIA
             // and window rects normalize against physical screen pixels.
@@ -323,6 +325,8 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 Err(e) => tracing::warn!(error = %e, "ui elements build failed"),
             }
         }
+
+        inject_hot_context(state_db, &run_id, &mut observation);
 
         let action = engine
             .next_action(&opts.task, &observation, &history)
@@ -423,6 +427,31 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             continue;
         }
 
+        if matches!(
+            &action,
+            Action::InvokeElement { .. } | Action::SetElementValue { .. }
+        ) {
+            match execute_semantic_action(&action).await {
+                Ok(note) => record.note = Some(note),
+                Err(e) => record.note = Some(format!("error: {e}")),
+            }
+            record.input_scale = frame.as_ref().map(|f| f.input_scale);
+            let verdict = if record
+                .note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("error:"))
+            {
+                "error"
+            } else {
+                "executed"
+            };
+            write_record(&mut log_file, &record)?;
+            persist_step_to_db(state_db, &run_id, &record, verdict, shot_path_str.clone());
+            engine.on_action_result(&record).await;
+            history.push(record);
+            continue;
+        }
+
         // Cheap before/after fingerprint so a no-op click or typed key gets
         // reported back to the model instead of silently "succeeding".
         let before_hash = if vision_engine {
@@ -479,6 +508,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         history.push(record);
     }
 
+    let total_tokens = engine.token_usage();
     if let Some(db) = state_db {
         let ended_at = chrono::Utc::now().to_rfc3339();
         let (status, verdict, summary) = match &outcome {
@@ -497,6 +527,11 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         ) {
             warn!(error = %e, "failed to persist run finish to state db");
         }
+        if let Some(usage) = total_tokens {
+            if let Err(e) = db.set_run_token_usage(&run_id, usage.total_tokens as i64) {
+                warn!(error = %e, "failed to persist token usage to state db");
+            }
+        }
     }
 
     let report = RunReport {
@@ -510,6 +545,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             "task": opts.task,
             "outcome": report.summary(),
             "steps": report.steps,
+            "token_usage": total_tokens,
         }))?,
     )?;
     // Task over: the supervision bar (if any) stays up in standby — it is not
@@ -623,9 +659,135 @@ pub fn describe(action: &Action) -> String {
             };
             format!("run [{shell:?}] {preview}{origin}")
         }
+        Action::InvokeElement { window_id, index } => {
+            format!("invoke_element win={window_id} elem={index}")
+        }
+        Action::SetElementValue {
+            window_id,
+            index,
+            text,
+        } => {
+            let preview: String = text.chars().take(60).collect();
+            format!("set_element_value win={window_id} elem={index} {preview:?}")
+        }
         Action::Done { summary } => format!("done: {summary}"),
         Action::Fail { reason } => format!("fail: {reason}"),
     }
+}
+
+/// Effective `(ui_tree, ui_elements)` flags: tasks routed to `EngineKind::Access`
+/// automatically enable both accessibility tree and unified element registry.
+pub fn effective_ui_flags(kind: EngineKind, ui_tree: bool, ui_elements: bool) -> (bool, bool) {
+    let access_routed = kind == EngineKind::Access;
+    (ui_tree || access_routed, ui_elements || access_routed)
+}
+
+fn inject_hot_context(db: Option<&StateDb>, run_id: &str, observation: &mut cua_core::Observation) {
+    let Some(db) = db else { return };
+    let Ok(recent) = db.recent_step_summaries(run_id, 6) else {
+        return;
+    };
+    let summary = state::hot_context_summary(&recent);
+    if summary.is_empty() {
+        return;
+    }
+    let existing = observation.ui_tree.take().unwrap_or_default();
+    observation.ui_tree = Some(if existing.is_empty() {
+        summary
+    } else {
+        format!("{existing}\n\n{summary}")
+    });
+}
+
+fn resolve_window_element(window_id: u32, index: usize) -> Result<cua_engine_access::UiNode> {
+    let windows = cua_io::list_windows(None, false).unwrap_or_default();
+    let (app, title, pid) = windows
+        .iter()
+        .find(|w| w.id == window_id)
+        .map(|w| (w.app.clone(), w.title.clone(), w.pid))
+        .unwrap_or_default();
+    let snap = cua_engine_access::snapshot_window(window_id, &app, &title, pid, 600, 12)?;
+    snap.nodes
+        .iter()
+        .find(|n| n.index == index)
+        .or_else(|| snap.nodes.get(index))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no element at index {index} in window {window_id}"))
+}
+
+fn fallback_click_element(window_id: u32, node: &cua_engine_access::UiNode) -> Result<(i32, i32)> {
+    let _ = cua_engine_access::focus_window(window_id);
+    let cx = node.rect.0 + node.rect.2 / 2;
+    let cy = node.rect.1 + node.rect.3 / 2;
+    cua_io::apply(
+        &Action::Click {
+            at: cua_core::Point::new(cx, cy),
+            button: Default::default(),
+            double: false,
+        },
+        1.0,
+    )?;
+    Ok((cx, cy))
+}
+
+/// Execute a semantic `Action::InvokeElement` or `Action::SetElementValue` via `cua-engine-access`,
+/// falling back gracefully to focus + coordinate input if the control lacks semantic patterns.
+pub async fn execute_semantic_action(action: &Action) -> Result<String> {
+    let action = action.clone();
+    tokio::task::spawn_blocking(move || match action {
+        Action::InvokeElement { window_id, index } => {
+            let node = resolve_window_element(window_id, index)?;
+            if let Ok(outcome) =
+                cua_engine_access::secondary_action(window_id, &node.signature, "invoke")
+            {
+                return Ok(format!(
+                    "invoked {} {:?} state={:?}",
+                    outcome.element.control_type, outcome.element.name, outcome.state
+                ));
+            }
+            let (cx, cy) = fallback_click_element(window_id, &node)?;
+            Ok(format!(
+                "clicked semantic fallback ({cx},{cy}) for elem {index}"
+            ))
+        }
+        Action::SetElementValue {
+            window_id,
+            index,
+            text,
+        } => {
+            let node = resolve_window_element(window_id, index)?;
+            let target = cua_engine_access::target::Target {
+                name: if !node.automation_id.is_empty() {
+                    format!("id:{}", node.automation_id)
+                } else {
+                    node.name.clone()
+                },
+                role: Some(node.control_type.clone()),
+                nth: None,
+                container: None,
+            };
+            if let Ok(Some(report)) = cua_engine_access::set_value_target(&target, &text, 600, 12) {
+                return Ok(format!(
+                    "set_element_value effect={}",
+                    report.effect.as_str()
+                ));
+            }
+            let (cx, cy) = fallback_click_element(window_id, &node)?;
+            cua_io::apply(
+                &Action::Type {
+                    text,
+                    interval_ms: 8,
+                },
+                1.0,
+            )?;
+            Ok(format!(
+                "typed semantic fallback ({cx},{cy}) for elem {index}"
+            ))
+        }
+        other => anyhow::bail!("not a semantic action: {other:?}"),
+    })
+    .await
+    .context("semantic action task panicked")?
 }
 
 fn button_name(b: cua_core::MouseButton) -> &'static str {
@@ -989,5 +1151,21 @@ mod elements_tests {
         assert!((bbox.x2 - (1800.0 / 1920.0)).abs() < 1e-5);
         assert!((bbox.y1 - 0.5).abs() < 1e-5);
         assert!(bbox.x2 < 0.95);
+    }
+
+    #[test]
+    fn access_engine_auto_enables_ui_tree_and_elements() {
+        assert_eq!(
+            effective_ui_flags(EngineKind::Access, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            effective_ui_flags(EngineKind::Vision, false, false),
+            (false, false)
+        );
+        assert_eq!(
+            effective_ui_flags(EngineKind::Vision, false, true),
+            (false, true)
+        );
     }
 }

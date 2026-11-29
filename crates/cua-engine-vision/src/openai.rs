@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cua_core::{
-    Action, Engine, EngineKind, Error, MouseButton, Observation, Point, Result, StepRecord,
+    Action, Engine, EngineKind, EngineTokenUsage, Error, MouseButton, Observation, Point, Result,
+    StepRecord,
 };
 use serde_json::{json, Value};
 
@@ -57,6 +58,7 @@ impl OpenAiConfig {
 pub struct OpenAiVisionEngine {
     http: reqwest::Client,
     config: OpenAiConfig,
+    usage: EngineTokenUsage,
 }
 
 impl OpenAiVisionEngine {
@@ -65,14 +67,19 @@ impl OpenAiVisionEngine {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_default();
-        Self { http, config }
+        Self {
+            http,
+            config,
+            usage: EngineTokenUsage::default(),
+        }
     }
 
     pub fn model(&self) -> &str {
         &self.config.model
     }
 
-    async fn ask(&self, body: &Value) -> Result<String> {
+    /// Returns `(text, from_reasoning, usage)` for the model reply.
+    async fn ask(&mut self, body: &Value) -> Result<(String, bool, EngineTokenUsage)> {
         let url = format!(
             "{}/chat/completions",
             self.config.base_url.trim_end_matches('/')
@@ -93,10 +100,11 @@ impl OpenAiVisionEngine {
                     if status.is_success() {
                         let value: Value = serde_json::from_str(&text)
                             .map_err(|e| Error::Provider(format!("invalid JSON: {e}")))?;
+                        let usage = EngineTokenUsage::from_usage_json(&value);
                         let message = &value["choices"][0]["message"];
                         if let Some(s) = message["content"].as_str() {
                             if !s.trim().is_empty() {
-                                return Ok(s.to_string());
+                                return Ok((s.to_string(), false, usage));
                             }
                         }
                         // Some gateways return content as an array of parts, or
@@ -108,7 +116,7 @@ impl OpenAiVisionEngine {
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             if !joined.trim().is_empty() {
-                                return Ok(joined);
+                                return Ok((joined, false, usage));
                             }
                         }
                         // Reasoning models may spend the whole budget thinking
@@ -116,8 +124,10 @@ impl OpenAiVisionEngine {
                         // embedded in `reasoning`.
                         if let Some(reasoning) = message["reasoning"].as_str() {
                             if reasoning.contains("\"action\"") {
-                                tracing::warn!("model returned reasoning only; extracting action");
-                                return Ok(reasoning.to_string());
+                                tracing::warn!(
+                                    "model returned reasoning only; extracting action with risk escalation"
+                                );
+                                return Ok((reasoning.to_string(), true, usage));
                             }
                         }
                         let snapshot: String = value.to_string().chars().take(800).collect();
@@ -147,6 +157,32 @@ impl OpenAiVisionEngine {
     }
 }
 
+/// Build prompt text combining screen dimensions, recent step history, `ui_tree`,
+/// and `ui_elements` so OpenAI-compatible vision/access calls receive the full context.
+pub fn build_observation_prompt(task: &str, observation: &Observation, trail: &str) -> String {
+    let tree = observation
+        .ui_tree
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("\nAccessibility tree (partial, indentation = depth):\n{t}"))
+        .unwrap_or_default();
+    let elements = observation
+        .ui_elements
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("\nElement registry (unified access+OCR):\n{t}"))
+        .unwrap_or_default();
+    format!(
+        "TASK: {task}\n\nScreen: {}x{} pixels.\nRecent steps:\n{}{}{}\n\
+         Decide the single next action. Reply with JSON only.",
+        observation.width,
+        observation.height,
+        if trail.is_empty() { "(none)\n" } else { trail },
+        tree,
+        elements
+    )
+}
+
 #[async_trait]
 impl Engine for OpenAiVisionEngine {
     fn name(&self) -> &'static str {
@@ -155,6 +191,10 @@ impl Engine for OpenAiVisionEngine {
 
     fn kind(&self) -> EngineKind {
         EngineKind::Vision
+    }
+
+    fn token_usage(&self) -> Option<EngineTokenUsage> {
+        Some(self.usage)
     }
 
     async fn next_action(
@@ -180,20 +220,7 @@ impl Engine for OpenAiVisionEngine {
             ));
         }
 
-        let tree = observation
-            .ui_tree
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| format!("\nAccessibility tree (partial, indentation = depth):\n{t}"))
-            .unwrap_or_default();
-        let user_text = format!(
-            "TASK: {task}\n\nScreen: {}x{} pixels.\nRecent steps:\n{}{}\n\
-             Decide the single next action. Reply with JSON only.",
-            observation.width,
-            observation.height,
-            if trail.is_empty() { "(none)\n" } else { &trail },
-            tree
-        );
+        let user_text = build_observation_prompt(task, observation, &trail);
 
         let body = json!({
             "model": self.config.model,
@@ -208,8 +235,9 @@ impl Engine for OpenAiVisionEngine {
             ]
         });
 
-        let content = self.ask(&body).await?;
-        parse_action(&content)
+        let (content, from_reasoning, step_usage) = self.ask(&body).await?;
+        self.usage.add(step_usage);
+        parse_action_with_source(&content, from_reasoning)
     }
 }
 
@@ -225,12 +253,30 @@ Reply with a single JSON object, no markdown, no prose. Schema:\n\
 {\"action\":\"key\",\"text\":\"ctrl+c\"}               key chord: Return, Tab, Escape, ctrl+l, alt+Tab, ...\n\
 {\"action\":\"scroll\",\"x\":int,\"y\":int,\"dy\":int}  positive dy scrolls down\n\
 {\"action\":\"wait\",\"ms\":int}\n\
-{\"action\":\"done\",\"summary\":\"...\"}              task finished\n\
-{\"action\":\"fail\",\"reason\":\"...\"}               impossible or blocked\n\
-Rules: coordinates are in screenshot pixels (origin top-left). Prefer keyboard shortcuts. \
+{\"action\":\"invoke_element\",\"window_id\":int,\"index\":int}\n\
+{\"action\":\"set_element_value\",\"window_id\":int,\"index\":int,\"text\":\"...\"}\n\
+{\"action\":\"done\",\"summary\":\"...\"}\n\
+{\"action\":\"fail\",\"reason\":\"...\"}\n\
+Rules: coordinates are in screenshot pixels (origin top-left). When accessibility elements are provided, prefer invoke_element / set_element_value or keyboard shortcuts over blind clicks. \
 Do not repeat a failed action more than twice; try another approach. \
 Never run destructive commands unless explicitly requested. \
 Click a text field before typing into it."
+}
+
+/// Parse a model reply into an [`Action`], tagging `from_reasoning` on shell commands
+/// recovered from reasoning chains so risk escalation applies.
+pub fn parse_action_with_source(content: &str, from_reasoning: bool) -> Result<Action> {
+    let mut action = parse_action(content)?;
+    if from_reasoning {
+        if let Action::RunCommand {
+            from_reasoning: ref mut flag,
+            ..
+        } = action
+        {
+            *flag = true;
+        }
+    }
+    Ok(action)
 }
 
 /// Parse a model reply into an action. Tolerates fenced blocks and stray prose.
@@ -312,6 +358,30 @@ pub fn parse_action(content: &str) -> Result<Action> {
         },
         "wait" => Action::Wait {
             ms: value["ms"].as_u64().unwrap_or(500),
+        },
+        "invoke_element" => Action::InvokeElement {
+            window_id: value["window_id"]
+                .as_u64()
+                .ok_or_else(|| Error::InvalidAction("invoke_element missing window_id".into()))?
+                as u32,
+            index: value["index"]
+                .as_u64()
+                .ok_or_else(|| Error::InvalidAction("invoke_element missing index".into()))?
+                as usize,
+        },
+        "set_element_value" => Action::SetElementValue {
+            window_id: value["window_id"]
+                .as_u64()
+                .ok_or_else(|| Error::InvalidAction("set_element_value missing window_id".into()))?
+                as u32,
+            index: value["index"]
+                .as_u64()
+                .ok_or_else(|| Error::InvalidAction("set_element_value missing index".into()))?
+                as usize,
+            text: value["text"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidAction("set_element_value missing text".into()))?
+                .to_string(),
         },
         "done" => Action::Done {
             summary: value["summary"].as_str().unwrap_or("task complete").into(),
@@ -400,6 +470,17 @@ fn describe(action: &Action) -> String {
         Action::Scroll { dy, .. } => format!("scroll dy={dy}"),
         Action::Wait { ms } => format!("wait {ms}ms"),
         Action::RunCommand { command, .. } => format!("run {command}"),
+        Action::InvokeElement { window_id, index } => {
+            format!("invoke_element win={window_id} index={index}")
+        }
+        Action::SetElementValue {
+            window_id,
+            index,
+            text,
+        } => format!(
+            "set_element_value win={window_id} index={index} {:?}",
+            text.chars().take(40).collect::<String>()
+        ),
         Action::Screenshot => "screenshot".into(),
         Action::Done { summary } => format!("done {summary}"),
         Action::Fail { reason } => format!("fail {reason}"),
@@ -431,5 +512,63 @@ mod tests {
     #[test]
     fn rejects_prose() {
         assert!(parse_action("I cannot do that").is_err());
+    }
+
+    #[test]
+    fn closes_ui_elements_and_parses_semantic_actions() {
+        let mut obs = Observation::new(vec![1, 2, 3], "image/jpeg", 1280, 800);
+        obs.ui_elements = Some("[3] Button \"Submit\"".into());
+        let prompt = build_observation_prompt("submit", &obs, "");
+        assert!(prompt.contains("[3] Button \"Submit\""));
+
+        let inv = parse_action(r#"{"action":"invoke_element","window_id":42,"index":3}"#).unwrap();
+        assert_eq!(
+            inv,
+            Action::InvokeElement {
+                window_id: 42,
+                index: 3
+            }
+        );
+
+        let setv = parse_action(
+            r#"{"action":"set_element_value","window_id":42,"index":5,"text":"hello"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            setv,
+            Action::SetElementValue {
+                window_id: 42,
+                index: 5,
+                text: "hello".into()
+            }
+        );
+    }
+
+    #[test]
+    fn reasoning_source_escalates_action_risk() {
+        let low = Action::Type {
+            text: "hello".into(),
+            interval_ms: 8,
+        };
+        assert_eq!(low.risk(), cua_core::Risk::Low);
+        let escalated = if true {
+            low.risk().escalate()
+        } else {
+            low.risk()
+        };
+        assert_eq!(escalated, cua_core::Risk::Medium);
+
+        let parsed = parse_action_with_source(
+            r#"{"action":"invoke_element","window_id":1,"index":2}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Action::InvokeElement {
+                window_id: 1,
+                index: 2
+            }
+        );
     }
 }

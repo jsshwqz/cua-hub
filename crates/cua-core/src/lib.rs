@@ -73,6 +73,60 @@ impl StepRecord {
     }
 }
 
+/// Normalized LLM token usage returned by an [`Engine`] across a step or run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineTokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+}
+
+impl EngineTokenUsage {
+    /// Extract OpenAI or Anthropic token usage counters from a JSON API response.
+    pub fn from_usage_json(v: &serde_json::Value) -> Self {
+        let u = &v["usage"];
+        let prompt = u["prompt_tokens"]
+            .as_u64()
+            .or_else(|| u["input_tokens"].as_u64())
+            .unwrap_or(0);
+        let completion = u["completion_tokens"]
+            .as_u64()
+            .or_else(|| u["output_tokens"].as_u64())
+            .unwrap_or(0);
+        let cache_read = u["cache_read_input_tokens"]
+            .as_u64()
+            .or_else(|| u["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .unwrap_or(0);
+        let cache_creation = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        let total = u["total_tokens"]
+            .as_u64()
+            .unwrap_or(prompt.saturating_add(completion));
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_creation,
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(other.cache_creation_tokens);
+    }
+}
+
 /// A strategy that decides the next action given the task and current screen.
 #[async_trait]
 pub trait Engine: Send + Sync {
@@ -92,4 +146,9 @@ pub trait Engine: Send + Sync {
 
     /// Optional hook called after the action was executed (or attempted).
     async fn on_action_result(&mut self, _record: &StepRecord) {}
+
+    /// Cumulative token usage tracked by this engine instance, if supported.
+    fn token_usage(&self) -> Option<EngineTokenUsage> {
+        None
+    }
 }

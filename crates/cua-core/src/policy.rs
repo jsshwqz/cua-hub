@@ -5,7 +5,7 @@
 //! CLI applies to a single `Action`. Duplicating the ladder is how two entry points
 //! end up disagreeing about what `--yes` buys.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::pin::Pin;
@@ -20,7 +20,7 @@ use crate::Risk;
 /// success, and callers that trusted it failed silently. The verdict is read back from
 /// the thing itself, so "answered and something moved" is never again the same word as
 /// "answered".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     /// A readable state of the target differs from before the action.
