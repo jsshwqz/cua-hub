@@ -707,6 +707,35 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         steps: executed_steps,
         token_usage,
     };
+    if let Some(db) = cua_core::state::global_db() {
+        let run_id = run_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("browser")
+            .to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+        let status = if report.outcome.is_success() {
+            "completed"
+        } else {
+            "failed"
+        };
+        let summary = report.outcome.summary(report.steps);
+        let _ = db.upsert_run(&cua_core::state::RunRow {
+            run_id: run_id.clone(),
+            goal: opts.task.clone(),
+            status: status.to_string(),
+            entry_point: "browser_task".to_string(),
+            engine: "browser".to_string(),
+            pause_reason: None,
+            token_usage: report.token_usage.total_tokens as i64,
+            started_at: now.clone(),
+            ended_at: Some(now),
+            final_verdict: Some(summary.clone()),
+            summary: Some(summary),
+            step_count: report.steps as i64,
+        });
+        let _ = db.set_run_token_usage(&run_id, report.token_usage.total_tokens as i64);
+    }
     std::fs::write(
         run_dir.join("outcome.json"),
         serde_json::to_vec_pretty(&json!({

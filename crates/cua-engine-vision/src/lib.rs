@@ -10,12 +10,45 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cua_core::{
-    Action, Engine, EngineKind, Error, MouseButton, Observation, Point, Result, StepRecord,
+    Action, Engine, EngineKind, EngineTokenUsage, Error, MouseButton, Observation, Point, Result,
+    StepRecord,
 };
 use serde_json::{json, Value};
 
 const API_VERSION: &str = "2023-06-01";
 const COMPUTER_BETA: &str = "computer-use-2025-01-24";
+
+/// Context management policy across multi-step vision loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextStrategy {
+    /// Keep history intact and mark ephemeral prompt-cache breakpoints.
+    #[default]
+    PromptCache,
+    /// Once user turns reach `trigger_turns`, prune old screenshot images to
+    /// preserve only the most recent `keep_recent` screenshots.
+    BatchPrune {
+        trigger_turns: usize,
+        keep_recent: usize,
+    },
+}
+
+impl ContextStrategy {
+    /// Read `CUA_HUB_CONTEXT_STRATEGY` (`prompt_cache` or `batch_prune`), defaulting to `PromptCache`.
+    pub fn from_env() -> Self {
+        match std::env::var("CUA_HUB_CONTEXT_STRATEGY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "batch_prune" | "prune" => Self::BatchPrune {
+                trigger_turns: 20,
+                keep_recent: 2,
+            },
+            _ => Self::PromptCache,
+        }
+    }
+}
 
 /// Configuration for the Anthropic provider.
 #[derive(Debug, Clone)]
@@ -75,6 +108,10 @@ impl Engine for VisionEngine {
     async fn on_action_result(&mut self, record: &StepRecord) {
         self.provider.note_result(record);
     }
+
+    fn token_usage(&self) -> Option<EngineTokenUsage> {
+        Some(self.provider.token_usage())
+    }
 }
 
 /// What an assistant turn asks of us.
@@ -104,6 +141,8 @@ pub struct AnthropicProvider {
     /// Result note for the tool use we just executed.
     pending_note: Option<String>,
     started: bool,
+    context_strategy: ContextStrategy,
+    usage: EngineTokenUsage,
 }
 
 impl AnthropicProvider {
@@ -122,7 +161,18 @@ impl AnthropicProvider {
             failed: Vec::new(),
             pending_note: None,
             started: false,
+            context_strategy: ContextStrategy::from_env(),
+            usage: EngineTokenUsage::default(),
         }
+    }
+
+    pub fn with_context_strategy(mut self, strategy: ContextStrategy) -> Self {
+        self.context_strategy = strategy;
+        self
+    }
+
+    pub fn token_usage(&self) -> EngineTokenUsage {
+        self.usage
     }
 
     /// Record the outcome of the last executed action for the next tool_result.
@@ -132,38 +182,47 @@ impl AnthropicProvider {
         }
     }
 
-    pub async fn next(&mut self, task: &str, obs: &Observation) -> Result<Action> {
-        if !self.started {
-            self.display = (obs.width, obs.height);
-            let mut content = vec![json!({ "type": "text", "text": format!("TASK: {task}") })];
-            if let Some(block) = tree_block(obs) {
-                content.push(block);
-            }
-            if let Some(block) = elements_block(obs) {
-                content.push(block);
-            }
-            content.push(image_block(obs));
-            self.messages
-                .push(json!({ "role": "user", "content": content }));
-            self.started = true;
-        } else if let Some(blocks) = self.take_ack(obs) {
+    fn prepare_user_message(&mut self, obs: &Observation) {
+        if let Some(blocks) = self.take_ack(obs) {
             self.messages
                 .push(json!({ "role": "user", "content": blocks }));
         } else if matches!(
             self.messages.last().and_then(|m| m["role"].as_str()),
             Some("assistant")
         ) {
-            self.messages.push(json!({
-                "role": "user",
-                "content": [
-                    { "type": "text", "text": "Continue with the task. Current screen attached." },
-                    image_block(obs)
-                ]
-            }));
+            let mut content = vec![
+                json!({ "type": "text", "text": "Continue with the task. Current screen attached." }),
+            ];
+            append_observation_blocks(&mut content, obs);
+            self.messages
+                .push(json!({ "role": "user", "content": content }));
+        }
+        if let ContextStrategy::BatchPrune {
+            trigger_turns,
+            keep_recent,
+        } = self.context_strategy
+        {
+            if self.messages.len() >= trigger_turns {
+                prune_old_screenshot_blocks(&mut self.messages, keep_recent);
+            }
+        }
+    }
+
+    pub async fn next(&mut self, task: &str, obs: &Observation) -> Result<Action> {
+        if !self.started {
+            self.display = (obs.width, obs.height);
+            let mut content = vec![json!({ "type": "text", "text": format!("TASK: {task}") })];
+            append_observation_blocks(&mut content, obs);
+            self.messages
+                .push(json!({ "role": "user", "content": content }));
+            self.started = true;
+        } else {
+            self.prepare_user_message(obs);
         }
 
         let body = self.request_body();
         let response = self.send_with_retry(&body).await?;
+        self.usage.add(EngineTokenUsage::from_usage_json(&response));
 
         let content = response["content"]
             .as_array()
@@ -280,13 +339,7 @@ impl AnthropicProvider {
             let note = self.pending_note.take().unwrap_or_else(|| "done".into());
             let mut content = vec![json!({ "type": "text", "text": note })];
             if attach_screen {
-                if let Some(block) = tree_block(obs) {
-                    content.push(block);
-                }
-                if let Some(block) = elements_block(obs) {
-                    content.push(block);
-                }
-                content.push(image_block(obs));
+                append_observation_blocks(&mut content, obs);
                 attach_screen = false;
             }
             blocks.push(json!({
@@ -305,13 +358,7 @@ impl AnthropicProvider {
         for (id, reason) in failed {
             let mut content = vec![json!({ "type": "text", "text": reason })];
             if attach_screen {
-                if let Some(block) = tree_block(obs) {
-                    content.push(block);
-                }
-                if let Some(block) = elements_block(obs) {
-                    content.push(block);
-                }
-                content.push(image_block(obs));
+                append_observation_blocks(&mut content, obs);
                 attach_screen = false;
             }
             blocks.push(json!({
@@ -353,10 +400,28 @@ impl AnthropicProvider {
     }
 
     fn request_body(&self) -> Value {
+        let mut system = json!([{
+            "type": "text",
+            "text": system_prompt(self.display.0, self.display.1)
+        }]);
+        let mut messages = self.messages.clone();
+        if self.context_strategy == ContextStrategy::PromptCache {
+            if let Some(sys_last) = system.as_array_mut().and_then(|a| a.last_mut()) {
+                sys_last["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            if let Some(last_msg) = messages.last_mut() {
+                if let Some(last_block) = last_msg["content"]
+                    .as_array_mut()
+                    .and_then(|a| a.last_mut())
+                {
+                    last_block["cache_control"] = json!({ "type": "ephemeral" });
+                }
+            }
+        }
         json!({
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
-            "system": system_prompt(self.display.0, self.display.1),
+            "system": system,
             "tools": [{
                 "type": "computer_20250124",
                 "name": "computer",
@@ -364,7 +429,7 @@ impl AnthropicProvider {
                 "display_height_px": self.display.1,
                 "display_number": 1
             }],
-            "messages": self.messages
+            "messages": messages
         })
     }
 
@@ -425,6 +490,49 @@ impl AnthropicProvider {
         Err(Error::Provider(
             last_err.unwrap_or_else(|| "provider call failed".into()),
         ))
+    }
+}
+
+fn append_observation_blocks(content: &mut Vec<Value>, obs: &Observation) {
+    if let Some(block) = tree_block(obs) {
+        content.push(block);
+    }
+    if let Some(block) = elements_block(obs) {
+        content.push(block);
+    }
+    content.push(image_block(obs));
+}
+
+/// Replace older `"type": "image"` blocks across `messages`, retaining the most
+/// recent `keep_recent` screenshots to bound multi-turn context size.
+pub fn prune_old_screenshot_blocks(messages: &mut [Value], keep_recent: usize) {
+    let mut image_positions: Vec<(usize, usize)> = Vec::new();
+    for (mi, msg) in messages.iter().enumerate() {
+        if let Some(blocks) = msg["content"].as_array() {
+            for (bi, block) in blocks.iter().enumerate() {
+                if block["type"].as_str() == Some("image") {
+                    image_positions.push((mi, bi));
+                } else if let Some(inner) = block["content"].as_array() {
+                    if inner.iter().any(|ib| ib["type"].as_str() == Some("image")) {
+                        image_positions.push((mi, bi));
+                    }
+                }
+            }
+        }
+    }
+    let to_prune = image_positions.len().saturating_sub(keep_recent);
+    for (mi, bi) in image_positions.into_iter().take(to_prune) {
+        if let Some(blocks) = messages[mi]["content"].as_array_mut() {
+            if blocks[bi]["type"].as_str() == Some("image") {
+                blocks[bi] = json!({ "type": "text", "text": "[earlier screenshot pruned]" });
+            } else if let Some(inner) = blocks[bi]["content"].as_array_mut() {
+                for ib in inner.iter_mut() {
+                    if ib["type"].as_str() == Some("image") {
+                        *ib = json!({ "type": "text", "text": "[earlier screenshot pruned]" });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -787,5 +895,62 @@ mod tests {
             Turn::Report { .. }
         ));
         assert!(engine.take_ack(&observation()).is_none(), "nothing owed");
+    }
+
+    #[test]
+    fn fallback_branch_closes_ui_elements_and_batch_prune_retains_latest_two() {
+        let mut engine = provider().with_context_strategy(ContextStrategy::BatchPrune {
+            trigger_turns: 20,
+            keep_recent: 2,
+        });
+        let mut obs = observation();
+        obs.ui_tree = Some("Root\n  Button \"Save\"".into());
+        obs.ui_elements = Some("[0] Button \"Save\"".into());
+
+        // Simulate 11 assistant+user cycles (22 messages), including fallback user turns.
+        for _ in 0..11 {
+            engine.messages.push(
+                json!({ "role": "assistant", "content": [{ "type": "text", "text": "thinking" }] }),
+            );
+            engine.prepare_user_message(&obs);
+        }
+
+        let last_content = engine.messages.last().unwrap()["content"]
+            .as_array()
+            .unwrap();
+        let joined: String = last_content
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("Element registry"),
+            "fallback user turn must retain ui_elements: {joined}"
+        );
+
+        let live_images = engine
+            .messages
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "image")
+            .count();
+        assert_eq!(
+            live_images, 2,
+            "BatchPrune must keep the latest 2 screenshots"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_strategy_injects_ephemeral_breakpoints() {
+        let mut engine = provider().with_context_strategy(ContextStrategy::PromptCache);
+        engine
+            .messages
+            .push(json!({ "role": "user", "content": [{ "type": "text", "text": "hi" }] }));
+        let body = engine.request_body();
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
     }
 }

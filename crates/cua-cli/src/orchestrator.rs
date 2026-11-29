@@ -321,11 +321,7 @@ async fn execute_step(
             ))
         }
         EngineKind::Vision | EngineKind::Code | EngineKind::Access => {
-            let kind = if kind == EngineKind::Access {
-                EngineKind::Vision
-            } else {
-                kind
-            };
+            let access_mode = kind == EngineKind::Access;
             let report = runner::run_task(RunOptions {
                 task: goal.to_string(),
                 max_steps: budget,
@@ -338,8 +334,8 @@ async fn execute_step(
                 max_edge: 1568,
                 run_dir: Some(step_dir.to_path_buf()),
                 settle_ms: 600,
-                ui_tree: false,
-                ui_elements: false,
+                ui_tree: access_mode,
+                ui_elements: access_mode,
                 supervise: false,
                 browser_headed: opts.headed,
                 approver: opts.approver.clone(),
