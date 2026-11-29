@@ -100,7 +100,8 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
         | Action::Fail { .. }
         | Action::RunCommand { .. }
         | Action::InvokeElement { .. }
-        | Action::SetElementValue { .. } => {}
+        | Action::SetElementValue { .. }
+        | Action::CallUser { .. } => {}
     }
     Ok(())
 }

@@ -184,7 +184,10 @@ pub async fn replay(opts: ReplayOptions) -> Result<ReplayReport> {
 
         let action = &record.action;
         match action {
-            Action::Done { .. } | Action::Fail { .. } | Action::Screenshot => {
+            Action::Done { .. }
+            | Action::Fail { .. }
+            | Action::CallUser { .. }
+            | Action::Screenshot => {
                 skipped += 1;
                 continue;
             }

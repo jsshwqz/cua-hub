@@ -93,6 +93,12 @@ pub enum Action {
         index: usize,
         text: String,
     },
+    /// Pause automation cleanly and request human intervention (CAPTCHA, 2FA login, payment, or ambiguity).
+    CallUser {
+        reason: String,
+        #[serde(default)]
+        prompt: String,
+    },
     /// Task completed successfully.
     Done { summary: String },
     /// Task cannot continue.
@@ -114,6 +120,7 @@ impl Action {
                 | Action::Wait { .. }
                 | Action::Done { .. }
                 | Action::Fail { .. }
+                | Action::CallUser { .. }
         )
     }
 
@@ -121,7 +128,7 @@ impl Action {
     pub fn risk(&self) -> Risk {
         match self {
             Action::Screenshot | Action::Move { .. } | Action::Wait { .. } => Risk::Safe,
-            Action::Done { .. } | Action::Fail { .. } => Risk::None,
+            Action::Done { .. } | Action::Fail { .. } | Action::CallUser { .. } => Risk::None,
             Action::Click { .. } | Action::Scroll { .. } | Action::InvokeElement { .. } => {
                 Risk::Low
             }

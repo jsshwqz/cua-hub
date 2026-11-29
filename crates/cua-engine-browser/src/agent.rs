@@ -63,6 +63,11 @@ pub enum BrowserAction {
     Fail {
         reason: String,
     },
+    /// Pause and hand control to the human user (e.g. CAPTCHA, 2FA, login, checkout).
+    CallUser {
+        reason: String,
+        prompt: String,
+    },
 }
 
 fn default_scroll() -> i32 {
@@ -168,7 +173,9 @@ impl BrowserAction {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            BrowserAction::Done { .. } | BrowserAction::Fail { .. }
+            BrowserAction::Done { .. }
+                | BrowserAction::Fail { .. }
+                | BrowserAction::CallUser { .. }
         )
     }
 
@@ -215,7 +222,9 @@ impl BrowserAction {
             | BrowserAction::TabSwitch { .. }
             | BrowserAction::TabClose { .. } => Risk::Low,
             // Nothing is fired at the browser for these; the run just stops.
-            BrowserAction::Done { .. } | BrowserAction::Fail { .. } => Risk::None,
+            BrowserAction::Done { .. }
+            | BrowserAction::Fail { .. }
+            | BrowserAction::CallUser { .. } => Risk::None,
         }
     }
 
@@ -247,6 +256,10 @@ impl BrowserAction {
             },
             BrowserAction::Done { summary } => format!("done: {summary}"),
             BrowserAction::Fail { reason } => format!("fail: {reason}"),
+            BrowserAction::CallUser { reason, prompt } => {
+                let preview: String = prompt.chars().take(60).collect();
+                format!("call_user ({reason}): {preview}")
+            }
         }
     }
 }
@@ -445,6 +458,11 @@ pub enum BrowserOutcome {
     StepLimit,
     /// Planned action, described as text (dry-run).
     DryRun(String),
+    /// Paused awaiting human intervention (CAPTCHA, login, 2FA, payment, or `call_user`).
+    PausedForHuman {
+        reason: String,
+        prompt: String,
+    },
 }
 
 impl BrowserOutcome {
@@ -454,6 +472,9 @@ impl BrowserOutcome {
             BrowserOutcome::Failed(s) => format!("failed: {s}"),
             BrowserOutcome::StepLimit => format!("stopped after {steps} steps"),
             BrowserOutcome::DryRun(s) => format!("dry-run planned: {s}"),
+            BrowserOutcome::PausedForHuman { reason, prompt } => {
+                format!("paused_human: {reason} ({prompt})")
+            }
         }
     }
 
@@ -471,6 +492,7 @@ pub struct BrowserReport {
     pub run_dir: PathBuf,
     pub steps: usize,
     pub token_usage: BrowserTokenUsage,
+    pub ledger: cua_core::RuntimeLedger,
 }
 
 pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
@@ -518,11 +540,19 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
 
     let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
     std::fs::create_dir_all(&run_dir)?;
+    let run_id = run_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("browser")
+        .to_string();
+    let started_at = chrono::Utc::now().to_rfc3339();
     let mut log = std::fs::File::create(run_dir.join("steps.jsonl"))?;
     let mut history: Vec<String> = Vec::new();
     let mut outcome = BrowserOutcome::StepLimit;
     let mut executed_steps = 0usize;
     let mut token_usage = BrowserTokenUsage::default();
+    let mut blocked_actions: u32 = 0;
+    let mut human_pauses: u32 = 0;
 
     for index in 0..opts.max_steps {
         if is_cancelled(&run_dir, opts.cancel.as_ref()) {
@@ -570,6 +600,34 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             record(&mut log, index, &fail_action, &note)?;
             executed_steps += 1;
             outcome = BrowserOutcome::Failed(note);
+            break;
+        }
+
+        if let Some(wall) = cua_core::security::detect_human_handoff_wall(
+            &summary.url,
+            &summary.title,
+            &summary.text,
+        ) {
+            let prompt = format!(
+                "Detected {wall} gate at {}. Complete verification or login in the browser and resume.",
+                if summary.url.is_empty() {
+                    "the current page"
+                } else {
+                    summary.url.as_str()
+                }
+            );
+            let call = BrowserAction::CallUser {
+                reason: wall.to_string(),
+                prompt: prompt.clone(),
+            };
+            record(&mut log, index, &call, &format!("paused_human ({wall})"))?;
+            record_pause_handoff(&run_dir, &run_id, wall, &prompt, &summary.url);
+            human_pauses += 1;
+            executed_steps += 1;
+            outcome = BrowserOutcome::PausedForHuman {
+                reason: wall.to_string(),
+                prompt,
+            };
             break;
         }
 
@@ -628,6 +686,22 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
                 outcome = BrowserOutcome::Failed(reason.clone());
                 break;
             }
+            BrowserAction::CallUser { reason, prompt } => {
+                record(
+                    &mut log,
+                    index,
+                    &action,
+                    &format!("paused_human ({reason})"),
+                )?;
+                record_pause_handoff(&run_dir, &run_id, reason, prompt, &summary.url);
+                human_pauses += 1;
+                executed_steps += 1;
+                outcome = BrowserOutcome::PausedForHuman {
+                    reason: reason.clone(),
+                    prompt: prompt.clone(),
+                };
+                break;
+            }
             _ => {}
         }
 
@@ -649,6 +723,7 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         {
             // Stop the run rather than skipping one step: the next plan would be built
             // on a page we deliberately did not touch.
+            blocked_actions += 1;
             let note = format!("blocked before execution: {refused}");
             record(&mut log, index, &action, &note)?;
             history.push(format!("#{index} {} => {note}", action.describe()));
@@ -701,23 +776,38 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
 
     let _ = session.close().await;
 
+    let ended_at = chrono::Utc::now().to_rfc3339();
+    let ledger = cua_core::RuntimeLedger {
+        started_at: started_at.clone(),
+        ended_at: ended_at.clone(),
+        duration_ms: task_start.elapsed().as_millis() as u64,
+        token_usage: cua_core::EngineTokenUsage {
+            prompt_tokens: token_usage.prompt_tokens,
+            completion_tokens: token_usage.completion_tokens,
+            total_tokens: token_usage.total_tokens,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        },
+        blocked_actions,
+        human_pauses,
+        healed_elements: 0,
+    };
     let report = BrowserReport {
         outcome,
         run_dir: run_dir.clone(),
         steps: executed_steps,
         token_usage,
+        ledger,
     };
     if let Some(db) = cua_core::state::global_db() {
-        let run_id = run_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("browser")
-            .to_string();
-        let now = chrono::Utc::now().to_rfc3339();
-        let status = if report.outcome.is_success() {
-            "completed"
-        } else {
-            "failed"
+        let (status, pause_reason, ended) = match &report.outcome {
+            BrowserOutcome::PausedForHuman { reason, prompt } => (
+                "paused_human",
+                Some(format!("paused_human ({reason}): {prompt}")),
+                None,
+            ),
+            _ if report.outcome.is_success() => ("completed", None, Some(ended_at)),
+            _ => ("failed", None, Some(ended_at)),
         };
         let summary = report.outcome.summary(report.steps);
         let _ = db.upsert_run(&cua_core::state::RunRow {
@@ -726,10 +816,10 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             status: status.to_string(),
             entry_point: "browser_task".to_string(),
             engine: "browser".to_string(),
-            pause_reason: None,
+            pause_reason,
             token_usage: report.token_usage.total_tokens as i64,
-            started_at: now.clone(),
-            ended_at: Some(now),
+            started_at,
+            ended_at: ended,
             final_verdict: Some(summary.clone()),
             summary: Some(summary),
             step_count: report.steps as i64,
@@ -743,11 +833,30 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             "outcome": report.outcome.summary(report.steps),
             "steps": report.steps,
             "token_usage": report.token_usage,
+            "ledger": report.ledger,
         }))?,
     )?;
     eprintln!("\n{}", report.outcome.summary(report.steps));
     eprintln!("artifacts: {}", run_dir.display());
     Ok(report)
+}
+
+fn record_pause_handoff(run_dir: &Path, run_id: &str, reason: &str, prompt: &str, url: &str) {
+    let pause_note = format!("paused_human ({reason}): {prompt}");
+    let _ = std::fs::write(
+        run_dir.join("pause.json"),
+        serde_json::to_vec_pretty(&json!({
+            "run_id": run_id,
+            "reason": reason,
+            "prompt": prompt,
+            "url": url,
+            "paused_at": chrono::Utc::now().to_rfc3339(),
+        }))
+        .unwrap_or_default(),
+    );
+    if let Some(db) = cua_core::state::global_db() {
+        let _ = db.pause_run(run_id, &pause_note);
+    }
 }
 
 pub async fn execute_wait(ms: u64, run_dir: &Path, cancel: Option<&Arc<AtomicBool>>) -> String {
@@ -849,7 +958,9 @@ async fn execute(
                 session.list_tabs().await?.len()
             ))
         }
-        BrowserAction::Done { .. } | BrowserAction::Fail { .. } => Ok("terminal".into()),
+        BrowserAction::Done { .. }
+        | BrowserAction::Fail { .. }
+        | BrowserAction::CallUser { .. } => Ok("terminal".into()),
     }
 }
 
@@ -999,12 +1110,20 @@ async fn ask(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let ax_wrapped = cua_core::security::wrap_untrusted_content(
+        "browser_ax",
+        &page.ax.chars().take(2500).collect::<String>(),
+    );
+    let text_wrapped = cua_core::security::wrap_untrusted_content(
+        "browser_text",
+        &page.text.chars().take(2000).collect::<String>(),
+    );
     let user_text = format!(
         "TASK: {task}\n\nURL: {}\nTITLE: {}\n\nACCESSIBILITY TREE (trimmed):\n{}\n\nPAGE TEXT (trimmed):\n{}\n\nRECENT STEPS:\n{}\n\nChoose one next action. JSON only.",
         page.url,
         page.title,
-        page.ax.chars().take(2500).collect::<String>(),
-        page.text.chars().take(2000).collect::<String>(),
+        ax_wrapped,
+        text_wrapped,
         trail
     );
 
@@ -1063,8 +1182,10 @@ Actions:\n\
 {\"action\":\"tab_close\",\"index\":0}            omit index to close current\n\
 {\"action\":\"done\",\"summary\":\"one line result\"}\n\
 {\"action\":\"fail\",\"reason\":\"...\"}\n\
+{\"action\":\"call_user\",\"reason\":\"captcha|login|payment|2fa|confirm\",\"prompt\":\"Instruction for user\"}\n\
 Rules: prefer `text=` selectors when you cannot see exact CSS. Selectors also match inside same-origin iframes. \
 Never issue 'scroll' to locate questions or inputs; click and type automatically scroll targets into view and resolve occlusions. \
+If you encounter a CAPTCHA, login/2FA wall, or checkout payment gate, immediately emit `call_user` instead of attempting to bypass it. \
 Use the accessibility tree for roles/names; use eval for reading data. \
 Do not submit forms, purchase, or log in unless the task explicitly asks. \
 Never repeat a failing action more than twice. When the goal is reached, reply done."
@@ -1130,6 +1251,13 @@ pub fn parse_browser_action(content: &str) -> Result<BrowserAction> {
             reason: value["reason"]
                 .as_str()
                 .unwrap_or("model reported failure")
+                .into(),
+        },
+        "call_user" => BrowserAction::CallUser {
+            reason: value["reason"].as_str().unwrap_or("human_required").into(),
+            prompt: value["prompt"]
+                .as_str()
+                .unwrap_or("Please complete this step in the browser and resume.")
                 .into(),
         },
         other => bail!("unsupported browser action: {other}"),
@@ -1826,5 +1954,29 @@ mod retry_tests {
         let steps = std::fs::read_to_string(run_dir.join("steps.jsonl")).expect("steps.jsonl");
         assert!(steps.contains("\"fail\""), "terminal Fail record: {steps}");
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn parses_call_user_and_marks_paused_outcome_non_terminal_success() {
+        let act = parse_browser_action(
+            r#"{"action":"call_user","reason":"captcha","prompt":"Solve reCAPTCHA"}"#,
+        )
+        .expect("parse call_user");
+        assert_eq!(
+            act,
+            BrowserAction::CallUser {
+                reason: "captcha".into(),
+                prompt: "Solve reCAPTCHA".into(),
+            }
+        );
+        assert!(act.is_terminal());
+        assert_eq!(act.risk(None), cua_core::Risk::None);
+
+        let paused = BrowserOutcome::PausedForHuman {
+            reason: "login".into(),
+            prompt: "Sign in".into(),
+        };
+        assert!(!paused.is_success());
+        assert!(paused.summary(2).contains("paused_human"));
     }
 }

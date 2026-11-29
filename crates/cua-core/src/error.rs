@@ -35,6 +35,9 @@ pub enum Error {
     #[error("configuration error: {0}")]
     Config(String),
 
+    #[error("security policy blocked: {0}")]
+    Policy(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

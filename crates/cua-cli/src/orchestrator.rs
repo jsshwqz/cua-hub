@@ -314,6 +314,15 @@ async fn execute_step(
             })
             .await?;
             let ok = report.outcome.is_success();
+            if matches!(
+                report.outcome,
+                cua_engine_browser::BrowserOutcome::PausedForHuman { .. }
+            ) {
+                tracing::warn!(
+                    step_dir = %report.run_dir.display(),
+                    "orchestrator browser step paused for human intervention"
+                );
+            }
             Ok((
                 report.outcome.summary(report.steps),
                 ok,
