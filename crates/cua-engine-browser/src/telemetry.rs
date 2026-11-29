@@ -1,0 +1,854 @@
+//! URL safety gate, compact accessibility tree formatting, shadow-DOM visibility
+//! scripts, and ring-buffered CDP Runtime/Network telemetry capture.
+
+use std::collections::{HashMap, VecDeque};
+
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Maximum URL length retained in network telemetry records.
+pub const MAX_TELEMETRY_URL_CHARS: usize = 255;
+
+/// Number of top-level navigations retained in the console/network ring buffer.
+pub const MAX_TELEMETRY_NAVIGATIONS: usize = 3;
+
+/// Maximum buffered console or network records across active buckets.
+pub const MAX_TELEMETRY_ENTRIES: usize = 200;
+
+/// HTTP header names whose values are always redacted from telemetry output.
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-auth-token",
+    "x-csrf-token",
+];
+
+/// Validate a URL before navigating or opening a browser tab.
+///
+/// By default only `http://`, `https://`, and `about:blank` are allowed.
+/// `file://`, `chrome://`, and `data:` require `allow_unsafe_schemes = true`;
+/// `javascript:` is always rejected.
+pub fn validate_browser_url(url: &str, allow_unsafe_schemes: bool) -> Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        bail!("URL must not be empty");
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once(':') else {
+        bail!("URL must include an http://, https://, or about:blank scheme: {trimmed}");
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" => {
+            if !rest.starts_with("//") {
+                bail!("malformed {scheme} URL (missing '//'): {trimmed}");
+            }
+            let authority = rest[2..].split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() {
+                bail!("{scheme} URL is missing host: {trimmed}");
+            }
+            Ok(())
+        }
+        "javascript" => {
+            bail!("refusing unsafe `javascript:` URL navigation; use eval only when explicitly permitted")
+        }
+        "file" | "chrome" | "data" => {
+            if allow_unsafe_schemes {
+                Ok(())
+            } else {
+                bail!(
+                    "scheme `{scheme}:` is disabled by default; set allow_unsafe_schemes=true (--allow-unsafe-schemes) to permit it"
+                )
+            }
+        }
+        other => {
+            if allow_unsafe_schemes && !other.is_empty() {
+                Ok(())
+            } else {
+                bail!("unsupported or unsafe URL scheme `{other}:` in {trimmed}")
+            }
+        }
+    }
+}
+
+/// Parse Chrome/Edge's `DevToolsActivePort` contents into `(port, ws_path)`.
+pub fn parse_devtools_active_port_contents(contents: &str) -> Result<(u16, String)> {
+    let mut lines = contents.lines().map(str::trim).filter(|l| !l.is_empty());
+    let port_str = lines
+        .next()
+        .ok_or_else(|| anyhow!("DevToolsActivePort missing line 1 (port)"))?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|e| anyhow!("invalid port `{port_str}` in DevToolsActivePort: {e}"))?;
+    if port == 0 {
+        bail!("DevToolsActivePort specified port 0");
+    }
+    let path = lines
+        .next()
+        .ok_or_else(|| anyhow!("DevToolsActivePort missing line 2 (WebSocket path)"))?;
+    if !path.starts_with('/') {
+        bail!("DevToolsActivePort line 2 must be a WebSocket path starting with `/`, got `{path}`");
+    }
+    Ok((port, path.to_string()))
+}
+
+/// JavaScript snippet checking visibility of a DOM element (`el`) including open shadow roots,
+/// opacity/visibility, bounding box, and cursor/hidden-file-input heuristics.
+pub const VISIBLE_JS: &str = r#"(el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+        return false;
+    }
+    const opacity = parseFloat(style.opacity);
+    const isHiddenFileOrChoice =
+        el.tagName === 'INPUT' &&
+        (el.type === 'file' || el.type === 'checkbox' || el.type === 'radio') &&
+        (el.labels && el.labels.length > 0);
+    if (opacity <= 0.05 && !isHiddenFileOrChoice) {
+        return false;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+        return isHiddenFileOrChoice;
+    }
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    return rect.bottom > 0 && rect.right > 0 && rect.left < vw && rect.top < vh;
+}"#;
+
+/// JavaScript snippet reporting top-most hit-test blocker info at viewport `(x, y)`,
+/// piercing open shadow roots to identify the true obstructing control.
+pub const BLOCKER_AT_JS: &str = r#"(x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+    }
+    if (!hit) return null;
+    const st = window.getComputedStyle(hit);
+    const rect = hit.getBoundingClientRect();
+    return {
+        tag: hit.tagName,
+        id: hit.id || null,
+        class_name: typeof hit.className === 'string' ? hit.className : null,
+        position: st ? st.position : null,
+        cursor: st ? st.cursor : null,
+        rect: { x: rect.left, y: rect.top, w: rect.width, h: rect.height }
+    };
+}"#;
+
+/// Shared deep DOM element lookup expression (piercing open `shadowRoot` and same-origin `iframe`s).
+pub const FIND_ELEMENT_DEEP_JS: &str = r#"((root) => {
+    const walkRoots = (r, visitor) => {
+        if (!r) return null;
+        const direct = visitor(r);
+        if (direct) return direct;
+        let nodes = [];
+        try { nodes = r.querySelectorAll('*'); } catch (e) {}
+        for (const el of nodes) {
+            if (el.shadowRoot) {
+                const hit = walkRoots(el.shadowRoot, visitor);
+                if (hit) return hit;
+            }
+            if (el.tagName === 'IFRAME') {
+                try {
+                    if (el.contentDocument) {
+                        const hit = walkRoots(el.contentDocument, visitor);
+                        if (hit) return hit;
+                    }
+                } catch (e) {}
+            }
+        }
+        return null;
+    };
+    const collect = (r, out) => {
+        if (!r) return out;
+        try {
+            out.push(...r.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link],[role=textbox],li,label,[tabindex]'));
+        } catch (err) {}
+        try {
+            for (const el of r.querySelectorAll('*')) {
+                if (el.shadowRoot) collect(el.shadowRoot, out);
+                if (el.tagName === 'IFRAME') {
+                    try {
+                        if (el.contentDocument) collect(el.contentDocument, out);
+                    } catch (err) {}
+                }
+            }
+        } catch (err) {}
+        return out;
+    };
+    if (raw.startsWith('text=')) {
+        const needle = raw.slice(5).toLowerCase();
+        const isCursorInteractive = (e) => {
+            if (!e || e.nodeType !== 1) return false;
+            try {
+                const st = window.getComputedStyle(e);
+                return st && st.cursor === 'pointer';
+            } catch (err) { return false; }
+        };
+        const pool = collect(document, []);
+        return pool.find(e => ((e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('placeholder') || '').toLowerCase().includes(needle)))
+            || collect(document, []).find(e => isCursorInteractive(e) && (e.innerText || '').toLowerCase().includes(needle))
+            || null;
+    }
+    return walkRoots(root || document, (r) => {
+        try { return r.querySelector(raw); } catch (err) { return null; }
+    });
+})(document)"#;
+
+/// Compact accessibility node candidate with a stable `<frame>-<backendNodeId>` ref.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AxCandidate {
+    pub ref_id: String,
+    pub frame_prefix: String,
+    pub backend_node_id: i64,
+    pub role: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+const INTERACTIVE_OR_LANDMARK_ROLES: &[&str] = &[
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "combobox",
+    "checkbox",
+    "radio",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "tab",
+    "switch",
+    "slider",
+    "spinbutton",
+    "option",
+    "heading",
+    "StaticText",
+];
+
+/// Truncate text safely at UTF-8 char boundaries.
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn extract_ax_prop(node: &Value, prop_name: &str) -> Option<String> {
+    node.get("properties")?
+        .as_array()?
+        .iter()
+        .find(|p| p["name"].as_str() == Some(prop_name))
+        .and_then(|p| p["value"]["value"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Convert raw CDP `Accessibility.getFullAXTree` `nodes` into compact [`AxCandidate`] entries
+/// and prompt text:
+/// - Prunes `generic` / `none` / `InlineTextBox` / ignored noise.
+/// - Aggregates consecutive `StaticText` nodes into single lines.
+/// - Assigns deterministic `<frame_prefix>-<backendNodeId>` refs when `backendDOMNodeId` exists.
+pub fn format_ax_candidates(
+    nodes: &[Value],
+    frame_prefix: &str,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (Vec<AxCandidate>, String) {
+    let mut candidates = Vec::new();
+    let mut out = String::new();
+    let mut pending_text: Option<(String, Option<i64>)> = None;
+
+    let flush_text = |pending: &mut Option<(String, Option<i64>)>,
+                      candidates: &mut Vec<AxCandidate>,
+                      out: &mut String|
+     -> bool {
+        let Some((text, bid)) = pending.take() else {
+            return true;
+        };
+        let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            return true;
+        }
+        let clipped = truncate_chars(&compact, 140);
+        let ref_id = bid
+            .map(|id| format!("{frame_prefix}-{id}"))
+            .unwrap_or_else(|| format!("{frame_prefix}-text"));
+        let line = format!("[{ref_id}] text: {clipped}\n");
+        if out.len() + line.len() > max_bytes || candidates.len() >= max_lines {
+            return false;
+        }
+        out.push_str(&line);
+        candidates.push(AxCandidate {
+            ref_id,
+            frame_prefix: frame_prefix.to_string(),
+            backend_node_id: bid.unwrap_or(0),
+            role: "text".to_string(),
+            name: clipped,
+            value: None,
+        });
+        true
+    };
+
+    for node in nodes {
+        if node["ignored"].as_bool().unwrap_or(true) {
+            continue;
+        }
+        let role = node["role"]["value"].as_str().unwrap_or_default().trim();
+        if role.is_empty() || matches!(role, "generic" | "none" | "InlineTextBox" | "LineBreak") {
+            continue;
+        }
+        let name = node["name"]["value"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let value = node["value"]["value"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let bid = node["backendDOMNodeId"].as_i64();
+
+        if role == "StaticText" {
+            if name.is_empty() {
+                continue;
+            }
+            match &mut pending_text {
+                Some((buf, _)) if buf.len() + name.len() < 140 => {
+                    if !buf.is_empty() {
+                        buf.push(' ');
+                    }
+                    buf.push_str(&name);
+                }
+                _ => {
+                    if !flush_text(&mut pending_text, &mut candidates, &mut out) {
+                        return (candidates, out);
+                    }
+                    pending_text = Some((name, bid));
+                }
+            }
+            continue;
+        }
+
+        if !flush_text(&mut pending_text, &mut candidates, &mut out) {
+            return (candidates, out);
+        }
+
+        let is_kept_role =
+            INTERACTIVE_OR_LANDMARK_ROLES.contains(&role) || !name.is_empty() || value.is_some();
+        if !is_kept_role || (name.is_empty() && value.is_none()) {
+            continue;
+        }
+
+        let Some(node_id) = bid else {
+            // Non-text controls without a backendDOMNodeId have no actionable DOM target;
+            // still surface headings if named cleanly.
+            if role == "heading" && !name.is_empty() {
+                let line = format!("- heading: {}\n", truncate_chars(&name, 120));
+                if out.len() + line.len() > max_bytes || candidates.len() >= max_lines {
+                    return (candidates, out);
+                }
+                out.push_str(&line);
+            }
+            continue;
+        };
+
+        let ref_id = format!("{frame_prefix}-{node_id}");
+        let mut details = String::new();
+        if !name.is_empty() {
+            details.push_str(&format!(" \"{}\"", truncate_chars(&name, 100)));
+        }
+        if let Some(v) = &value {
+            details.push_str(&format!(" val=\"{}\"", truncate_chars(v, 60)));
+        }
+        if let Some(checked) = extract_ax_prop(node, "checked") {
+            details.push_str(&format!(" checked={checked}"));
+        }
+        let line = format!("[{ref_id}] {role}{details}\n");
+        if out.len() + line.len() > max_bytes || candidates.len() >= max_lines {
+            return (candidates, out);
+        }
+        out.push_str(&line);
+        candidates.push(AxCandidate {
+            ref_id,
+            frame_prefix: frame_prefix.to_string(),
+            backend_node_id: node_id,
+            role: role.to_string(),
+            name: truncate_chars(&name, 100),
+            value,
+        });
+    }
+
+    let _ = flush_text(&mut pending_text, &mut candidates, &mut out);
+    (candidates, out)
+}
+
+/// Redact sensitive HTTP header values while preserving safe header names and values.
+pub fn redact_headers(headers: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        let val = if SENSITIVE_HEADERS.contains(&lower.as_str()) {
+            "[REDACTED]".to_string()
+        } else {
+            truncate_chars(v.as_str().unwrap_or(&v.to_string()), 160)
+        };
+        out.push((k.clone(), val));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// A recorded browser console log or uncaught runtime exception.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConsoleEntry {
+    pub nav_epoch: u64,
+    pub level: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    pub repeat_count: u32,
+}
+
+/// A recorded HTTP request/response summary from CDP `Network.*` events.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkEntry {
+    pub nav_epoch: u64,
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<(String, String)>,
+}
+
+/// Bounded ring buffer holding CDP Runtime/Network events across the last
+/// [`MAX_TELEMETRY_NAVIGATIONS`] top-level navigations.
+#[derive(Debug, Default)]
+pub struct EventBuffer {
+    nav_epoch: u64,
+    console: VecDeque<ConsoleEntry>,
+    network: VecDeque<NetworkEntry>,
+    network_index: HashMap<String, usize>,
+}
+
+impl EventBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advance top-level navigation epoch and evict events older than the last
+    /// [`MAX_TELEMETRY_NAVIGATIONS`] navigations.
+    pub fn advance_navigation(&mut self) {
+        self.nav_epoch = self.nav_epoch.saturating_add(1);
+        let min_epoch = self
+            .nav_epoch
+            .saturating_sub((MAX_TELEMETRY_NAVIGATIONS as u64).saturating_sub(1));
+        while self
+            .console
+            .front()
+            .is_some_and(|e| e.nav_epoch < min_epoch)
+        {
+            self.console.pop_front();
+        }
+        let mut evicted = false;
+        while self
+            .network
+            .front()
+            .is_some_and(|e| e.nav_epoch < min_epoch)
+        {
+            self.network.pop_front();
+            evicted = true;
+        }
+        if evicted {
+            self.rebuild_network_index();
+        }
+    }
+
+    fn rebuild_network_index(&mut self) {
+        self.network_index.clear();
+        for (i, entry) in self.network.iter().enumerate() {
+            self.network_index.insert(entry.request_id.clone(), i);
+        }
+    }
+
+    /// Record a console entry, coalescing consecutive identical entries via `repeat_count`.
+    pub fn record_console(
+        &mut self,
+        level: impl Into<String>,
+        text: impl Into<String>,
+        url: Option<String>,
+        line: Option<u64>,
+    ) {
+        let level = level.into();
+        let text = truncate_chars(&text.into(), 500);
+        let url = url.map(|u| truncate_chars(&u, MAX_TELEMETRY_URL_CHARS));
+        if let Some(last) = self.console.back_mut() {
+            if last.nav_epoch == self.nav_epoch
+                && last.level == level
+                && last.text == text
+                && last.url == url
+                && last.line == line
+            {
+                last.repeat_count = last.repeat_count.saturating_add(1);
+                return;
+            }
+        }
+        if self.console.len() >= MAX_TELEMETRY_ENTRIES {
+            self.console.pop_front();
+        }
+        self.console.push_back(ConsoleEntry {
+            nav_epoch: self.nav_epoch,
+            level,
+            text,
+            url,
+            line,
+            repeat_count: 1,
+        });
+    }
+
+    /// Record a `Network.requestWillBeSent` event with URL truncation & header redaction.
+    pub fn record_network_request(
+        &mut self,
+        request_id: String,
+        method: String,
+        url: &str,
+        resource_type: Option<String>,
+        headers: Option<&serde_json::Map<String, Value>>,
+    ) {
+        if self.network.len() >= MAX_TELEMETRY_ENTRIES {
+            self.network.pop_front();
+            self.rebuild_network_index();
+        }
+        let idx = self.network.len();
+        self.network.push_back(NetworkEntry {
+            nav_epoch: self.nav_epoch,
+            request_id: request_id.clone(),
+            method,
+            url: truncate_chars(url, MAX_TELEMETRY_URL_CHARS),
+            status: None,
+            resource_type,
+            failed_error: None,
+            request_headers: headers.map(redact_headers).unwrap_or_default(),
+        });
+        self.network_index.insert(request_id, idx);
+    }
+
+    /// Update status code from `Network.responseReceived`.
+    pub fn record_network_response(&mut self, request_id: &str, status: u16) {
+        if let Some(&idx) = self.network_index.get(request_id) {
+            if let Some(entry) = self.network.get_mut(idx) {
+                entry.status = Some(status);
+            }
+        }
+    }
+
+    /// Record network failure text from `Network.loadingFailed`.
+    pub fn record_network_failed(&mut self, request_id: &str, error_text: String) {
+        if let Some(&idx) = self.network_index.get(request_id) {
+            if let Some(entry) = self.network.get_mut(idx) {
+                entry.failed_error = Some(truncate_chars(&error_text, 200));
+            }
+        }
+    }
+
+    /// Ingest a raw CDP event JSON object (`{ "method": ..., "params": ... }`).
+    /// Returns `Some((session_id, target_id))` if a new OOPIF target attached via `Target.attachedToTarget`.
+    pub fn ingest_cdp_event(&mut self, event: &Value) -> Option<(String, String)> {
+        let method = event["method"].as_str()?;
+        let params = &event["params"];
+        match method {
+            "Page.frameNavigated" => {
+                if params["frame"].get("parentId").is_none()
+                    || params["frame"]["parentId"].is_null()
+                {
+                    self.advance_navigation();
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                let level = params["type"].as_str().unwrap_or("log").to_string();
+                let text = params["args"]
+                    .as_array()
+                    .map(|args| {
+                        args.iter()
+                            .map(|a| {
+                                a["value"]
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| a["description"].as_str().map(str::to_string))
+                                    .unwrap_or_else(|| a["value"].to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let top_frame = &params["stackTrace"]["callFrames"][0];
+                let url = top_frame["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let line = top_frame["lineNumber"].as_u64();
+                self.record_console(level, text, url, line);
+            }
+            "Runtime.exceptionThrown" => {
+                let details = &params["exceptionDetails"];
+                let msg = details["exception"]["description"]
+                    .as_str()
+                    .or_else(|| details["text"].as_str())
+                    .unwrap_or("uncaught exception")
+                    .to_string();
+                let url = details["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let line = details["lineNumber"].as_u64();
+                self.record_console("error", msg, url, line);
+            }
+            "Log.entryAdded" => {
+                let entry = &params["entry"];
+                let level = entry["level"].as_str().unwrap_or("info").to_string();
+                let text = entry["text"].as_str().unwrap_or_default().to_string();
+                let url = entry["url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let line = entry["lineNumber"].as_u64();
+                self.record_console(level, text, url, line);
+            }
+            "Network.requestWillBeSent" => {
+                let req_id = params["requestId"].as_str().unwrap_or_default().to_string();
+                let method_str = params["request"]["method"]
+                    .as_str()
+                    .unwrap_or("GET")
+                    .to_string();
+                let url = params["request"]["url"].as_str().unwrap_or_default();
+                let rtype = params["type"].as_str().map(str::to_string);
+                let headers = params["request"]["headers"].as_object();
+                if !req_id.is_empty() && !url.is_empty() {
+                    self.record_network_request(req_id, method_str, url, rtype, headers);
+                }
+            }
+            "Network.responseReceived" => {
+                if let Some(req_id) = params["requestId"].as_str() {
+                    if let Some(status) = params["response"]["status"].as_u64() {
+                        self.record_network_response(req_id, status.min(u16::MAX as u64) as u16);
+                    }
+                }
+            }
+            "Network.loadingFailed" => {
+                if let Some(req_id) = params["requestId"].as_str() {
+                    let err = params["errorText"]
+                        .as_str()
+                        .unwrap_or("loading failed")
+                        .to_string();
+                    self.record_network_failed(req_id, err);
+                }
+            }
+            "Target.attachedToTarget" => {
+                let sid = params["sessionId"].as_str()?;
+                let tid = params["targetInfo"]["targetId"]
+                    .as_str()
+                    .unwrap_or_default();
+                let kind = params["targetInfo"]["type"].as_str().unwrap_or_default();
+                if !sid.is_empty() && matches!(kind, "iframe" | "page") {
+                    return Some((sid.to_string(), tid.to_string()));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Return up to `limit` most recent console entries.
+    pub fn console_logs(&self, limit: usize) -> Vec<ConsoleEntry> {
+        let n = self.console.len().min(limit.max(1));
+        self.console
+            .iter()
+            .skip(self.console.len() - n)
+            .cloned()
+            .collect()
+    }
+
+    /// Return up to `limit` most recent network entries.
+    pub fn network_logs(&self, limit: usize) -> Vec<NetworkEntry> {
+        let n = self.network.len().min(limit.max(1));
+        self.network
+            .iter()
+            .skip(self.network.len() - n)
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn url_scheme_gate_allows_safe_and_blocks_unsafe_by_default() {
+        assert!(validate_browser_url("https://example.com/path?a=1", false).is_ok());
+        assert!(validate_browser_url("http://127.0.0.1:8080", false).is_ok());
+        assert!(validate_browser_url("about:blank", false).is_ok());
+        assert!(validate_browser_url("ABOUT:BLANK", false).is_ok());
+
+        for unsafe_url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "data:text/html,hi",
+            "ftp://example.com",
+            "not-a-url",
+            "",
+        ] {
+            assert!(
+                validate_browser_url(unsafe_url, false).is_err(),
+                "expected `{unsafe_url}` to be rejected by default"
+            );
+        }
+
+        // Opt-in allows file/chrome/data, still rejects javascript:.
+        assert!(validate_browser_url("file:///tmp/test.html", true).is_ok());
+        assert!(validate_browser_url("data:text/plain,ok", true).is_ok());
+        assert!(validate_browser_url("chrome://version", true).is_ok());
+        assert!(validate_browser_url("javascript:alert(1)", true).is_err());
+    }
+
+    #[test]
+    fn parse_devtools_active_port_validates_port_and_path() {
+        let (port, path) = parse_devtools_active_port_contents("9222\n/devtools/browser/abc-123\n")
+            .expect("valid active port file");
+        assert_eq!(port, 9222);
+        assert_eq!(path, "/devtools/browser/abc-123");
+
+        assert!(parse_devtools_active_port_contents("0\n/devtools/browser/x\n").is_err());
+        assert!(parse_devtools_active_port_contents("9222\nrelative/path\n").is_err());
+        assert!(parse_devtools_active_port_contents("abc\n/devtools/browser/x\n").is_err());
+        assert!(parse_devtools_active_port_contents("9222\n").is_err());
+    }
+
+    #[test]
+    fn format_ax_candidates_prunes_generic_merges_static_text_and_formats_refs() {
+        let nodes = vec![
+            json!({ "ignored": true, "role": { "value": "RootWebArea" } }),
+            json!({ "ignored": false, "role": { "value": "generic" }, "name": { "value": "wrap" }, "backendDOMNodeId": 1 }),
+            json!({ "ignored": false, "role": { "value": "StaticText" }, "name": { "value": "Hello" }, "backendDOMNodeId": 10 }),
+            json!({ "ignored": false, "role": { "value": "StaticText" }, "name": { "value": "World" }, "backendDOMNodeId": 11 }),
+            json!({
+                "ignored": false,
+                "role": { "value": "button" },
+                "name": { "value": "Submit Order" },
+                "backendDOMNodeId": 42
+            }),
+            json!({
+                "ignored": false,
+                "role": { "value": "checkbox" },
+                "name": { "value": "Agree" },
+                "properties": [{ "name": "checked", "value": { "value": "true" } }],
+                "backendDOMNodeId": 43
+            }),
+        ];
+        let (cands, text) = format_ax_candidates(&nodes, "f0", 50, 4000);
+        assert!(!text.contains("generic"));
+        assert!(text.contains("[f0-10] text: Hello World"), "got:\n{text}");
+        assert!(
+            text.contains("[f0-42] button \"Submit Order\""),
+            "got:\n{text}"
+        );
+        assert!(
+            text.contains("[f0-43] checkbox \"Agree\" checked=true"),
+            "got:\n{text}"
+        );
+        assert_eq!(cands.len(), 3);
+        assert_eq!(cands[1].ref_id, "f0-42");
+        assert_eq!(cands[1].backend_node_id, 42);
+    }
+
+    #[test]
+    fn event_buffer_dedups_console_redacts_headers_truncates_url_and_keeps_3_navs() {
+        let mut buf = EventBuffer::new();
+        buf.record_console(
+            "error",
+            "boom",
+            Some("https://a.com/app.js".into()),
+            Some(12),
+        );
+        buf.record_console(
+            "error",
+            "boom",
+            Some("https://a.com/app.js".into()),
+            Some(12),
+        );
+        buf.record_console("warn", "heads up", None, None);
+
+        let logs = buf.console_logs(10);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].repeat_count, 2);
+        assert_eq!(logs[1].repeat_count, 1);
+
+        let long_url = format!("https://example.com/{}", "x".repeat(300));
+        let mut hdrs = serde_json::Map::new();
+        hdrs.insert("Authorization".into(), json!("Bearer super-secret-token"));
+        hdrs.insert("Cookie".into(), json!("session=abc"));
+        hdrs.insert("Content-Type".into(), json!("application/json"));
+        buf.record_network_request(
+            "req-1".into(),
+            "POST".into(),
+            &long_url,
+            Some("XHR".into()),
+            Some(&hdrs),
+        );
+        buf.record_network_response("req-1", 401);
+
+        let net = buf.network_logs(10);
+        assert_eq!(net.len(), 1);
+        assert!(net[0].url.chars().count() <= MAX_TELEMETRY_URL_CHARS + 1);
+        assert_eq!(net[0].status, Some(401));
+        assert!(net[0]
+            .request_headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "[REDACTED]"));
+        assert!(net[0]
+            .request_headers
+            .iter()
+            .any(|(k, v)| k == "Cookie" && v == "[REDACTED]"));
+        assert!(net[0]
+            .request_headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "application/json"));
+
+        // Advance through 3 new top-level navigations: epoch 0 entries must be evicted!
+        buf.advance_navigation(); // epoch 1
+        buf.record_console("info", "nav1", None, None);
+        buf.advance_navigation(); // epoch 2
+        buf.advance_navigation(); // epoch 3 -> keeps epochs 1, 2, 3 (evicts epoch 0)
+
+        let kept = buf.console_logs(10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "nav1");
+        assert!(buf.network_logs(10).is_empty());
+    }
+}

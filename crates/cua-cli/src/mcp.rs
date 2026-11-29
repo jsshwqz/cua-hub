@@ -2287,6 +2287,16 @@ async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
                 Ok(t) => t,
                 Err(e) => return e,
             };
+            let transport = match cua_engine_browser::BrowserTransport::from_options(
+                args["transport"].as_str(),
+                args["profile_dir"].as_str().map(PathBuf::from),
+                args["cdp_url"].as_str().map(str::to_string),
+                args["steel_api"].as_str().map(str::to_string),
+                args["steel_api_key"].as_str().map(str::to_string),
+            ) {
+                Ok(t) => t,
+                Err(e) => return tool_err(e),
+            };
             let opts = cua_engine_browser::BrowserRunOptions {
                 task,
                 max_steps: args["max_steps"].as_u64().unwrap_or(15) as u32,
@@ -2308,6 +2318,9 @@ async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
                     .as_u64()
                     .map(std::time::Duration::from_millis),
                 cancel: None,
+                transport,
+                target_query: args["target_query"].as_str().map(str::to_string),
+                allow_unsafe_schemes: args["allow_unsafe_schemes"].as_bool().unwrap_or(false),
             };
             match cua_engine_browser::run_task(opts).await {
                 Ok(report) => {
@@ -2315,12 +2328,17 @@ async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
                         "summary": report.outcome.summary(report.steps),
                         "success": report.outcome.is_success(),
                         "steps": report.steps,
+                        "token_usage": report.token_usage,
                         "artifacts": report.run_dir.to_string_lossy(),
                     });
                     tool_ok(json!([{ "type": "text", "text": payload.to_string() }]))
                 }
                 Err(e) => tool_err(e),
             }
+        }
+        "browser_open" | "browser_close" | "browser_navigate" | "browser_state"
+        | "browser_click" | "browser_type" | "browser_console" | "browser_network" => {
+            handle_browser_session_tool(name, args).await
         }
         "list_runs" => {
             let limit = args["limit"].as_u64().unwrap_or(20) as usize;
@@ -3480,6 +3498,291 @@ async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
     }
 }
 
+type SharedBrowser = Arc<tokio::sync::Mutex<cua_engine_browser::BrowserSession>>;
+static BROWSER_SESSIONS: OnceLock<Mutex<HashMap<String, SharedBrowser>>> = OnceLock::new();
+static NEXT_BROWSER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn browser_sessions() -> &'static Mutex<HashMap<String, SharedBrowser>> {
+    BROWSER_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_browser_session(session_id: &str) -> std::result::Result<SharedBrowser, Value> {
+    browser_sessions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| {
+            tool_err(format!(
+                "unknown browser session `{session_id}`; call `browser_open` first"
+            ))
+        })
+}
+
+/// Resolve plain `text` or an environment-variable secret (`secret_env`) for `browser_type`.
+/// Returns `(actual_text, safe_log_label)` so secret values never leave Rust memory into logs/results.
+fn resolve_browser_type_payload(args: &Value) -> std::result::Result<(String, String), Value> {
+    let secret_env = args["secret_env"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let plain_text = args["text"].as_str();
+    match (secret_env, plain_text) {
+        (Some(_), Some(_)) => Err(tool_err("pass either `text` or `secret_env`, not both")),
+        (Some(var_name), None) => {
+            let val = std::env::var(var_name).map_err(|_| {
+                tool_err(format!(
+                    "secret_env `{var_name}` is not set in the server environment"
+                ))
+            })?;
+            if val.is_empty() {
+                return Err(tool_err(format!(
+                    "secret_env `{var_name}` is set but empty"
+                )));
+            }
+            Ok((val, format!("<secret:env:{var_name}>")))
+        }
+        (None, Some(t)) => Ok((t.to_string(), format!("{} chars", t.chars().count()))),
+        (None, None) => Err(tool_err(
+            "`browser_type` requires either `text` or `secret_env`",
+        )),
+    }
+}
+
+async fn handle_browser_session_tool(name: &str, args: &Value) -> Value {
+    let sid_arg = args["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match name {
+        "browser_open" => {
+            let allow_unsafe = args["allow_unsafe_schemes"].as_bool().unwrap_or(false);
+            if let Some(url) = args["start_url"].as_str() {
+                if let Err(e) = cua_engine_browser::validate_browser_url(url, allow_unsafe) {
+                    return tool_err(e);
+                }
+            }
+            let transport = match cua_engine_browser::BrowserTransport::from_options(
+                args["transport"].as_str(),
+                args["profile_dir"].as_str().map(PathBuf::from),
+                args["cdp_url"].as_str().map(str::to_string),
+                args["steel_api"].as_str().map(str::to_string),
+                args["steel_api_key"].as_str().map(str::to_string),
+            ) {
+                Ok(t) => t,
+                Err(e) => return tool_err(e),
+            };
+            let opts = cua_engine_browser::LaunchOptions {
+                headed: args["headed"].as_bool().unwrap_or(false),
+                start_url: args["start_url"].as_str().map(str::to_string),
+                window_size: (
+                    args["width"].as_u64().unwrap_or(1440) as u32,
+                    args["height"].as_u64().unwrap_or(900) as u32,
+                ),
+                transport,
+                target_query: args["target_query"].as_str().map(str::to_string),
+                allow_unsafe_schemes: allow_unsafe,
+            };
+            let mut session = match cua_engine_browser::launch(opts).await {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            if let Some(url) = args["start_url"].as_str() {
+                let _ = session.navigate(url).await;
+            }
+            let summary = session.page_summary().await.ok();
+            let sid = sid_arg.map(str::to_string).unwrap_or_else(|| {
+                format!(
+                    "browser-{}",
+                    NEXT_BROWSER_ID.fetch_add(1, Ordering::Relaxed)
+                )
+            });
+            browser_sessions()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(sid.clone(), Arc::new(tokio::sync::Mutex::new(session)));
+            tool_ok(json!({
+                "ok": true,
+                "session_id": sid,
+                "url": summary.as_ref().map(|s| s.url.as_str()).unwrap_or(""),
+                "title": summary.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+            }))
+        }
+        "browser_close" => {
+            let sid = sid_arg.unwrap_or("default");
+            let removed = browser_sessions()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(sid);
+            let Some(shared) = removed else {
+                return tool_err(format!("no open browser session `{sid}`"));
+            };
+            let mut session = shared.lock().await;
+            let _ = session.close().await;
+            tool_ok(json!({ "ok": true, "closed": sid }))
+        }
+        "browser_navigate" => {
+            let sid = sid_arg.unwrap_or("default");
+            let url = match required_str(args, "url") {
+                Ok(u) => u,
+                Err(e) => return e,
+            };
+            let allow_unsafe = args["allow_unsafe_schemes"].as_bool().unwrap_or(false);
+            if let Err(e) = cua_engine_browser::validate_browser_url(&url, allow_unsafe) {
+                return tool_err(e);
+            }
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            if let Err(e) = session.navigate(&url).await {
+                return tool_err(e);
+            }
+            session.drain_events().await;
+            let summary = session.page_summary().await.ok();
+            tool_ok(json!({
+                "ok": true,
+                "session_id": sid,
+                "url": summary.as_ref().map(|s| s.url.as_str()).unwrap_or(&url),
+                "title": summary.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+            }))
+        }
+        "browser_state" => {
+            let sid = sid_arg.unwrap_or("default");
+            let max_ax = args["max_ax"].as_u64().unwrap_or(100) as usize;
+            let include_shot = args["include_screenshot"].as_bool().unwrap_or(false);
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            session.drain_events().await;
+            let summary = match session.page_summary().await {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            let candidates = session.ax_candidates(max_ax).await.unwrap_or_default();
+            let mut parts = vec![json!({
+                "type": "text",
+                "text": json!({
+                    "session_id": sid,
+                    "url": summary.url,
+                    "title": summary.title,
+                    "ax_tree": summary.ax,
+                    "candidates": candidates,
+                })
+                .to_string()
+            })];
+            if include_shot {
+                if let Ok(bytes) = session.screenshot_jpeg(70).await {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    parts.push(json!({ "type": "image", "data": b64, "mimeType": "image/jpeg" }));
+                }
+            }
+            tool_ok(parts)
+        }
+        "browser_click" => {
+            let sid = sid_arg.unwrap_or("default");
+            let ref_id = args["ref_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let selector = args["selector"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ref_id.is_none() && selector.is_none() {
+                return tool_err("`browser_click` requires `ref_id` or `selector`");
+            }
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            let res = match ref_id {
+                Some(r) => session.click_ref(r).await,
+                None => session.click(selector.unwrap_or_default()).await,
+            };
+            session.drain_events().await;
+            match res {
+                Ok(note) => tool_ok(json!({ "ok": true, "note": note })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "browser_type" => {
+            let sid = sid_arg.unwrap_or("default");
+            let ref_id = args["ref_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let selector = args["selector"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ref_id.is_none() && selector.is_none() {
+                return tool_err("`browser_type` requires `ref_id` or `selector`");
+            }
+            let (payload, safe_label) = match resolve_browser_type_payload(args) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            let res = match ref_id {
+                Some(r) => session.type_ref(r, &payload).await,
+                None => {
+                    session
+                        .type_text(selector.unwrap_or_default(), &payload)
+                        .await
+                }
+            };
+            session.drain_events().await;
+            match res {
+                Ok(note) => {
+                    let display = if args["secret_env"].as_str().is_some() {
+                        format!("typed {safe_label}")
+                    } else {
+                        note
+                    };
+                    tool_ok(json!({ "ok": true, "note": display }))
+                }
+                Err(e) => tool_err(e),
+            }
+        }
+        "browser_console" => {
+            let sid = sid_arg.unwrap_or("default");
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            session.drain_events().await;
+            let entries = session.console_logs(limit);
+            tool_ok(json!({ "ok": true, "count": entries.len(), "entries": entries }))
+        }
+        "browser_network" => {
+            let sid = sid_arg.unwrap_or("default");
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            session.drain_events().await;
+            let entries = session.network_logs(limit);
+            tool_ok(json!({ "ok": true, "count": entries.len(), "entries": entries }))
+        }
+        _ => tool_err(format!("unknown browser tool `{name}`")),
+    }
+}
+
 fn tool_defs() -> Value {
     let mut defs = json!([
         {
@@ -4041,6 +4344,107 @@ fn tool_defs() -> Value {
                     }
                 },
                 "required": ["resume_token"]
+            }
+        },
+        {
+            "name": "browser_open",
+            "description": "Open or attach a browser session over CDP (`ephemeral`, `persistent` profile_dir, `cdp_attach`, or `steel_api`). Returns `session_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "transport": { "type": "string", "enum": ["ephemeral", "persistent", "cdp_attach", "steel_api"] },
+                    "headed": { "type": "boolean", "default": false },
+                    "start_url": { "type": "string" },
+                    "profile_dir": { "type": "string" },
+                    "cdp_url": { "type": "string" },
+                    "steel_api": { "type": "string" },
+                    "target_query": { "type": "string" },
+                    "allow_unsafe_schemes": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "browser_close",
+            "description": "Gracefully close or detach a browser session opened with browser_open (never closes pre-existing user tabs or persistent profile files).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" }
+                }
+            }
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate an active browser session to `url` (validated by scheme gate).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "url": { "type": "string" },
+                    "allow_unsafe_schemes": { "type": "boolean", "default": false }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_state",
+            "description": "Inspect the active browser tab: URL, title, compact accessibility tree (`<frame>-<backendNodeId>` refs), and optional JPEG screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "include_screenshot": { "type": "boolean", "default": false },
+                    "max_ax": { "type": "integer", "default": 100 }
+                }
+            }
+        },
+        {
+            "name": "browser_click",
+            "description": "Click an element in an open browser session by `ref_id` (`f0-42`) or CSS/text selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "browser_type",
+            "description": "Type into an input/editable control by `ref_id` or CSS/text selector. Prefer `secret_env` for passwords/tokens so secret values never enter LLM text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "secret_env": { "type": "string", "description": "Environment variable name holding secret text to inject without exposing it in prompts/logs" }
+                }
+            }
+        },
+        {
+            "name": "browser_console",
+            "description": "Read ring-buffered console messages and uncaught exceptions across the last 3 top-level navigations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "limit": { "type": "integer", "default": 50 }
+                }
+            }
+        },
+        {
+            "name": "browser_network",
+            "description": "Read ring-buffered network requests/responses (sensitive headers redacted; URLs truncated).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "limit": { "type": "integer", "default": 50 }
+                }
             }
         }
     ]);
@@ -5310,5 +5714,59 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn tool_list_includes_fine_grained_browser_tools() {
+        let names: Vec<String> = tool_defs()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        for expected in [
+            "browser_open",
+            "browser_close",
+            "browser_navigate",
+            "browser_state",
+            "browser_click",
+            "browser_type",
+            "browser_console",
+            "browser_network",
+        ] {
+            assert!(names.contains(&expected.to_string()), "missing {expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_type_resolves_secret_env_without_leaking_value_and_gates_urls() {
+        let missing = call_tool_single(
+            "browser_type",
+            &json!({ "selector": "#pw", "secret_env": "CUA_NONEXISTENT_SECRET_VAR_XYZ" }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+        assert!(missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CUA_NONEXISTENT_SECRET_VAR_XYZ"));
+
+        std::env::set_var("CUA_TEST_SECRET_TOKEN_M1", "super-secret-xyz");
+        let (val, label) = resolve_browser_type_payload(&json!({
+            "selector": "#pw",
+            "secret_env": "CUA_TEST_SECRET_TOKEN_M1"
+        }))
+        .unwrap();
+        assert_eq!(val, "super-secret-xyz");
+        assert!(!label.contains("super-secret-xyz"));
+        assert!(label.contains("CUA_TEST_SECRET_TOKEN_M1"));
+        std::env::remove_var("CUA_TEST_SECRET_TOKEN_M1");
+
+        let blocked_url = call_tool_single(
+            "browser_open",
+            &json!({ "start_url": "javascript:alert(1)" }),
+        )
+        .await;
+        assert_eq!(blocked_url["isError"], true);
     }
 }

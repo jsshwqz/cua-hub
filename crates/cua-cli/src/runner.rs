@@ -185,6 +185,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             approver: opts.approver.clone(),
             timeout: None,
             cancel: None,
+            ..Default::default()
         })
         .await?;
         let outcome = match report.outcome {

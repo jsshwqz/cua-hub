@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
     let mut session = launch(cua_engine_browser::LaunchOptions {
         headed: false,
         start_url: Some(url.clone()),
+        allow_unsafe_schemes: true,
         ..Default::default()
     })
     .await

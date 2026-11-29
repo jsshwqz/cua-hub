@@ -343,11 +343,18 @@ pub struct BrowserRunOptions {
     /// The same three switches the single-action path uses. They live here because
     /// this loop plans and fires its own actions, and a gate that only guards the
     /// other path is a gate with a door in it.
+    /// Permit high-risk actions (arbitrary JS eval). Never implied by `yes`.
     pub yes: bool,
     pub allow_high: bool,
     pub approver: Option<cua_core::policy::Approver>,
     pub timeout: Option<Duration>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Explicit transport strategy (ephemeral, persistent, cdp_attach, steel_api).
+    pub transport: Option<cdp::BrowserTransport>,
+    /// Optional tab URL/title filter when attaching to an external browser.
+    pub target_query: Option<String>,
+    /// Allow `file://`, `data:`, or `chrome://` URLs (`false` by default).
+    pub allow_unsafe_schemes: bool,
 }
 
 impl Default for BrowserRunOptions {
@@ -371,7 +378,49 @@ impl Default for BrowserRunOptions {
             approver: None,
             timeout: None,
             cancel: None,
+            transport: None,
+            target_query: None,
+            allow_unsafe_schemes: false,
         }
+    }
+}
+
+/// Accumulated token usage reported by the LLM endpoint across browser steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl BrowserTokenUsage {
+    /// Extract usage fields from an OpenAI/Anthropic-shaped JSON response object.
+    pub fn from_response(value: &Value) -> Self {
+        let u = &value["usage"];
+        let prompt = u["prompt_tokens"]
+            .as_u64()
+            .or_else(|| u["input_tokens"].as_u64())
+            .unwrap_or(0);
+        let completion = u["completion_tokens"]
+            .as_u64()
+            .or_else(|| u["output_tokens"].as_u64())
+            .unwrap_or(0);
+        let total = u["total_tokens"]
+            .as_u64()
+            .unwrap_or(prompt.saturating_add(completion));
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
     }
 }
 
@@ -421,6 +470,7 @@ pub struct BrowserReport {
     pub outcome: BrowserOutcome,
     pub run_dir: PathBuf,
     pub steps: usize,
+    pub token_usage: BrowserTokenUsage,
 }
 
 pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
@@ -441,6 +491,9 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
     let mut session = cdp::launch(LaunchOptions {
         headed: opts.headed,
         start_url: opts.start_url.clone(),
+        transport: opts.transport.clone(),
+        target_query: opts.target_query.clone(),
+        allow_unsafe_schemes: opts.allow_unsafe_schemes,
         ..Default::default()
     })
     .await
@@ -469,6 +522,7 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
     let mut history: Vec<String> = Vec::new();
     let mut outcome = BrowserOutcome::StepLimit;
     let mut executed_steps = 0usize;
+    let mut token_usage = BrowserTokenUsage::default();
 
     for index in 0..opts.max_steps {
         if is_cancelled(&run_dir, opts.cancel.as_ref()) {
@@ -524,9 +578,9 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         // written through the normal exit — same shape as the screenshot
         // failure path above. Losing the audit trail to a model hiccup was
         // the whole defect.
-        let (action, source) =
+        let (action, source, step_usage) =
             match ask(&http, &config, &opts.task, &summary, &history, &shot).await {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(e) => {
                     let note = format!("model failed at browser step {index}: {e:#}");
                     eprintln!("[{index:02}] {note}");
@@ -539,6 +593,7 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
                     break;
                 }
             };
+        token_usage.add(step_usage);
         let base_risk = action.risk(Some(&summary.url));
         let risk = if source == ActionSource::Reasoning {
             base_risk.escalate()
@@ -644,10 +699,13 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 
+    let _ = session.close().await;
+
     let report = BrowserReport {
         outcome,
         run_dir: run_dir.clone(),
         steps: executed_steps,
+        token_usage,
     };
     std::fs::write(
         run_dir.join("outcome.json"),
@@ -655,6 +713,7 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             "task": opts.task,
             "outcome": report.outcome.summary(report.steps),
             "steps": report.steps,
+            "token_usage": report.token_usage,
         }))?,
     )?;
     eprintln!("\n{}", report.outcome.summary(report.steps));
@@ -820,7 +879,7 @@ async fn ask_once(
     url: &str,
     config: &OpenAiConfig,
     body: &Value,
-) -> Result<(BrowserAction, ActionSource), AskFailure> {
+) -> Result<(BrowserAction, ActionSource, BrowserTokenUsage), AskFailure> {
     let result = http
         .post(url)
         .bearer_auth(&config.api_key)
@@ -851,6 +910,7 @@ async fn ask_once(
             text.chars().take(300).collect::<String>()
         ),
     })?;
+    let usage = BrowserTokenUsage::from_response(&value);
     let message = &value["choices"][0]["message"];
     let content = message["content"].as_str().unwrap_or_default();
     if content.trim().is_empty() {
@@ -862,7 +922,7 @@ async fn ask_once(
                 // fallback that fails to parse is a content error like any
                 // other and joins the retry loop.
                 return parse_browser_action(reasoning)
-                    .map(|action| (action, ActionSource::Reasoning))
+                    .map(|action| (action, ActionSource::Reasoning, usage))
                     .map_err(|e| AskFailure::Content {
                         class: "reasoning parse",
                         err: format!("reasoning fallback parse failed: {e}"),
@@ -878,7 +938,7 @@ async fn ask_once(
         });
     }
     parse_browser_action(content)
-        .map(|action| (action, ActionSource::Content))
+        .map(|action| (action, ActionSource::Content, usage))
         .map_err(|e| AskFailure::Content {
             class: "action parse",
             err: e.to_string(),
@@ -892,7 +952,7 @@ async fn ask(
     page: &PageSummary,
     history: &[String],
     screenshot: &[u8],
-) -> Result<(BrowserAction, ActionSource)> {
+) -> Result<(BrowserAction, ActionSource, BrowserTokenUsage)> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(screenshot);
 
@@ -1627,7 +1687,7 @@ mod retry_tests {
         ]);
         let http = reqwest::Client::new();
         let shot = vec![0u8; 16];
-        let (action, source) = ask(&http, &config(base), "t", &page(), &[], &shot)
+        let (action, source, _) = ask(&http, &config(base), "t", &page(), &[], &shot)
             .await
             .expect("second attempt must succeed");
         assert_eq!(count.load(Ordering::SeqCst), 2, "exactly one retry");
@@ -1669,7 +1729,7 @@ mod retry_tests {
         ]);
         let http = reqwest::Client::new();
         let shot = vec![0u8; 16];
-        let (action, _) = ask(&http, &config(base), "t", &page(), &[], &shot)
+        let (action, _, _) = ask(&http, &config(base), "t", &page(), &[], &shot)
             .await
             .expect("retry after 5xx must succeed");
         assert_eq!(count.load(Ordering::SeqCst), 2);
@@ -1679,6 +1739,26 @@ mod retry_tests {
             !sent[1].contains("NOTE:"),
             "transport retry keeps the original body"
         );
+    }
+
+    #[test]
+    fn token_usage_parses_openai_and_anthropic_fields() {
+        let openai = json!({
+            "usage": { "prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150 }
+        });
+        let u1 = BrowserTokenUsage::from_response(&openai);
+        assert_eq!(u1.prompt_tokens, 120);
+        assert_eq!(u1.completion_tokens, 30);
+        assert_eq!(u1.total_tokens, 150);
+
+        let anthropic = json!({
+            "usage": { "input_tokens": 200, "output_tokens": 45 }
+        });
+        let mut total = u1;
+        total.add(BrowserTokenUsage::from_response(&anthropic));
+        assert_eq!(total.prompt_tokens, 320);
+        assert_eq!(total.completion_tokens, 75);
+        assert_eq!(total.total_tokens, 395);
     }
 
     /// ④ Run-level: a persistently failing model ends the run as a Failed
