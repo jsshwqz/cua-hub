@@ -18,8 +18,60 @@ pub struct RunSummary {
     pub modified: String,
 }
 
-/// List recent runs under `root` (usually `.runs`), newest first.
+/// List recent runs, preferring SQLite state when available and falling back
+/// to filesystem scanning under `root` (usually `.runs`).
 pub fn list_runs(root: &Path, limit: usize) -> Result<Vec<RunSummary>> {
+    // Opportunistically migrate legacy run dirs into SQLite so future queries
+    // are served from the DB. Best-effort: ignore migration errors.
+    if let Some(db) = cua_core::state::global_db() {
+        let _ = cua_core::state::migrate_legacy_runs_root(db, root);
+        if let Ok(rows) = db.list_runs(limit) {
+            let out = rows
+                .into_iter()
+                .map(|r| {
+                    let modified = r
+                        .ended_at
+                        .clone()
+                        .or_else(|| Some(r.started_at.clone()))
+                        .unwrap_or_default();
+                    let outcome = r
+                        .summary
+                        .clone()
+                        .or_else(|| r.final_verdict.clone())
+                        .unwrap_or_else(|| r.status.clone());
+                    RunSummary {
+                        dir: root.join(&r.run_id),
+                        task: r.goal,
+                        outcome,
+                        steps: r.step_count.max(0) as u64,
+                        modified,
+                    }
+                })
+                .collect::<Vec<_>>();
+            if !out.is_empty() || !has_filesystem_runs(root) {
+                return Ok(out);
+            }
+        }
+    }
+
+    list_runs_from_fs(root, limit)
+}
+
+fn has_filesystem_runs(root: &Path) -> bool {
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && (path.join("steps.jsonl").exists() || path.join("outcome.json").exists())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn list_runs_from_fs(root: &Path, limit: usize) -> Result<Vec<RunSummary>> {
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {
         for entry in entries.flatten() {

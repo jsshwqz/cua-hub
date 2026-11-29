@@ -137,19 +137,32 @@ impl TakeoverState {
     }
 }
 
+/// Win32 `MSLLHOOKSTRUCT.flags` bit for programmatic `SendInput` mouse events (`LLMHF_INJECTED`).
+/// Distinct from `LLKHF_INJECTED` (`0x10`, bit 4), which applies only to `KBDLLHOOKSTRUCT`.
+#[cfg(any(windows, test))]
+const LLMHF_INJECTED: u32 = 0x0000_0001;
+/// Win32 `MSLLHOOKSTRUCT.flags` bit for lower-IL injected mouse events (`LLMHF_LOWER_IL_INJECTED`).
+#[cfg(any(windows, test))]
+const LLMHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_injected_mouse_event(flags: u32) -> bool {
+    flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
+}
+
 #[cfg(windows)]
 pub use imp::spawn_takeover_shared;
 
 #[cfg(windows)]
 mod imp {
-    use super::{now_ms, TakeoverState};
+    use super::{is_injected_mouse_event, now_ms, TakeoverState};
     use std::sync::Arc;
     use std::time::Duration;
 
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_KEYUP, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_CONTROL, VK_MENU,
+        KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_CONTROL, VK_MENU,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT,
@@ -180,9 +193,9 @@ mod imp {
         let msg = wparam.0 as u32;
         if code >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            // MSLLHOOKSTRUCT.flags is a plain u32 (unlike the keyboard
-            // struct's newtype), so mask the injected bit directly.
-            if ms.flags & LLKHF_INJECTED.0 == 0 && crate::supervise::supervision_enabled() {
+            // MSLLHOOKSTRUCT.flags uses LLMHF_INJECTED (0x01) / LLMHF_LOWER_IL_INJECTED (0x02),
+            // NOT LLKHF_INJECTED (0x10).
+            if !is_injected_mouse_event(ms.flags) && crate::supervise::supervision_enabled() {
                 if let Some(st) = super::shared_state() {
                     st.note_human_input(now_ms());
                 }
@@ -214,19 +227,19 @@ mod imp {
             let _ = RegisterHotKey(
                 None,
                 HK_TOGGLE,
-                MOD_CONTROL | MOD_NOREPEAT,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('H' as u16),
             );
             let _ = RegisterHotKey(
                 None,
                 HK_STOP,
-                MOD_CONTROL | MOD_NOREPEAT,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('X' as u16),
             );
             let _ = RegisterHotKey(
                 None,
                 HK_BAR,
-                MOD_CONTROL | MOD_NOREPEAT,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('O' as u16),
             );
 
@@ -418,5 +431,13 @@ mod tests {
         assert_eq!(st.status(), STOPPED);
         st.reset_running();
         assert_eq!(st.status(), RUNNING);
+    }
+
+    #[test]
+    fn injected_mouse_flags_match_llmhf_not_llkhf() {
+        assert!(!is_injected_mouse_event(0));
+        assert!(is_injected_mouse_event(0x01)); // LLMHF_INJECTED
+        assert!(is_injected_mouse_event(0x02)); // LLMHF_LOWER_IL_INJECTED
+        assert!(!is_injected_mouse_event(0x10)); // LLKHF_INJECTED is keyboard-only
     }
 }

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.7-blue.svg" alt="Latest Release"></a>
+  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.1.8-blue.svg" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License"></a>
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-brightgreen.svg" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg" alt="Platform Support">

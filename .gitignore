@@ -1,5 +1,6 @@
 /target
 /dist/
+data/
 **/*.rs.bk
 .runs/
 .DS_Store

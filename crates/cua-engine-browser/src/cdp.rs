@@ -146,13 +146,19 @@ impl Default for LaunchOptions {
 }
 
 pub struct BrowserSession {
-    child: Child,
-    profile_dir: PathBuf,
+    child: Option<Child>,
+    profile_dir: Option<PathBuf>,
+    /// True when `cua-hub` spawned the browser process and owns its ephemeral
+    /// profile directory; false when attached to an existing external browser.
+    owned: bool,
     ws: Ws,
     next_id: u64,
     pub port: u16,
     /// Target id of the page we are attached to.
     target_id: String,
+    /// Flattened CDP session id returned by `Target.attachToTarget` when attached
+    /// through a browser-level WebSocket endpoint.
+    session_id: Option<String>,
     /// Whether the browser has a window on screen for a cursor to follow.
     headed: bool,
     /// `devicePixelRatio` as it read while the page was certainly unzoomed. Page
@@ -168,9 +174,17 @@ pub struct TabInfo {
     pub url: String,
 }
 
+fn should_teardown_profile(owned: bool, profile_dir: Option<&Path>) -> bool {
+    owned && profile_dir.is_some_and(|p| !p.as_os_str().is_empty())
+}
+
 impl Drop for BrowserSession {
     fn drop(&mut self) {
-        teardown(Some(&mut self.child), &self.profile_dir);
+        if should_teardown_profile(self.owned, self.profile_dir.as_deref()) {
+            if let Some(dir) = self.profile_dir.as_deref() {
+                teardown(self.child.as_mut(), dir);
+            }
+        }
     }
 }
 
@@ -657,12 +671,14 @@ async fn launch_with(
 
     let (child, profile_dir) = pending.commit();
     let mut session = BrowserSession {
-        child,
-        profile_dir,
+        child: Some(child),
+        profile_dir: Some(profile_dir),
+        owned: true,
         ws,
         next_id: 1,
         port,
         target_id,
+        session_id: None,
         headed: opts.headed,
         base_dpr: None,
         pointer: None,
@@ -749,8 +765,8 @@ const ENSURE_VISIBLE_AND_HIT_TEST_JS: &str = r#"((root, rawSel, allowRemediate) 
         return { ok: false, code: 'POINTER_EVENTS_DISABLED', remedy: 'target_interactive_parent_or_label' };
     }
 
-    // Click proxy detection (e.g. .numberCover, label, radio within custom containers)
-    const proxy = el.querySelector ? (el.querySelector('.numberCover, [onclick*="choose"], input, label') || el) : el;
+    // Click proxy detection (label / inner input within custom containers)
+    const proxy = el.querySelector ? (el.querySelector('input, label') || el) : el;
     const targetEl = proxy || el;
 
     // Action-internalized scroll
@@ -858,11 +874,21 @@ const ENSURE_VISIBLE_AND_HIT_TEST_JS: &str = r#"((root, rawSel, allowRemediate) 
 /// on both sides so the bytes mean something.
 const PIXEL_DIFF_QUALITY: u8 = 30;
 
+fn build_cdp_message(id: u64, method: &str, params: Value, session_id: Option<&str>) -> Value {
+    let mut msg = json!({ "id": id, "method": method, "params": params });
+    if let Some(sid) = session_id {
+        if !method.starts_with("Target.") && !method.starts_with("Browser.") {
+            msg["sessionId"] = json!(sid);
+        }
+    }
+    msg
+}
+
 impl BrowserSession {
     async fn send(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let msg = json!({ "id": id, "method": method, "params": params });
+        let msg = build_cdp_message(id, method, params, self.session_id.as_deref());
         self.ws
             .send(Message::Text(msg.to_string().into()))
             .await
@@ -1160,8 +1186,8 @@ impl BrowserSession {
                 const num = (v) => (v === null || v === undefined) ? null : v;
                 const aria = el.getAttribute ? el.getAttribute('aria-expanded') : null;
 
-                // Layer 5: Custom component highlight classes (answer-title, active, selected, checked, etc.)
-                const activeClasses = ['answer-title', 'active', 'selected', 'checked', 'is-active', 'is-checked', 'layui-form-radioed'];
+                // Layer 5: Generic active/selected component highlight classes
+                const activeClasses = ['active', 'selected', 'checked', 'is-active', 'is-checked'];
                 let customSelected = false;
                 if (el.classList) {{
                     for (const c of activeClasses) {{
@@ -1332,8 +1358,8 @@ impl BrowserSession {
                 const raw = {sel};
                 const el = ({FIND});
                 if (!el) return 'NOT_FOUND';
-                // Click proxy detection (e.g. .numberCover, label)
-                const proxy = el.querySelector ? (el.querySelector('.numberCover, [onclick*="choose"], input, label') || el) : el;
+                // Click proxy detection (label / inner input)
+                const proxy = el.querySelector ? (el.querySelector('input, label') || el) : el;
                 proxy.click();
                 return 'OK';
             }})()"#,
@@ -1652,12 +1678,14 @@ impl BrowserSession {
             .await
             .with_context(|| format!("failed to connect to {ws_url}"))?;
         let mut session = Self {
-            child: Command::new("cmd").args(["/c", "exit"]).spawn()?,
-            profile_dir: PathBuf::new(),
+            child: None,
+            profile_dir: None,
+            owned: false,
             ws,
             next_id: 1,
             port: 0,
             target_id: String::new(),
+            session_id: None,
             // Someone else's browser: we cannot tell whether it has a window on
             // this screen, so no cursor is moved here. Pointing at the wrong
             // thing is worse than pointing at nothing.
@@ -1687,12 +1715,13 @@ impl BrowserSession {
             .ok_or_else(|| anyhow!("target has no targetId"))?
             .to_string();
         session.target_id = target_id.clone();
-        let _ = session
+        let attached = session
             .send(
                 "Target.attachToTarget",
                 json!({ "targetId": target_id, "flatten": true }),
             )
             .await?;
+        session.session_id = attached["sessionId"].as_str().map(str::to_string);
         Ok(session)
     }
 
@@ -2294,7 +2323,10 @@ mod tests {
         let session = launch_with(&binary, LaunchOptions::default(), 80)
             .await
             .expect("launch a real browser");
-        let dir = session.profile_dir.clone();
+        let dir = session
+            .profile_dir
+            .clone()
+            .expect("owned launch must have a profile directory");
         let port = session.port;
         assert!(
             dir.is_dir(),
@@ -2603,19 +2635,19 @@ mod tests {
   }
 
   /* 用例 6: 自定义非原生单选组件 */
-  ul.question-options { list-style: none; padding: 0; }
-  li.option-title {
+  ul.custom-options { list-style: none; padding: 0; }
+  li.option-item {
     display: flex; align-items: center; padding: 8px; margin: 4px 0;
     border: 1px solid #ccc; cursor: pointer;
   }
-  li.option-title .numberCover {
+  li.option-item label.option-badge {
     width: 24px; height: 24px; line-height: 24px; text-align: center;
     background: #eee; border-radius: 50%; margin-right: 10px;
   }
-  li.option-title.answer-title {
+  li.option-item.is-active {
     background: #e6f7ff; border-color: #1890ff; color: #1890ff; font-weight: bold;
   }
-  li.option-title.answer-title .numberCover {
+  li.option-item.is-active label.option-badge {
     background: #1890ff; color: white;
   }
 
@@ -2625,28 +2657,28 @@ mod tests {
 </head>
 <body>
   <header class="fixed-top" id="sticky-header">
-    <h3>考场吸顶悬浮导航栏 (80px)</h3>
+    <h3>吸顶悬浮导航栏 (80px)</h3>
   </header>
   <div class="spacer-top"></div>
 
   <!-- 用例 1 & 5: 受到吸顶栏可能遮挡的表单输入框 -->
   <div id="sticky-test-box" style="margin: 20px; padding: 10px; border: 1px solid #aaa;">
     <h4>吸顶遮挡避障测试区</h4>
-    <label for="input-problem-7">填空题目 7：</label>
-    <input id="input-problem-7" type="text" placeholder="请输入答案">
+    <label for="input-field-7">输入项 7：</label>
+    <input id="input-field-7" type="text" placeholder="请输入文本">
   </div>
 
-  <!-- 用例 6: 自定义控件与点击代理 (numberCover + answer-title) -->
-  <div id="q8-custom-box" style="margin: 20px; padding: 10px; border: 1px solid #aaa;">
-    <h4>单选第 8 题：最富有美国特色的电影类型</h4>
-    <ul class="question-options">
-      <li class="option-title" id="opt-A" onclick="selectOpt(this)">
-        <div class="numberCover" onclick="event.stopPropagation(); selectOpt(this.parentElement);">A</div>
-        <div>开发片</div>
+  <!-- 用例 6: 自定义控件与点击代理 (label + is-active) -->
+  <div id="custom-option-box" style="margin: 20px; padding: 10px; border: 1px solid #aaa;">
+    <h4>自定义单选组</h4>
+    <ul class="custom-options">
+      <li class="option-item" id="opt-A" onclick="selectOpt(this)">
+        <label class="option-badge" onclick="event.stopPropagation(); selectOpt(this.parentElement);">A</label>
+        <div>选项 A</div>
       </li>
-      <li class="option-title" id="opt-D" onclick="selectOpt(this)">
-        <div class="numberCover" onclick="event.stopPropagation(); selectOpt(this.parentElement);">D</div>
-        <div>西部片</div>
+      <li class="option-item" id="opt-D" onclick="selectOpt(this)">
+        <label class="option-badge" onclick="event.stopPropagation(); selectOpt(this.parentElement);">D</label>
+        <div>选项 D</div>
       </li>
     </ul>
   </div>
@@ -2657,7 +2689,7 @@ mod tests {
       <h5>Section 1: 导读</h5>
     </div>
     <div class="snap-section" style="background: #f0f5ff;" id="snap-sec-2">
-      <h5>Section 2: 目标题目</h5>
+      <h5>Section 2: 目标区域</h5>
       <input type="checkbox" id="snap-checkbox"> <label for="snap-checkbox">Snap目标勾选</label>
     </div>
   </div>
@@ -2676,20 +2708,20 @@ mod tests {
 
   <!-- 用例 7: 富文本 iframe 协议化聚焦与追加 -->
   <div style="margin: 20px;">
-    <h4>富文本论述题</h4>
+    <h4>富文本编辑器</h4>
     <iframe id="ueditor_0" style="width: 100%; height: 160px; border: 1px solid #ccc;"></iframe>
   </div>
 
   <!-- 用例 2: 超长页面提交按钮 -->
   <div class="deep-spacer"></div>
   <div style="padding: 30px; text-align: center;">
-    <button id="deep-submit" onclick="this.setAttribute('data-submitted', 'true');" style="padding: 10px 20px;">最终交卷</button>
+    <button id="deep-submit" onclick="this.setAttribute('data-submitted', 'true');" style="padding: 10px 20px;">提交表单</button>
   </div>
 
   <script>
     function selectOpt(li) {
-      document.querySelectorAll('#q8-custom-box li.option-title').forEach(el => el.classList.remove('answer-title'));
-      li.classList.add('answer-title');
+      document.querySelectorAll('#custom-option-box li.option-item').forEach(el => el.classList.remove('is-active'));
+      li.classList.add('is-active');
     }
 
     // 初始化富文本 iframe 内容
@@ -2722,20 +2754,19 @@ mod tests {
         // -------------------------------------------------------------
         // 目标输入框在顶栏下方，调用 type_text 会自动通过 Layer 3 吸顶避障补偿并写入
         let res_type = session
-            .type_text("#input-problem-7", "避障成功文本")
+            .type_text("#input-field-7", "避障成功文本")
             .await
             .unwrap();
         assert!(
             res_type.contains("[verified"),
             "用例 5 失败: 输入未验证成功: {res_type}"
         );
-        let state_inp = session.read_state("#input-problem-7").await.unwrap();
+        let state_inp = session.read_state("#input-field-7").await.unwrap();
         assert_eq!(state_inp.value.as_deref(), Some("避障成功文本"));
 
         // -------------------------------------------------------------
         // 用例 6: 自定义控件与点击代理类名裁决 (Custom Class & Proxy E2E)
         // -------------------------------------------------------------
-        // 点击西部片选项 (内部包含 .numberCover 代理，点击后父级获得 answer-title)
         let res_custom = session.click("#opt-D").await.unwrap();
         assert!(
             res_custom.contains("[effect=changed]"),
@@ -2745,7 +2776,7 @@ mod tests {
         assert_eq!(
             state_opt_d.checked,
             Some(true),
-            "用例 6 失败: answer-title 未映射为 checked=true"
+            "用例 6 失败: is-active 未映射为 checked=true"
         );
 
         // -------------------------------------------------------------
@@ -2819,21 +2850,14 @@ mod tests {
         let _slot = temp_slot().await;
         let binary = find_browser().expect("set CUA_HUB_BROWSER to a Chrome/Edge executable");
 
-        let ext_fixture =
-            std::path::Path::new(r"F:\temp\hw-pilot-friend-2026-10-26\fixture\ue.html");
-        let fixture_file = if ext_fixture.exists() {
-            ext_fixture.to_path_buf()
-        } else {
-            let tmp = std::env::temp_dir().join("ue-repro-fixture.html");
-            let fallback_html = r#"<!doctype html>
+        let fixture_file = std::env::temp_dir().join("ue-repro-fixture.html");
+        let fallback_html = r#"<!doctype html>
 <html><body>
 <div id="plain-div">plain container</div>
 <iframe id="ed" style="width:600px;height:200px"
   srcdoc="<body contenteditable='true' class='view' style='min-height:150px;border:1px solid #999;padding:8px'><p>hello</p></body>"></iframe>
 </body></html>"#;
-            std::fs::write(&tmp, fallback_html).unwrap();
-            tmp
-        };
+        std::fs::write(&fixture_file, fallback_html).unwrap();
 
         let url = format!(
             "file:///{}",
@@ -2889,5 +2913,31 @@ mod tests {
             text2.contains("第二次追加文本"),
             "第二段内容必须追加成功: {text2}"
         );
+    }
+
+    #[test]
+    fn attached_sessions_and_empty_profiles_never_trigger_teardown() {
+        assert!(!should_teardown_profile(false, Some(Path::new("/tmp/p"))));
+        assert!(!should_teardown_profile(false, None));
+        assert!(!should_teardown_profile(true, None));
+        assert!(!should_teardown_profile(true, Some(Path::new(""))));
+        assert!(should_teardown_profile(true, Some(Path::new("/tmp/p"))));
+    }
+
+    #[test]
+    fn build_cdp_message_attaches_session_id_only_to_page_commands() {
+        let page_msg = build_cdp_message(
+            1,
+            "Page.navigate",
+            json!({"url": "https://a.com"}),
+            Some("S123"),
+        );
+        assert_eq!(page_msg["sessionId"], "S123");
+
+        let target_msg = build_cdp_message(2, "Target.getTargets", json!({}), Some("S123"));
+        assert!(target_msg.get("sessionId").is_none());
+
+        let browser_msg = build_cdp_message(3, "Browser.close", json!({}), Some("S123"));
+        assert!(browser_msg.get("sessionId").is_none());
     }
 }
