@@ -250,7 +250,167 @@ enum Command {
         /// to it. Ctrl+Alt+O toggles it; ✕ ends the server gracefully.
         #[arg(long)]
         supervise: bool,
+        /// Tool exposure profile: `core` (~15 essential tools) or `all` (default).
+        #[arg(long, value_enum, env = "CUA_HUB_TOOLS", default_value_t = mcp::ToolProfile::All)]
+        tools: mcp::ToolProfile,
     },
+    /// Atomic browser session & DOM control commands (JSON output).
+    BrowserCtl {
+        #[command(subcommand)]
+        action: BrowserCtlCmd,
+    },
+    /// Atomic desktop window, UIA, input, and app-approval commands.
+    DesktopCtl {
+        #[command(subcommand)]
+        action: DesktopCtlCmd,
+    },
+    /// Manage single-instance background autostart registration (no duplicate daemons).
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartCmd,
+    },
+    /// Generate ready-to-paste MCP client configuration snippets.
+    McpConfig {
+        #[arg(long, value_enum, default_value_t = McpClientArg::Json)]
+        client: McpClientArg,
+        /// Optional HTTP endpoint URL (if omitted, emits stdio config).
+        #[arg(long)]
+        http: Option<String>,
+        /// Tool profile embedded in stdio command arguments.
+        #[arg(long, value_enum, default_value_t = mcp::ToolProfile::All)]
+        tools: mcp::ToolProfile,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrowserCtlCmd {
+    /// Open or attach a persistent CDP browser session.
+    Open {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long, default_value = "ephemeral")]
+        transport: String,
+        #[arg(long)]
+        headed: bool,
+        #[arg(long)]
+        start_url: Option<String>,
+        #[arg(long)]
+        cdp_url: Option<String>,
+        #[arg(long)]
+        profile_dir: Option<PathBuf>,
+    },
+    /// Close or detach a browser session.
+    Close {
+        #[arg(long, default_value = "default")]
+        session: String,
+    },
+    /// Navigate to a URL.
+    Navigate {
+        #[arg(long, default_value = "default")]
+        session: String,
+        url: String,
+    },
+    /// Inspect page state, accessibility candidates, and URL.
+    State {
+        #[arg(long, default_value = "default")]
+        session: String,
+    },
+    /// Click a CSS or `text=` selector.
+    Click {
+        #[arg(long, default_value = "default")]
+        session: String,
+        selector: String,
+    },
+    /// Type text or an env secret into a selector.
+    Type {
+        #[arg(long, default_value = "default")]
+        session: String,
+        selector: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        secret_env: Option<String>,
+    },
+    /// Read ring-buffered console messages.
+    Console {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    /// Read ring-buffered network events.
+    Network {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DesktopCtlCmd {
+    /// List visible windows.
+    Windows {
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Discover installed desktop applications.
+    Apps {
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Launch a desktop application (guarded by FORBIDDEN_APPS).
+    Launch { app: String },
+    /// Focus a window by id or selector (guarded by HostGuard).
+    Focus { window: String },
+    /// Capture screen info.
+    ScreenInfo,
+    /// Click screen coordinates.
+    Click { x: i64, y: i64 },
+    /// Type text at current focus.
+    Type { text: String },
+    /// Send a key chord.
+    Key { combo: String },
+    /// Add an application to the persistent `app-approvals.json` store.
+    ApproveApp { app: String },
+    /// Remove an application from `app-approvals.json`.
+    RevokeApp { app: String },
+    /// List approved applications.
+    ListApprovedApps,
+}
+
+#[derive(Subcommand)]
+enum AutostartCmd {
+    /// Inspect local systemd user unit / autostart template status.
+    Status,
+    /// Install single-instance Linux systemd user unit (prints Windows PowerShell on non-Linux).
+    Install {
+        #[arg(long)]
+        http: Option<String>,
+        #[arg(long, value_enum, default_value_t = mcp::ToolProfile::All)]
+        tools: mcp::ToolProfile,
+    },
+    /// Remove Linux systemd user unit.
+    Uninstall,
+    /// Print OS-specific autostart template (`systemd` or `powershell`).
+    RenderTemplate {
+        #[arg(long, default_value = "auto")]
+        target: String,
+        #[arg(long)]
+        http: Option<String>,
+        #[arg(long, value_enum, default_value_t = mcp::ToolProfile::All)]
+        tools: mcp::ToolProfile,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum McpClientArg {
+    Json,
+    ClaudeDesktop,
+    ClaudeCode,
+    Cursor,
+    Antigravity,
+    Codex,
 }
 
 fn main() -> Result<()> {
@@ -539,7 +699,11 @@ fn main() -> Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(console::serve(&bind))
         }
-        Command::Serve { http, supervise } => {
+        Command::Serve {
+            http,
+            supervise,
+            tools,
+        } => {
             // Mount the control bar for the whole server lifetime when asked:
             // standby between tasks, every supervised task attaches to it.
             if supervise {
@@ -547,9 +711,21 @@ fn main() -> Result<()> {
             }
             let runtime = tokio::runtime::Runtime::new()?;
             match http {
-                Some(bind) => runtime.block_on(mcp::serve_http(&bind)),
-                None => runtime.block_on(mcp::serve()),
+                Some(bind) => runtime.block_on(mcp::serve_http_with_profile(&bind, tools)),
+                None => runtime.block_on(mcp::serve_with_profile(tools)),
             }
+        }
+        Command::BrowserCtl { action } => run_browser_ctl(action),
+        Command::DesktopCtl { action } => run_desktop_ctl(action),
+        Command::Autostart { action } => run_autostart(action),
+        Command::McpConfig {
+            client,
+            http,
+            tools,
+        } => {
+            let cfg = build_mcp_config_json(client, http.as_deref(), tools);
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+            Ok(())
         }
     }
 }
@@ -627,4 +803,324 @@ fn capture(output: &Path) -> Result<()> {
     std::fs::write(output, png)?;
     println!("saved {} ({}x{})", output.display(), c.width, c.height);
     Ok(())
+}
+
+fn invoke_mcp_cli(tool: &str, args: serde_json::Value) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let res = runtime.block_on(mcp::call_tool_direct(tool, &args));
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    if res["isError"].as_bool().unwrap_or(false) {
+        bail!("{} failed", tool);
+    }
+    Ok(())
+}
+
+fn run_browser_ctl(action: BrowserCtlCmd) -> Result<()> {
+    match action {
+        BrowserCtlCmd::Open {
+            session,
+            transport,
+            headed,
+            start_url,
+            cdp_url,
+            profile_dir,
+        } => invoke_mcp_cli(
+            "browser_open",
+            serde_json::json!({
+                "session_id": session,
+                "transport": transport,
+                "headed": headed,
+                "start_url": start_url,
+                "cdp_url": cdp_url,
+                "profile_dir": profile_dir.map(|p| p.to_string_lossy().to_string()),
+            }),
+        ),
+        BrowserCtlCmd::Close { session } => invoke_mcp_cli(
+            "browser_close",
+            serde_json::json!({ "session_id": session }),
+        ),
+        BrowserCtlCmd::Navigate { session, url } => invoke_mcp_cli(
+            "browser_navigate",
+            serde_json::json!({ "session_id": session, "url": url }),
+        ),
+        BrowserCtlCmd::State { session } => invoke_mcp_cli(
+            "browser_state",
+            serde_json::json!({ "session_id": session }),
+        ),
+        BrowserCtlCmd::Click { session, selector } => invoke_mcp_cli(
+            "browser_click",
+            serde_json::json!({ "session_id": session, "selector": selector }),
+        ),
+        BrowserCtlCmd::Type {
+            session,
+            selector,
+            text,
+            secret_env,
+        } => invoke_mcp_cli(
+            "browser_type",
+            serde_json::json!({
+                "session_id": session,
+                "selector": selector,
+                "text": text,
+                "secret_env": secret_env,
+            }),
+        ),
+        BrowserCtlCmd::Console { session, limit } => invoke_mcp_cli(
+            "browser_console",
+            serde_json::json!({ "session_id": session, "limit": limit }),
+        ),
+        BrowserCtlCmd::Network { session, limit } => invoke_mcp_cli(
+            "browser_network",
+            serde_json::json!({ "session_id": session, "limit": limit }),
+        ),
+    }
+}
+
+fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
+    match action {
+        DesktopCtlCmd::Windows { query } => {
+            invoke_mcp_cli("list_windows", serde_json::json!({ "query": query }))
+        }
+        DesktopCtlCmd::Apps { query } => {
+            invoke_mcp_cli("list_apps", serde_json::json!({ "query": query }))
+        }
+        DesktopCtlCmd::Launch { app } => {
+            invoke_mcp_cli("launch_app", serde_json::json!({ "app": app }))
+        }
+        DesktopCtlCmd::Focus { window } => {
+            invoke_mcp_cli("focus_window", serde_json::json!({ "window": window }))
+        }
+        DesktopCtlCmd::ScreenInfo => invoke_mcp_cli("screen_info", serde_json::json!({})),
+        DesktopCtlCmd::Click { x, y } => {
+            invoke_mcp_cli("click", serde_json::json!({ "x": x, "y": y }))
+        }
+        DesktopCtlCmd::Type { text } => {
+            invoke_mcp_cli("type_text", serde_json::json!({ "text": text }))
+        }
+        DesktopCtlCmd::Key { combo } => {
+            invoke_mcp_cli("key", serde_json::json!({ "combo": combo }))
+        }
+        DesktopCtlCmd::ApproveApp { app } => {
+            let store = cua_core::security::AppApprovalStore::open_default();
+            store.approve(&app)?;
+            println!("approved `{app}` in {}", store.path().display());
+            Ok(())
+        }
+        DesktopCtlCmd::RevokeApp { app } => {
+            let store = cua_core::security::AppApprovalStore::open_default();
+            store.revoke(&app)?;
+            println!("revoked `{app}` in {}", store.path().display());
+            Ok(())
+        }
+        DesktopCtlCmd::ListApprovedApps => {
+            let store = cua_core::security::AppApprovalStore::open_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path": store.path(),
+                    "approved_apps": store.list()?,
+                }))?
+            );
+            Ok(())
+        }
+    }
+}
+
+fn systemd_unit_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config/systemd/user/cua-hub.service")
+}
+
+fn tool_profile_str(profile: mcp::ToolProfile) -> &'static str {
+    match profile {
+        mcp::ToolProfile::Core => "core",
+        mcp::ToolProfile::All => "all",
+    }
+}
+
+fn render_systemd_unit(exe: &Path, http: Option<&str>, tools: mcp::ToolProfile) -> String {
+    let bind = http.unwrap_or("127.0.0.1:8765");
+    format!(
+        "[Unit]\n\
+         Description=cua-hub MCP server (single instance)\n\
+         After=graphical-session.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={} serve --http {} --tools {}\n\
+         Restart=on-failure\n\
+         RestartSec=3\n\n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe.display(),
+        bind,
+        tool_profile_str(tools)
+    )
+}
+
+fn render_windows_powershell_setup(
+    exe: &Path,
+    http: Option<&str>,
+    tools: mcp::ToolProfile,
+) -> String {
+    let bind = http.unwrap_or("127.0.0.1:8765");
+    format!(
+        "# Disable legacy duplicate cua-driver boot tasks if present:\n\
+         Disable-ScheduledTask -TaskName 'cua-driver-serve' -ErrorAction SilentlyContinue\n\
+         Disable-ScheduledTask -TaskName 'DSH-CuaDriver-Daemon' -ErrorAction SilentlyContinue\n\n\
+         # Register single cua-hub HTTP MCP task:\n\
+         $action = New-ScheduledTaskAction -Execute '{}' -Argument 'serve --http {} --tools {}'\n\
+         $trigger = New-ScheduledTaskTrigger -AtLogOn\n\
+         Register-ScheduledTask -TaskName 'cua-hub-serve' -Action $action -Trigger $trigger -Force\n",
+        exe.display(),
+        bind,
+        tool_profile_str(tools)
+    )
+}
+
+fn run_autostart(action: AutostartCmd) -> Result<()> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cua-hub"));
+    match action {
+        AutostartCmd::Status => {
+            let unit = systemd_unit_path();
+            println!(
+                "systemd_user_unit: {} (exists={})",
+                unit.display(),
+                unit.exists()
+            );
+            println!("legacy_windows_duplicates: check/disable `cua-driver-serve` & `DSH-CuaDriver-Daemon` via `cua-hub autostart render-template --target powershell`");
+            Ok(())
+        }
+        AutostartCmd::Install { http, tools } => {
+            if cfg!(target_os = "linux") {
+                let unit_path = systemd_unit_path();
+                if let Some(parent) = unit_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let unit = render_systemd_unit(&exe, http.as_deref(), tools);
+                std::fs::write(&unit_path, unit)?;
+                println!("wrote {}", unit_path.display());
+                println!("enable with: systemctl --user enable --now cua-hub.service");
+            } else {
+                println!(
+                    "{}",
+                    render_windows_powershell_setup(&exe, http.as_deref(), tools)
+                );
+            }
+            Ok(())
+        }
+        AutostartCmd::Uninstall => {
+            let unit_path = systemd_unit_path();
+            if unit_path.exists() {
+                std::fs::remove_file(&unit_path)?;
+                println!("removed {}", unit_path.display());
+            } else {
+                println!("no systemd user unit at {}", unit_path.display());
+            }
+            Ok(())
+        }
+        AutostartCmd::RenderTemplate {
+            target,
+            http,
+            tools,
+        } => {
+            let use_ps = match target.to_ascii_lowercase().as_str() {
+                "powershell" | "windows" => true,
+                "systemd" | "linux" => false,
+                _ => cfg!(windows),
+            };
+            if use_ps {
+                println!(
+                    "{}",
+                    render_windows_powershell_setup(&exe, http.as_deref(), tools)
+                );
+            } else {
+                println!("{}", render_systemd_unit(&exe, http.as_deref(), tools));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn build_mcp_config_json(
+    client: McpClientArg,
+    http: Option<&str>,
+    tools: mcp::ToolProfile,
+) -> serde_json::Value {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "cua-hub".into());
+    let server_entry = match http {
+        Some(url) => serde_json::json!({
+            "url": url,
+            "headers": {
+                "Authorization": "Bearer ${CUA_HUB_MCP_TOKEN}"
+            }
+        }),
+        None => serde_json::json!({
+            "command": exe,
+            "args": ["serve", "--tools", tool_profile_str(tools)],
+        }),
+    };
+    match client {
+        McpClientArg::Codex => serde_json::json!({
+            "mcp_servers": {
+                "cua-hub": server_entry
+            }
+        }),
+        McpClientArg::Json
+        | McpClientArg::ClaudeDesktop
+        | McpClientArg::ClaudeCode
+        | McpClientArg::Cursor
+        | McpClientArg::Antigravity => serde_json::json!({
+            "mcpServers": {
+                "cua-hub": server_entry
+            }
+        }),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_config_builds_stdio_with_tools_profile_and_http_variants() {
+        let stdio =
+            build_mcp_config_json(McpClientArg::ClaudeDesktop, None, mcp::ToolProfile::Core);
+        assert_eq!(
+            stdio["mcpServers"]["cua-hub"]["args"],
+            serde_json::json!(["serve", "--tools", "core"])
+        );
+
+        let http = build_mcp_config_json(
+            McpClientArg::Codex,
+            Some("http://127.0.0.1:8765/mcp"),
+            mcp::ToolProfile::All,
+        );
+        assert_eq!(
+            http["mcp_servers"]["cua-hub"]["url"],
+            "http://127.0.0.1:8765/mcp"
+        );
+    }
+
+    #[test]
+    fn autostart_templates_include_tools_profile_and_duplicate_cleanup() {
+        let unit = render_systemd_unit(
+            Path::new("/usr/local/bin/cua-hub"),
+            None,
+            mcp::ToolProfile::Core,
+        );
+        assert!(unit.contains("--tools core"));
+
+        let ps = render_windows_powershell_setup(
+            Path::new("C:\\cua-hub.exe"),
+            Some("127.0.0.1:8765"),
+            mcp::ToolProfile::All,
+        );
+        assert!(ps.contains("cua-driver-serve"));
+        assert!(ps.contains("DSH-CuaDriver-Daemon"));
+        assert!(ps.contains("cua-hub-serve"));
+    }
 }

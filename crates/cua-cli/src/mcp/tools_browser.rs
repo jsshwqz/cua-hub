@@ -1,0 +1,299 @@
+//! Fine-grained persistent CDP browser session MCP tools (`browser_*`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::{json, Value};
+
+use super::protocol::{tool_err, tool_ok};
+use super::tools_desktop::required_str;
+
+type SharedBrowser = Arc<tokio::sync::Mutex<cua_engine_browser::BrowserSession>>;
+pub(super) static BROWSER_SESSIONS: OnceLock<Mutex<HashMap<String, SharedBrowser>>> =
+    OnceLock::new();
+pub(super) static NEXT_BROWSER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn browser_sessions() -> &'static Mutex<HashMap<String, SharedBrowser>> {
+    BROWSER_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn get_browser_session(session_id: &str) -> std::result::Result<SharedBrowser, Value> {
+    browser_sessions()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .cloned()
+        .ok_or_else(|| {
+            tool_err(format!(
+                "unknown browser session `{session_id}`; call `browser_open` first"
+            ))
+        })
+}
+
+/// Resolve plain `text` or an environment-variable secret (`secret_env`) for `browser_type`.
+/// Returns `(actual_text, safe_log_label)` so secret values never leave Rust memory into logs/results.
+pub(super) fn resolve_browser_type_payload(
+    args: &Value,
+) -> std::result::Result<(String, String), Value> {
+    let secret_env = args["secret_env"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let plain_text = args["text"].as_str();
+    match (secret_env, plain_text) {
+        (Some(_), Some(_)) => Err(tool_err("pass either `text` or `secret_env`, not both")),
+        (Some(var_name), None) => {
+            let val = std::env::var(var_name).map_err(|_| {
+                tool_err(format!(
+                    "secret_env `{var_name}` is not set in the server environment"
+                ))
+            })?;
+            if val.is_empty() {
+                return Err(tool_err(format!(
+                    "secret_env `{var_name}` is set but empty"
+                )));
+            }
+            Ok((val, format!("<secret:env:{var_name}>")))
+        }
+        (None, Some(t)) => Ok((t.to_string(), format!("{} chars", t.chars().count()))),
+        (None, None) => Err(tool_err(
+            "`browser_type` requires either `text` or `secret_env`",
+        )),
+    }
+}
+
+pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Value {
+    let sid_arg = args["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match name {
+        "browser_open" => {
+            let allow_unsafe = args["allow_unsafe_schemes"].as_bool().unwrap_or(false);
+            if let Some(url) = args["start_url"].as_str() {
+                if let Err(e) = cua_engine_browser::validate_browser_url(url, allow_unsafe) {
+                    return tool_err(e);
+                }
+            }
+            let transport = match cua_engine_browser::BrowserTransport::from_options(
+                args["transport"].as_str(),
+                args["profile_dir"].as_str().map(PathBuf::from),
+                args["cdp_url"].as_str().map(str::to_string),
+                args["steel_api"].as_str().map(str::to_string),
+                args["steel_api_key"].as_str().map(str::to_string),
+            ) {
+                Ok(t) => t,
+                Err(e) => return tool_err(e),
+            };
+            let opts = cua_engine_browser::LaunchOptions {
+                headed: args["headed"].as_bool().unwrap_or(false),
+                start_url: args["start_url"].as_str().map(str::to_string),
+                window_size: (
+                    args["width"].as_u64().unwrap_or(1440) as u32,
+                    args["height"].as_u64().unwrap_or(900) as u32,
+                ),
+                transport,
+                target_query: args["target_query"].as_str().map(str::to_string),
+                allow_unsafe_schemes: allow_unsafe,
+            };
+            let mut session = match cua_engine_browser::launch(opts).await {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            if let Some(url) = args["start_url"].as_str() {
+                let _ = session.navigate(url).await;
+            }
+            let summary = session.page_summary().await.ok();
+            let sid = sid_arg.map(str::to_string).unwrap_or_else(|| {
+                format!(
+                    "browser-{}",
+                    NEXT_BROWSER_ID.fetch_add(1, Ordering::Relaxed)
+                )
+            });
+            browser_sessions()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(sid.clone(), Arc::new(tokio::sync::Mutex::new(session)));
+            tool_ok(json!({
+                "ok": true,
+                "session_id": sid,
+                "url": summary.as_ref().map(|s| s.url.as_str()).unwrap_or(""),
+                "title": summary.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+            }))
+        }
+        "browser_close" => {
+            let sid = sid_arg.unwrap_or("default");
+            let removed = browser_sessions()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(sid);
+            let Some(shared) = removed else {
+                return tool_err(format!("no open browser session `{sid}`"));
+            };
+            let mut session = shared.lock().await;
+            let _ = session.close().await;
+            tool_ok(json!({ "ok": true, "closed": sid }))
+        }
+        "browser_navigate" => {
+            let sid = sid_arg.unwrap_or("default");
+            let url = match required_str(args, "url") {
+                Ok(u) => u,
+                Err(e) => return e,
+            };
+            let allow_unsafe = args["allow_unsafe_schemes"].as_bool().unwrap_or(false);
+            if let Err(e) = cua_engine_browser::validate_browser_url(&url, allow_unsafe) {
+                return tool_err(e);
+            }
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            if let Err(e) = session.navigate(&url).await {
+                return tool_err(e);
+            }
+            session.drain_events().await;
+            let summary = session.page_summary().await.ok();
+            tool_ok(json!({
+                "ok": true,
+                "session_id": sid,
+                "url": summary.as_ref().map(|s| s.url.as_str()).unwrap_or(&url),
+                "title": summary.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+            }))
+        }
+        "browser_state" => {
+            let sid = sid_arg.unwrap_or("default");
+            let max_ax = args["max_ax"].as_u64().unwrap_or(100) as usize;
+            let include_shot = args["include_screenshot"].as_bool().unwrap_or(false);
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            session.drain_events().await;
+            let summary = match session.page_summary().await {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            let candidates = session.ax_candidates(max_ax).await.unwrap_or_default();
+            let mut parts = vec![json!({
+                "type": "text",
+                "text": json!({
+                    "session_id": sid,
+                    "url": summary.url,
+                    "title": summary.title,
+                    "ax_tree": summary.ax,
+                    "candidates": candidates,
+                })
+                .to_string()
+            })];
+            if include_shot {
+                if let Ok(bytes) = session.screenshot_jpeg(70).await {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    parts.push(json!({ "type": "image", "data": b64, "mimeType": "image/jpeg" }));
+                }
+            }
+            tool_ok(parts)
+        }
+        "browser_click" => {
+            let sid = sid_arg.unwrap_or("default");
+            let ref_id = args["ref_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let selector = args["selector"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ref_id.is_none() && selector.is_none() {
+                return tool_err("`browser_click` requires `ref_id` or `selector`");
+            }
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            let res = match ref_id {
+                Some(r) => session.click_ref(r).await,
+                None => session.click(selector.unwrap_or_default()).await,
+            };
+            session.drain_events().await;
+            match res {
+                Ok(note) => tool_ok(json!({ "ok": true, "note": note })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "browser_type" => {
+            let sid = sid_arg.unwrap_or("default");
+            let ref_id = args["ref_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let selector = args["selector"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if ref_id.is_none() && selector.is_none() {
+                return tool_err("`browser_type` requires `ref_id` or `selector`");
+            }
+            let (payload, safe_label) = match resolve_browser_type_payload(args) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            let res = match ref_id {
+                Some(r) => session.type_ref(r, &payload).await,
+                None => {
+                    session
+                        .type_text(selector.unwrap_or_default(), &payload)
+                        .await
+                }
+            };
+            session.drain_events().await;
+            match res {
+                Ok(note) => {
+                    let display = if args["secret_env"].as_str().is_some() {
+                        format!("typed {safe_label}")
+                    } else {
+                        note
+                    };
+                    tool_ok(json!({ "ok": true, "note": display }))
+                }
+                Err(e) => tool_err(e),
+            }
+        }
+        "browser_console" => {
+            let sid = sid_arg.unwrap_or("default");
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            session.drain_events().await;
+            let entries = session.console_logs(limit);
+            tool_ok(json!({ "ok": true, "count": entries.len(), "entries": entries }))
+        }
+        "browser_network" => {
+            let sid = sid_arg.unwrap_or("default");
+            let limit = args["limit"].as_u64().unwrap_or(50) as usize;
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            session.drain_events().await;
+            let entries = session.network_logs(limit);
+            tool_ok(json!({ "ok": true, "count": entries.len(), "entries": entries }))
+        }
+        _ => tool_err(format!("unknown browser tool `{name}`")),
+    }
+}

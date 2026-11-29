@@ -123,6 +123,11 @@ pub enum Outcome {
     StepLimit,
     /// Planned action already described as text.
     DryRun(String),
+    /// Paused awaiting human intervention (CAPTCHA, login, 2FA, payment, or `call_user`).
+    PausedForHuman {
+        reason: String,
+        prompt: String,
+    },
 }
 
 #[derive(Debug)]
@@ -130,6 +135,7 @@ pub struct RunReport {
     pub outcome: Outcome,
     pub run_dir: PathBuf,
     pub steps: usize,
+    pub ledger: cua_core::RuntimeLedger,
 }
 
 impl RunReport {
@@ -139,6 +145,9 @@ impl RunReport {
             Outcome::Failed(s) => format!("failed: {s}"),
             Outcome::StepLimit => format!("stopped after {} steps", self.steps),
             Outcome::DryRun(planned) => format!("dry-run planned: {planned}"),
+            Outcome::PausedForHuman { reason, prompt } => {
+                format!("paused_human: {reason} ({prompt})")
+            }
         }
     }
 
@@ -193,11 +202,15 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             cua_engine_browser::BrowserOutcome::Failed(s) => Outcome::Failed(s),
             cua_engine_browser::BrowserOutcome::StepLimit => Outcome::StepLimit,
             cua_engine_browser::BrowserOutcome::DryRun(s) => Outcome::DryRun(s),
+            cua_engine_browser::BrowserOutcome::PausedForHuman { reason, prompt } => {
+                Outcome::PausedForHuman { reason, prompt }
+            }
         };
         return Ok(RunReport {
             outcome,
             run_dir: report.run_dir,
             steps: report.steps,
+            ledger: report.ledger,
         });
     }
 
@@ -217,6 +230,9 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
     let mut log_file = std::fs::File::create(&log_path)?;
     let mut history: Vec<StepRecord> = Vec::new();
     let mut outcome = Outcome::StepLimit;
+    let task_start = std::time::Instant::now();
+    let mut blocked_actions: u32 = 0;
+    let mut human_pauses: u32 = 0;
 
     let run_id = run_dir
         .file_name()
@@ -364,6 +380,33 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 outcome = Outcome::Failed(reason);
                 break;
             }
+            Action::CallUser { reason, prompt } => {
+                let pause_note = format!("paused_human ({reason}): {prompt}");
+                record.note = Some(pause_note.clone());
+                write_record(&mut log_file, &record)?;
+                persist_step_to_db(
+                    state_db,
+                    &run_id,
+                    &record,
+                    "paused_human",
+                    shot_path_str.clone(),
+                );
+                let _ = std::fs::write(
+                    run_dir.join("pause.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "run_id": run_id,
+                        "reason": reason,
+                        "prompt": prompt,
+                        "paused_at": chrono::Utc::now().to_rfc3339(),
+                    }))?,
+                );
+                if let Some(db) = state_db {
+                    let _ = db.pause_run(&run_id, &pause_note);
+                }
+                human_pauses += 1;
+                outcome = Outcome::PausedForHuman { reason, prompt };
+                break;
+            }
             Action::Wait { ms } => {
                 write_record(&mut log_file, &record)?;
                 persist_step_to_db(state_db, &run_id, &record, "wait", shot_path_str.clone());
@@ -392,6 +435,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         }
 
         if !confirm(&action, opts.yes, opts.allow_high, opts.approver.as_ref()).await? {
+            blocked_actions += 1;
             record.note = Some("skipped: user declined".into());
             write_record(&mut log_file, &record)?;
             persist_step_to_db(
@@ -508,24 +552,44 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         history.push(record);
     }
 
+    let ended_at = chrono::Utc::now().to_rfc3339();
     let total_tokens = engine.token_usage();
+    let ledger = cua_core::RuntimeLedger {
+        started_at: started_at.clone(),
+        ended_at: ended_at.clone(),
+        duration_ms: task_start.elapsed().as_millis() as u64,
+        token_usage: total_tokens.unwrap_or_default(),
+        blocked_actions,
+        human_pauses,
+        healed_elements: 0,
+    };
     if let Some(db) = state_db {
-        let ended_at = chrono::Utc::now().to_rfc3339();
-        let (status, verdict, summary) = match &outcome {
-            Outcome::Completed(s) => ("completed", Some(s.as_str()), s.clone()),
-            Outcome::Failed(s) => ("failed", Some(s.as_str()), s.clone()),
-            Outcome::StepLimit => ("step_limit", None, "step limit reached".to_string()),
-            Outcome::DryRun(s) => ("dry_run", Some(s.as_str()), s.clone()),
-        };
-        if let Err(e) = db.finish_run(
-            &run_id,
-            status,
-            verdict,
-            Some(&summary),
-            history.len() as i64,
-            &ended_at,
-        ) {
-            warn!(error = %e, "failed to persist run finish to state db");
+        match &outcome {
+            Outcome::PausedForHuman { reason, prompt } => {
+                let pause_note = format!("paused_human ({reason}): {prompt}");
+                if let Err(e) = db.pause_run(&run_id, &pause_note) {
+                    warn!(error = %e, "failed to persist pause status to state db");
+                }
+            }
+            _ => {
+                let (status, verdict, summary) = match &outcome {
+                    Outcome::Completed(s) => ("completed", Some(s.as_str()), s.clone()),
+                    Outcome::Failed(s) => ("failed", Some(s.as_str()), s.clone()),
+                    Outcome::StepLimit => ("step_limit", None, "step limit reached".to_string()),
+                    Outcome::DryRun(s) => ("dry_run", Some(s.as_str()), s.clone()),
+                    Outcome::PausedForHuman { .. } => unreachable!(),
+                };
+                if let Err(e) = db.finish_run(
+                    &run_id,
+                    status,
+                    verdict,
+                    Some(&summary),
+                    history.len() as i64,
+                    &ended_at,
+                ) {
+                    warn!(error = %e, "failed to persist run finish to state db");
+                }
+            }
         }
         if let Some(usage) = total_tokens {
             if let Err(e) = db.set_run_token_usage(&run_id, usage.total_tokens as i64) {
@@ -538,6 +602,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         outcome,
         run_dir: run_dir.clone(),
         steps: history.len(),
+        ledger,
     };
     std::fs::write(
         run_dir.join("outcome.json"),
@@ -546,6 +611,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             "outcome": report.summary(),
             "steps": report.steps,
             "token_usage": total_tokens,
+            "ledger": report.ledger,
         }))?,
     )?;
     // Task over: the supervision bar (if any) stays up in standby — it is not
@@ -672,6 +738,10 @@ pub fn describe(action: &Action) -> String {
         }
         Action::Done { summary } => format!("done: {summary}"),
         Action::Fail { reason } => format!("fail: {reason}"),
+        Action::CallUser { reason, prompt } => {
+            let preview: String = prompt.chars().take(60).collect();
+            format!("call_user ({reason}): {preview}")
+        }
     }
 }
 
@@ -706,6 +776,8 @@ fn resolve_window_element(window_id: u32, index: usize) -> Result<cua_engine_acc
         .find(|w| w.id == window_id)
         .map(|w| (w.app.clone(), w.title.clone(), w.pid))
         .unwrap_or_default();
+    cua_core::security::HostGuard::verify_target(pid, &app, &title)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let snap = cua_engine_access::snapshot_window(window_id, &app, &title, pid, 600, 12)?;
     snap.nodes
         .iter()

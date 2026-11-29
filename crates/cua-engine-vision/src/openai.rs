@@ -164,13 +164,23 @@ pub fn build_observation_prompt(task: &str, observation: &Observation, trail: &s
         .ui_tree
         .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .map(|t| format!("\nAccessibility tree (partial, indentation = depth):\n{t}"))
+        .map(|t| {
+            format!(
+                "\nAccessibility tree (partial, indentation = depth):\n{}",
+                cua_core::security::wrap_untrusted_content("ui_tree", t)
+            )
+        })
         .unwrap_or_default();
     let elements = observation
         .ui_elements
         .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .map(|t| format!("\nElement registry (unified access+OCR):\n{t}"))
+        .map(|t| {
+            format!(
+                "\nElement registry (unified access+OCR):\n{}",
+                cua_core::security::wrap_untrusted_content("ui_elements", t)
+            )
+        })
         .unwrap_or_default();
     format!(
         "TASK: {task}\n\nScreen: {}x{} pixels.\nRecent steps:\n{}{}{}\n\
@@ -255,6 +265,7 @@ Reply with a single JSON object, no markdown, no prose. Schema:\n\
 {\"action\":\"wait\",\"ms\":int}\n\
 {\"action\":\"invoke_element\",\"window_id\":int,\"index\":int}\n\
 {\"action\":\"set_element_value\",\"window_id\":int,\"index\":int,\"text\":\"...\"}\n\
+{\"action\":\"call_user\",\"reason\":\"captcha|auth|payment|ambiguity\",\"prompt\":\"message for human\"}\n\
 {\"action\":\"done\",\"summary\":\"...\"}\n\
 {\"action\":\"fail\",\"reason\":\"...\"}\n\
 Rules: coordinates are in screenshot pixels (origin top-left). When accessibility elements are provided, prefer invoke_element / set_element_value or keyboard shortcuts over blind clicks. \
@@ -383,6 +394,19 @@ pub fn parse_action(content: &str) -> Result<Action> {
                 .ok_or_else(|| Error::InvalidAction("set_element_value missing text".into()))?
                 .to_string(),
         },
+        "call_user" => Action::CallUser {
+            reason: value["reason"]
+                .as_str()
+                .unwrap_or("human_intervention_required")
+                .into(),
+            prompt: value["prompt"]
+                .as_str()
+                .or_else(|| value["message"].as_str())
+                .unwrap_or(
+                    "Please complete the human verification / login / payment step and resume.",
+                )
+                .into(),
+        },
         "done" => Action::Done {
             summary: value["summary"].as_str().unwrap_or("task complete").into(),
         },
@@ -481,6 +505,7 @@ fn describe(action: &Action) -> String {
             "set_element_value win={window_id} index={index} {:?}",
             text.chars().take(40).collect::<String>()
         ),
+        Action::CallUser { reason, .. } => format!("call_user ({reason})"),
         Action::Screenshot => "screenshot".into(),
         Action::Done { summary } => format!("done {summary}"),
         Action::Fail { reason } => format!("fail {reason}"),
@@ -520,6 +545,8 @@ mod tests {
         obs.ui_elements = Some("[3] Button \"Submit\"".into());
         let prompt = build_observation_prompt("submit", &obs, "");
         assert!(prompt.contains("[3] Button \"Submit\""));
+        assert!(prompt.contains("<cua-untrusted-"));
+        assert!(prompt.contains("source=\"ui_elements\""));
 
         let inv = parse_action(r#"{"action":"invoke_element","window_id":42,"index":3}"#).unwrap();
         assert_eq!(
@@ -540,6 +567,18 @@ mod tests {
                 window_id: 42,
                 index: 5,
                 text: "hello".into()
+            }
+        );
+
+        let call = parse_action(
+            r#"{"action":"call_user","reason":"captcha","prompt":"Please solve the CAPTCHA"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            call,
+            Action::CallUser {
+                reason: "captcha".into(),
+                prompt: "Please solve the CAPTCHA".into(),
             }
         );
     }

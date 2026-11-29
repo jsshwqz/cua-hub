@@ -11,6 +11,7 @@ pub mod action;
 pub mod error;
 pub mod observation;
 pub mod policy;
+pub mod security;
 pub mod state;
 
 pub use action::{Action, MouseButton, Point, Risk, ShellKind};
@@ -125,6 +126,18 @@ impl EngineTokenUsage {
             .cache_creation_tokens
             .saturating_add(other.cache_creation_tokens);
     }
+}
+
+/// Execution telemetry ledger attached to completed/paused [`RunReport`] and [`BrowserReport`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeLedger {
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_ms: u64,
+    pub token_usage: EngineTokenUsage,
+    pub blocked_actions: u32,
+    pub human_pauses: u32,
+    pub healed_elements: u32,
 }
 
 /// A strategy that decides the next action given the task and current screen.

@@ -242,6 +242,27 @@ impl StateDb {
         })
     }
 
+    /// Mark a run paused awaiting human intervention (`paused_human`).
+    pub fn pause_run(&self, run_id: &str, reason: &str) -> Result<(), rusqlite::Error> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE runs SET status='paused_human', pause_reason=?1 WHERE run_id=?2",
+                params![reason, run_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Clear `pause_reason` and transition a run back to `running`.
+    pub fn resume_run_status(&self, run_id: &str) -> Result<usize, rusqlite::Error> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE runs SET status='running', pause_reason=NULL WHERE run_id=?1",
+                params![run_id],
+            )
+        })
+    }
+
     /// Persist cumulative `token_usage` for a run.
     pub fn set_run_token_usage(
         &self,
@@ -475,9 +496,20 @@ pub fn action_type(action: &Action) -> &'static str {
         Action::RunCommand { .. } => "run_command",
         Action::InvokeElement { .. } => "invoke_element",
         Action::SetElementValue { .. } => "set_element_value",
+        Action::CallUser { .. } => "call_user",
         Action::Done { .. } => "done",
         Action::Fail { .. } => "fail",
     }
+}
+
+/// Only cache self-healing selectors for unique DOM hits (`match_count == 1`),
+/// excluding `<canvas>` nodes and cross-origin `<iframe>`s whose internal structure
+/// cannot be reliably replayed by selector hints.
+pub fn is_cacheable_selector_hit(tag: &str, cross_origin_iframe: bool, match_count: usize) -> bool {
+    match_count == 1
+        && !cross_origin_iframe
+        && !tag.trim().eq_ignore_ascii_case("canvas")
+        && !tag.trim().is_empty()
 }
 
 /// Build a compact target description for a step.
@@ -883,5 +915,49 @@ mod tests {
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].action_type, "click");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_and_resume_run_status_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("cua-state-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = StateDb::open(&dir.join("state.db")).unwrap();
+        db.upsert_run(&RunRow {
+            run_id: "run-p".into(),
+            goal: "login".into(),
+            status: "running".into(),
+            entry_point: "browser_task".into(),
+            engine: "browser".into(),
+            pause_reason: None,
+            token_usage: 0,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            ended_at: None,
+            final_verdict: None,
+            summary: None,
+            step_count: 0,
+        })
+        .unwrap();
+        db.pause_run("run-p", "captcha").unwrap();
+        let row = db.get_run("run-p").unwrap().unwrap();
+        assert_eq!(row.status, "paused_human");
+        assert_eq!(row.pause_reason.as_deref(), Some("captcha"));
+        db.resume_run_status("run-p").unwrap();
+        let resumed = db.get_run("run-p").unwrap().unwrap();
+        assert_eq!(resumed.status, "running");
+        assert!(resumed.pause_reason.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cacheable_selector_hit_excludes_canvas_iframe_and_multi_match() {
+        assert!(is_cacheable_selector_hit("button", false, 1));
+        assert!(is_cacheable_selector_hit("INPUT", false, 1));
+        assert!(!is_cacheable_selector_hit("canvas", false, 1));
+        assert!(!is_cacheable_selector_hit("CANVAS", false, 1));
+        assert!(is_cacheable_selector_hit("iframe", false, 1));
+        assert!(!is_cacheable_selector_hit("iframe", true, 1));
+        assert!(!is_cacheable_selector_hit("button", true, 1));
+        assert!(!is_cacheable_selector_hit("button", false, 0));
+        assert!(!is_cacheable_selector_hit("button", false, 2));
     }
 }

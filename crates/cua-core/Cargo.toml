@@ -8,7 +8,9 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+aws-lc-rs = "1.18"
 base64.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1751,7 +1751,99 @@ impl BrowserSession {
         })
     }
 
+    async fn cached_selector_fallback(&mut self, selector: &str) -> Option<String> {
+        let db = cua_core::state::global_db()?;
+        let scope = self
+            .eval("(() => location.origin + location.pathname)()")
+            .await
+            .ok()?
+            .as_str()?
+            .to_string();
+        let hint = db.element_cache_get(&scope, selector).ok()??;
+        (hint != selector).then_some(hint)
+    }
+
+    async fn record_unique_selector_hit(&mut self, selector: &str) {
+        let Some(db) = cua_core::state::global_db() else {
+            return;
+        };
+        let Ok(sel_json) = serde_json::to_string(selector) else {
+            return;
+        };
+        let script = format!(
+            r#"(() => {{
+                const raw = {sel};
+                const el = {FIND};
+                if (!el) return null;
+                const tag = (el.tagName || '').toLowerCase();
+                let crossOrigin = false;
+                try {{
+                    if (tag === 'iframe') {{
+                        crossOrigin = !el.contentDocument;
+                    }} else if (el.ownerDocument !== document) {{
+                        void el.ownerDocument.location.href;
+                    }}
+                }} catch (_) {{
+                    crossOrigin = true;
+                }}
+                let matchCount = 1;
+                if (!raw.startsWith('text=') && !raw.startsWith('//') && !raw.startsWith('xpath=')) {{
+                    try {{
+                        matchCount = document.querySelectorAll(raw).length;
+                    }} catch (_) {{
+                        matchCount = 1;
+                    }}
+                }}
+                const hint = el.id ? ('#' + el.id)
+                    : (el.getAttribute && el.getAttribute('data-testid'))
+                        ? ('[data-testid="' + el.getAttribute('data-testid') + '"]')
+                        : raw;
+                return {{
+                    url: location.origin + location.pathname,
+                    tag,
+                    crossOrigin,
+                    matchCount,
+                    hint,
+                }};
+            }})()"#,
+            sel = sel_json,
+            FIND = FIND_ELEMENT_JS,
+        );
+        if let Ok(val) = self.eval(&script).await {
+            if let (Some(url), Some(tag), Some(cross_origin), Some(count), Some(hint)) = (
+                val["url"].as_str(),
+                val["tag"].as_str(),
+                val["crossOrigin"].as_bool(),
+                val["matchCount"].as_u64(),
+                val["hint"].as_str(),
+            ) {
+                let _ = maybe_cache_selector_in_db(
+                    db,
+                    url,
+                    selector,
+                    hint,
+                    tag,
+                    cross_origin,
+                    count as usize,
+                );
+            }
+        }
+    }
+
     pub async fn click(&mut self, selector: &str) -> Result<String> {
+        let res = self.click_inner(selector).await?;
+        if res == "NOT_FOUND" {
+            if let Some(healed) = self.cached_selector_fallback(selector).await {
+                let healed_res = self.click_inner(&healed).await?;
+                if healed_res != "NOT_FOUND" {
+                    return Ok(format!("{healed_res} [healed_from={selector}]"));
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    async fn click_inner(&mut self, selector: &str) -> Result<String> {
         let before = self.read_state(selector).await?;
         if !before.found {
             return Ok("NOT_FOUND".into());
@@ -1808,6 +1900,7 @@ impl BrowserSession {
         if fired.as_str() == Some("NOT_FOUND") {
             return Ok("NOT_FOUND".into());
         }
+        self.record_unique_selector_hit(selector).await;
 
         // React and friends apply the state change on the next tick, so one immediate
         // read would report `unchanged` for a click that did land. Bounded polling,
@@ -1953,6 +2046,19 @@ impl BrowserSession {
     /// Non-contenteditable elements without a value property are rejected outright rather than
     /// silently overwriting textContent.
     pub async fn type_text(&mut self, selector: &str, text: &str) -> Result<String> {
+        let res = self.type_text_inner(selector, text).await?;
+        if res == "NOT_FOUND" {
+            if let Some(healed) = self.cached_selector_fallback(selector).await {
+                let healed_res = self.type_text_inner(&healed, text).await?;
+                if healed_res != "NOT_FOUND" {
+                    return Ok(format!("{healed_res} [healed_from={selector}]"));
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    async fn type_text_inner(&mut self, selector: &str, text: &str) -> Result<String> {
         let before = self.read_state(selector).await?;
         if !before.found {
             return Ok("NOT_FOUND".into());
@@ -2043,6 +2149,7 @@ impl BrowserSession {
 
         if rich {
             if insertion_ok(&before, &after, text) {
+                self.record_unique_selector_hit(selector).await;
                 return Ok(format!(
                     "inserted {expected_chars} chars into {selector} [verified: not empty, +{} chars, phrase present] content now {:?}",
                     after
@@ -2062,9 +2169,12 @@ impl BrowserSession {
         }
 
         match judge_text_assignment(text, after.value.as_deref()) {
-            cua_core::Effect::Changed => Ok(format!(
-                "typed {expected_chars} chars into {selector} [verified: value reads as sent]"
-            )),
+            cua_core::Effect::Changed => {
+                self.record_unique_selector_hit(selector).await;
+                Ok(format!(
+                    "typed {expected_chars} chars into {selector} [verified: value reads as sent]"
+                ))
+            }
             cua_core::Effect::Unchanged => Err(anyhow!(
                 "FAILED: {selector} reads {:?}, not {text:?} -- the text did not land, and this is not reported as a success",
                 after.value.as_deref().map(|v| truncate(v, 60))
@@ -2529,6 +2639,24 @@ fn truncate(s: &str, max: usize) -> String {
         return s.to_string();
     }
     s.chars().take(max).collect::<String>() + "…"
+}
+
+/// Persist a resolved selector into `StateDb::element_cache` only when it resolved
+/// uniquely (`match_count == 1`), outside `<canvas>` and cross-origin `<iframe>`s.
+fn maybe_cache_selector_in_db(
+    db: &cua_core::state::StateDb,
+    scope_url: &str,
+    selector: &str,
+    canonical_hint: &str,
+    tag: &str,
+    cross_origin_iframe: bool,
+    match_count: usize,
+) -> bool {
+    if !cua_core::state::is_cacheable_selector_hit(tag, cross_origin_iframe, match_count) {
+        return false;
+    }
+    db.element_cache_upsert(scope_url, selector, canonical_hint)
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -3523,5 +3651,61 @@ mod tests {
 
         let browser_msg = build_cdp_message(3, "Browser.close", json!({}), Some("S123"));
         assert!(browser_msg.get("sessionId").is_none());
+    }
+
+    #[test]
+    fn selector_cache_only_persists_unique_non_canvas_same_origin_hits() {
+        let dir = std::env::temp_dir().join(format!("cua-cdp-selcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = cua_core::state::StateDb::open(&dir.join("state.db")).unwrap();
+
+        assert!(maybe_cache_selector_in_db(
+            &db,
+            "https://example.com/form",
+            "button.submit",
+            "#submit-btn",
+            "button",
+            false,
+            1
+        ));
+        assert_eq!(
+            db.element_cache_get("https://example.com/form", "button.submit")
+                .unwrap()
+                .as_deref(),
+            Some("#submit-btn")
+        );
+
+        assert!(!maybe_cache_selector_in_db(
+            &db,
+            "https://example.com/form",
+            "canvas.chart",
+            "canvas.chart",
+            "canvas",
+            false,
+            1
+        ));
+        assert!(!maybe_cache_selector_in_db(
+            &db,
+            "https://example.com/form",
+            "iframe.ad",
+            "iframe.ad",
+            "iframe",
+            true,
+            1
+        ));
+        assert!(!maybe_cache_selector_in_db(
+            &db,
+            "https://example.com/form",
+            ".item",
+            ".item",
+            "div",
+            false,
+            3
+        ));
+        assert!(db
+            .element_cache_get("https://example.com/form", "canvas.chart")
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
