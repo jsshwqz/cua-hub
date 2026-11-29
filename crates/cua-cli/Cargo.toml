@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 cua-core = { path = "../cua-core" }
+rusqlite.workspace = true
 cua-io = { path = "../cua-io" }
 cua-engine-vision = { path = "../cua-engine-vision" }
 cua-engine-perception = { path = "../cua-engine-perception" }

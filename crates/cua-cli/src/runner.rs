@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
+use cua_core::state::{self, RunRow, StateDb};
 use cua_core::{Action, Engine, EngineKind, StepRecord};
 use cua_engine_code::CodeEngine;
 use cua_engine_vision::{AnthropicConfig, OpenAiConfig, OpenAiVisionEngine, VisionEngine};
@@ -214,6 +215,33 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
     let mut history: Vec<StepRecord> = Vec::new();
     let mut outcome = Outcome::StepLimit;
 
+    let run_id = run_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let state_db = state::global_db();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    if let Some(db) = state_db {
+        let run_row = RunRow {
+            run_id: run_id.clone(),
+            goal: opts.task.clone(),
+            status: "running".to_string(),
+            entry_point: "run_task".to_string(),
+            engine: decision.kind.as_str().to_string(),
+            pause_reason: None,
+            token_usage: 0,
+            started_at: started_at.clone(),
+            ended_at: None,
+            final_verdict: None,
+            summary: None,
+            step_count: 0,
+        };
+        if let Err(e) = db.upsert_run(&run_row) {
+            warn!(error = %e, "failed to persist run start to state db");
+        }
+    }
+
     // D1 bottom line: a previous run that was killed mid-hold can leave a key
     // or mouse button logically down. Sweep leaked holds before this task
     // touches anything — the 60ms leak window leaves live human taps alone.
@@ -252,13 +280,14 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 "感知屏幕 / 请求模型",
             );
         }
-        let frame = if vision_engine {
+        let (frame, shot_path_str) = if vision_engine {
             let frame = cua_io::observe(opts.max_edge, 80)?;
             let shot_path = run_dir.join(format!("step-{index:02}.png"));
             std::fs::write(&shot_path, &frame.png)?;
-            Some(frame)
+            let shot_str = shot_path.to_string_lossy().into_owned();
+            (Some(frame), Some(shot_str))
         } else {
-            None
+            (None, None)
         };
         let mut observation = frame
             .as_ref()
@@ -274,8 +303,10 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         }
         if opts.ui_elements && vision_engine {
             // Reuse the frame this step already captured — OCR and the tree
-            // walk read the same pixels the model is about to see.
-            match build_elements_text(&observation) {
+            // walk read the same pixels the model is about to see, while UIA
+            // and window rects normalize against physical screen pixels.
+            let physical_size = frame.as_ref().map(|f| f.physical);
+            match build_elements_text(&observation, physical_size) {
                 Ok(text) if !text.is_empty() => {
                     observation.ui_elements = Some(text.clone());
                     // Artifact for audit: the unification review's cross-check
@@ -311,22 +342,38 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             Action::Done { summary } => {
                 record.note = Some(format!("completed: {summary}"));
                 write_record(&mut log_file, &record)?;
+                persist_step_to_db(
+                    state_db,
+                    &run_id,
+                    &record,
+                    "completed",
+                    shot_path_str.clone(),
+                );
                 outcome = Outcome::Completed(summary);
                 break;
             }
             Action::Fail { reason } => {
                 record.note = Some(format!("failed: {reason}"));
                 write_record(&mut log_file, &record)?;
+                persist_step_to_db(state_db, &run_id, &record, "failed", shot_path_str.clone());
                 outcome = Outcome::Failed(reason);
                 break;
             }
             Action::Wait { ms } => {
                 write_record(&mut log_file, &record)?;
+                persist_step_to_db(state_db, &run_id, &record, "wait", shot_path_str.clone());
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 continue;
             }
             Action::Screenshot => {
                 write_record(&mut log_file, &record)?;
+                persist_step_to_db(
+                    state_db,
+                    &run_id,
+                    &record,
+                    "screenshot",
+                    shot_path_str.clone(),
+                );
                 continue;
             }
             _ => {}
@@ -334,6 +381,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
 
         if opts.dry_run {
             write_record(&mut log_file, &record)?;
+            persist_step_to_db(state_db, &run_id, &record, "dry_run", shot_path_str.clone());
             outcome = Outcome::DryRun(describe(&action));
             break;
         }
@@ -341,6 +389,13 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         if !confirm(&action, opts.yes, opts.allow_high, opts.approver.as_ref()).await? {
             record.note = Some("skipped: user declined".into());
             write_record(&mut log_file, &record)?;
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                "declined",
+                shot_path_str.clone(),
+            );
             outcome = Outcome::Failed("action declined by user".into());
             break;
         }
@@ -351,7 +406,17 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 Err(e) => record.note = Some(format!("error: {e}")),
             }
             record.input_scale = frame.as_ref().map(|f| f.input_scale);
+            let verdict = if record
+                .note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("error:"))
+            {
+                "error"
+            } else {
+                "executed"
+            };
             write_record(&mut log_file, &record)?;
+            persist_step_to_db(state_db, &run_id, &record, verdict, shot_path_str.clone());
             engine.on_action_result(&record).await;
             history.push(record);
             continue;
@@ -390,19 +455,47 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
 
         tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
 
+        let mut step_verdict = match &result {
+            Ok(()) => "unverifiable",
+            Err(_) => "error",
+        };
         if let (Ok(()), Some(before)) = (&result, before_hash) {
             if let Ok(after) = cua_io::screen_hash() {
                 if after == before {
                     record.note = Some(
                         "executed, but the screen did not change; try a different approach".into(),
                     );
+                    step_verdict = "unchanged";
+                } else {
+                    step_verdict = "changed";
                 }
             }
         }
 
         write_record(&mut log_file, &record)?;
+        persist_step_to_db(state_db, &run_id, &record, step_verdict, shot_path_str);
         engine.on_action_result(&record).await;
         history.push(record);
+    }
+
+    if let Some(db) = state_db {
+        let ended_at = chrono::Utc::now().to_rfc3339();
+        let (status, verdict, summary) = match &outcome {
+            Outcome::Completed(s) => ("completed", Some(s.as_str()), s.clone()),
+            Outcome::Failed(s) => ("failed", Some(s.as_str()), s.clone()),
+            Outcome::StepLimit => ("step_limit", None, "step limit reached".to_string()),
+            Outcome::DryRun(s) => ("dry_run", Some(s.as_str()), s.clone()),
+        };
+        if let Err(e) = db.finish_run(
+            &run_id,
+            status,
+            verdict,
+            Some(&summary),
+            history.len() as i64,
+            &ended_at,
+        ) {
+            warn!(error = %e, "failed to persist run finish to state db");
+        }
     }
 
     let report = RunReport {
@@ -477,6 +570,20 @@ fn write_record(file: &mut std::fs::File, record: &StepRecord) -> Result<()> {
     Ok(())
 }
 
+fn persist_step_to_db(
+    db: Option<&StateDb>,
+    run_id: &str,
+    record: &StepRecord,
+    verdict: &str,
+    screenshot_path: Option<String>,
+) {
+    let Some(db) = db else { return };
+    let row = state::step_row_from_record(run_id, record, verdict, screenshot_path);
+    if let Err(e) = db.upsert_step(&row) {
+        warn!(error = %e, run_id = run_id, step = record.index, "failed to persist step to state db");
+    }
+}
+
 pub fn describe(action: &Action) -> String {
     match action {
         Action::Screenshot => "screenshot".into(),
@@ -544,12 +651,35 @@ const OCR_CONFIDENCE_FLOOR: f32 = 0.5;
 ///
 /// OCR boxes with no containing window are dropped (they have no
 /// addressable home); the count is logged once at debug.
-fn build_elements_text(observation: &cua_core::Observation) -> anyhow::Result<String> {
+/// Normalize a physical screen pixel rectangle `(x, y, w, h)` into `[0, 1]`
+/// coordinates using the physical screen dimensions (NOT the downscaled model
+/// image dimensions).
+fn normalize_physical_rect(
+    rect: (i32, i32, i32, i32),
+    physical_screen: (u32, u32),
+) -> Option<cua_engine_perception::Bbox> {
+    let (x, y, w, h) = rect;
+    let (sw, sh) = (physical_screen.0 as f32, physical_screen.1 as f32);
+    if sw <= 0.0 || sh <= 0.0 || w <= 0 || h <= 0 {
+        return None;
+    }
+    cua_engine_perception::Bbox::new(
+        (x as f32 / sw).clamp(0.0, 1.0),
+        (y as f32 / sh).clamp(0.0, 1.0),
+        ((x + w) as f32 / sw).clamp(0.0, 1.0),
+        ((y + h) as f32 / sh).clamp(0.0, 1.0),
+    )
+    .ok()
+}
+
+fn build_elements_text(
+    observation: &cua_core::Observation,
+    physical_size: Option<(u32, u32)>,
+) -> anyhow::Result<String> {
     use cua_engine_perception::ocr::{make_backend, prepare_ocr_boxes, OcrBackendKind};
     use cua_engine_perception::registry::{merge_access_and_ocr, AccessElement};
-    use cua_engine_perception::Bbox;
 
-    let (screen_w, screen_h) = (observation.width as f32, observation.height as f32);
+    let (screen_w, screen_h) = physical_size.unwrap_or((observation.width, observation.height));
     let windows = cua_io::list_windows(None, false).unwrap_or_default();
 
     let mut ocr_boxes: Vec<cua_engine_perception::merge::OcrBox> = Vec::new();
@@ -564,16 +694,10 @@ fn build_elements_text(observation: &cua_core::Observation) -> anyhow::Result<St
     }
     // Window rectangles in normalized screen space, for OCR attribution.
     let window_rect = |w: &cua_io::WindowInfo| -> Option<(f32, f32, f32, f32)> {
-        if screen_w <= 0.0 || screen_h <= 0.0 || w.width == 0 || w.height == 0 {
-            return None;
-        }
-        let b = Bbox::new(
-            (w.x as f32 / screen_w).clamp(0.0, 1.0),
-            (w.y as f32 / screen_h).clamp(0.0, 1.0),
-            ((w.x + w.width as i32) as f32 / screen_w).clamp(0.0, 1.0),
-            ((w.y + w.height as i32) as f32 / screen_h).clamp(0.0, 1.0),
-        )
-        .ok()?;
+        let b = normalize_physical_rect(
+            (w.x, w.y, w.width as i32, w.height as i32),
+            (screen_w, screen_h),
+        )?;
         Some((b.x1, b.y1, b.x2, b.y2))
     };
 
@@ -630,20 +754,10 @@ fn build_elements_text(observation: &cua_core::Observation) -> anyhow::Result<St
             .nodes
             .iter()
             .filter_map(|n| {
-                let (x, y, w, h) = n.rect;
-                if w <= 0 || h <= 0 {
-                    return None;
-                }
                 // UIA/AT-SPI bounding rectangles are SCREEN physical pixels
-                // (CurrentBoundingRectangle) — normalize directly; no window
-                // offset, or the box would land twice as far away.
-                let bbox = Bbox::new(
-                    (x as f32 / screen_w).clamp(0.0, 1.0),
-                    (y as f32 / screen_h).clamp(0.0, 1.0),
-                    ((x + w) as f32 / screen_w).clamp(0.0, 1.0),
-                    ((y + h) as f32 / screen_h).clamp(0.0, 1.0),
-                )
-                .ok()?;
+                // (CurrentBoundingRectangle) — normalize directly against the
+                // physical screen dimensions, not the downscaled model frame.
+                let bbox = normalize_physical_rect(n.rect, (screen_w, screen_h))?;
                 Some(AccessElement {
                     bbox,
                     role: n.control_type.clone(),
@@ -840,7 +954,8 @@ mod elements_tests {
         };
         obs.width = captured.width;
         obs.height = captured.height;
-        let text = build_elements_text(&obs).expect("registry build");
+        let text = build_elements_text(&obs, Some((captured.width, captured.height)))
+            .expect("registry build");
         println!("--- element registry ({} chars) ---", text.len());
         println!("{text}");
         assert!(
@@ -861,5 +976,17 @@ mod elements_tests {
             !text.contains("[0]"),
             "unaddressed elements must render unnumbered: {text}"
         );
+    }
+
+    #[test]
+    fn normalize_physical_rect_scales_against_physical_not_model_dims() {
+        // On a 1920x1080 screen downscaled to 1568x882 for the model, a button
+        // at physical x=1600..1800 must map to ~0.833..0.9375, not clamp to 1.0.
+        let bbox = normalize_physical_rect((1600, 540, 200, 54), (1920, 1080))
+            .expect("valid normalized bbox");
+        assert!((bbox.x1 - (1600.0 / 1920.0)).abs() < 1e-5);
+        assert!((bbox.x2 - (1800.0 / 1920.0)).abs() < 1e-5);
+        assert!((bbox.y1 - 0.5).abs() < 1e-5);
+        assert!(bbox.x2 < 0.95);
     }
 }

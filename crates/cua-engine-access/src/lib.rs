@@ -508,9 +508,9 @@ pub(crate) fn miss_error(
 
 /// How far a target-addressed action searches when the caller does not choose.
 ///
-/// The AT-SPI tree of a real desktop is easily deeper than this; the point of
-/// exposing it is that running out is reported as "did not reach", not as
-/// "no such control". UIA has its own bounded walk and ignores these numbers.
+/// Both AT-SPI and Windows UIA (`imp::with_hit` -> `walk_raw`) respect these
+/// node/depth bounds; running out before matching is reported as "did not reach"
+/// rather than "no such control".
 pub const DEFAULT_ACTION_NODES: usize = 600;
 pub const DEFAULT_ACTION_DEPTH: usize = 10;
 

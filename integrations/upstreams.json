@@ -2,7 +2,7 @@
   "checked_at": "2026-10-21",
   "github": [
     { "repo": "modelcontextprotocol/modelcontextprotocol", "tag": "2026-07-28", "affects": "MCP 协议、工具 schema、传输" },
-    { "repo": "bytedance/UI-TARS-desktop", "tag": "v0.3.1", "affects": "本地视觉 Agent 参考实现" },
+    { "repo": "xlang-ai/OpenCUA", "tag": "main", "affects": "本地视觉 Agent 与轨迹规范参考实现（替代已归档 UI-TARS-desktop）" },
     { "repo": "trycua/cua", "tag": "cua-sdk-v0.6.0", "affects": "VM 沙箱/CUA 基础设施" },
     { "repo": "browser-use/browser-use", "tag": "0.13.13", "affects": "浏览器 Agent 策略" },
     { "repo": "Skyvern-AI/skyvern", "tag": "v1.0.56", "affects": "网页工作流/表单" },
