@@ -4,6 +4,31 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.0 — 2026-11-30
+
+### 全架构重构与生产级增强：安全守卫、Antigravity 式 HITL、自愈选择器与模块化 MCP
+
+- **安全基座与反注入隔离（`cua-core::security`）**：
+  - `HostGuard` 与 `FORBIDDEN_APPS`：强制防范 Agent 误伤自身进程、终端祖先及高敏系统应用。
+  - `SecretVault`（基于 `aws-lc-rs` 的 AES-256-GCM 本地加密密钥保管箱）与 `SecretRedactor` 审计敏感信息实时脱敏。
+  - 128-bit CSPRNG 随机 nonce `wrap_untrusted_content`：隔离 DOM、无障碍树与 OCR 等非受信文本输入，防范间接 Prompt 注入。
+  - `AppApprovalStore`：受控应用白名单原子存储与 `CUA_HUB_LOCK_POLICY` 策略锁定开关。
+- **Antigravity 风格人机共驾（HITL & `paused_human`）**：
+  - 统一引入 `Action::CallUser`、`BrowserAction::CallUser` 与对应 `PausedForHuman` 状态。
+  - 遇到验证码、登录/2FA、支付拦截等场景主动交接人类接管，保留现场并进入 `paused_human` 等待恢复，杜绝强行暴力破解与卡死。
+  - Web Console 新增运行历史检查、暂停接管横幅与一键恢复（`/api/runs/{id}/resume`）；MCP 协议提供 `resume_task` 工具。
+- **原生 Rust 浏览器引擎全面升级（CDP Kernel）**：
+  - 支持 `ephemeral`、`persistent`、`cdp_attach` 与 `steel_api` 4 种传输模式。
+  - 全面支持 OOPIF 跨域子框架、Shadow DOM 深入穿透、环形缓冲区网络与控制台日志。
+  - 提供 `browser_open`、`browser_navigate`、`browser_click`、`browser_type`、`browser_state` 等 8 个细粒度工具。
+- **感知闭环与选择器自愈缓存**：
+  - 打通 `ui_elements` 统一感知（无障碍树 + 本地 OCR 融合）与 `ContextStrategy` 提示词经济优化。
+  - 基于 SQLite `StateDb::element_cache` 自动缓存非 canvas、非跨域 iframe 的高置信度选择器，在网页微改版时自动完成回退自愈。
+- **模块化 MCP 与原子 CLI**：
+  - 彻底拆分重构原单体 `mcp.rs` 为独立职责模块（`protocol`、`chain`、`audit`、`tools_*`）。
+  - 支持 `--tools core|all` 工具配置集，`then` 动作链增加 `stop_on_unchanged` 与跨源/焦点漂移安全防线。
+  - 新增 `browser-ctl`、`desktop-ctl`、`autostart`、`mcp-config` 原子 CLI 子命令。
+
 ## 0.1.8 — 2026-11-04
 
 ### 监督模式（supervise）：交互式控制条 + 人工接管，一个开关
