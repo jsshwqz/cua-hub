@@ -8,7 +8,7 @@ use super::protocol::{tool_err, tool_ok};
 use crate::{elements, observations};
 
 pub(super) fn ensure_on_screen(x: i64, y: i64) -> std::result::Result<(), Value> {
-    let screen = cua_io::capture_primary().map_err(tool_err)?;
+    let screen = cua_io::primary_display_metrics().map_err(tool_err)?;
     if x < 0 || y < 0 || x >= screen.width as i64 || y >= screen.height as i64 {
         return Err(tool_err(format!(
             "point ({x},{y}) is outside the screen ({}x{})",
@@ -1095,7 +1095,7 @@ pub(super) fn lookup_desktop_element_cache(
 
 pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
     match name {
-        "capture_screen" => match cua_io::observe(1280, 75) {
+        "capture_screen" => match cua_io::observe_fast(1280, 75) {
             Ok(frame) => {
                 use base64::Engine as _;
                 let data =
@@ -1741,7 +1741,8 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 ));
             };
             let cache_win = resolved.focus_window.or(resolved.node_window);
-            let mut invoke_res = cua_engine_access::invoke_target(
+            let mut invoke_res = cua_engine_access::invoke_target_in_window(
+                cache_win,
                 &cua_engine_access::target::Target::by_name(&selector),
                 cua_engine_access::DEFAULT_ACTION_NODES,
                 cua_engine_access::DEFAULT_ACTION_DEPTH,
@@ -1753,7 +1754,8 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     &resolved.node.name,
                 ) {
                     if cached != selector {
-                        invoke_res = cua_engine_access::invoke_target(
+                        invoke_res = cua_engine_access::invoke_target_in_window(
+                            cache_win,
                             &cua_engine_access::target::Target::by_name(&cached),
                             cua_engine_access::DEFAULT_ACTION_NODES,
                             cua_engine_access::DEFAULT_ACTION_DEPTH,
@@ -1829,7 +1831,8 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 ));
             };
             let cache_win = resolved.focus_window.or(resolved.node_window);
-            let mut set_res = cua_engine_access::set_value_target(
+            let mut set_res = cua_engine_access::set_value_target_in_window(
+                cache_win,
                 &cua_engine_access::target::Target::by_name(&selector),
                 &text,
                 cua_engine_access::DEFAULT_ACTION_NODES,
@@ -1840,7 +1843,8 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     lookup_desktop_element_cache(cache_win, &node.control_type, &node.name)
                 {
                     if cached != selector {
-                        set_res = cua_engine_access::set_value_target(
+                        set_res = cua_engine_access::set_value_target_in_window(
+                            cache_win,
                             &cua_engine_access::target::Target::by_name(&cached),
                             &text,
                             cua_engine_access::DEFAULT_ACTION_NODES,
@@ -2226,7 +2230,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 Err(e) => tool_err(e),
             }
         }
-        "screen_info" => match cua_io::capture_primary() {
+        "screen_info" => match cua_io::primary_display_metrics() {
             Ok(screen) => {
                 let cursor = cua_io::cursor_position().ok();
                 tool_ok(json!({

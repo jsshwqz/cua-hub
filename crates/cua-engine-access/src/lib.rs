@@ -668,12 +668,24 @@ pub fn invoke_target(
     max_nodes: usize,
     max_depth: usize,
 ) -> Result<Option<ActionReport>> {
+    invoke_target_in_window(None, target, max_nodes, max_depth)
+}
+
+/// Invoke the one control named by `target`, optionally scoped to `window_id`
+/// on Windows so callers avoid a full desktop UIA root walk.
+pub fn invoke_target_in_window(
+    window_id: Option<u32>,
+    target: &crate::target::Target,
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<Option<ActionReport>> {
     #[cfg(windows)]
     {
-        imp::invoke_target(target, max_nodes, max_depth)
+        imp::invoke_target_in_window(window_id, target, max_nodes, max_depth)
     }
     #[cfg(not(windows))]
     {
+        let _ = window_id;
         atspi::invoke_target(target, max_nodes, max_depth)
     }
 }
@@ -692,12 +704,25 @@ pub fn set_value_target(
     max_nodes: usize,
     max_depth: usize,
 ) -> Result<Option<ActionReport>> {
+    set_value_target_in_window(None, target, text, max_nodes, max_depth)
+}
+
+/// Set the text of `target`, optionally scoped to `window_id` on Windows to
+/// avoid scanning unrelated desktop windows.
+pub fn set_value_target_in_window(
+    window_id: Option<u32>,
+    target: &crate::target::Target,
+    text: &str,
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<Option<ActionReport>> {
     #[cfg(windows)]
     {
-        imp::set_value_target(target, text, max_nodes, max_depth)
+        imp::set_value_target_in_window(window_id, target, text, max_nodes, max_depth)
     }
     #[cfg(not(windows))]
     {
+        let _ = window_id;
         atspi::set_value_target(target, text, max_nodes, max_depth)
     }
 }
@@ -1158,12 +1183,7 @@ mod imp {
 
     /// The element that owns keyboard focus right now.
     pub fn focused() -> Result<Option<UiNode>> {
-        use windows::Win32::UI::Accessibility::IUIAutomation;
-
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let automation: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| Error::Capture(format!("UIA init: {e}")))?;
+        let automation = create_automation(1200)?;
         Ok(unsafe { automation.GetFocusedElement() }
             .ok()
             .map(|el| element_to_node(&el)))
@@ -1178,15 +1198,11 @@ mod imp {
     /// would report "no text" for most apps.
     pub fn text_context(window_id: u32) -> Result<super::TextContext> {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Accessibility::IUIAutomation;
 
         const SELECTION_MAX: i32 = 4_000;
         const DOCUMENT_MAX: i32 = 8_000;
 
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let automation: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| Error::Capture(format!("UIA init: {e}")))?;
+        let automation = create_automation(1200)?;
 
         let mut candidates: Vec<IUIAutomationElement> = Vec::new();
         candidates.extend(unsafe { automation.GetFocusedElement() }.ok());
@@ -1292,15 +1308,30 @@ mod imp {
         max_depth: usize,
         act: impl FnOnce(&Hit) -> Result<T>,
     ) -> Result<T> {
+        with_hit_in_window(None, target, max_nodes, max_depth, act)
+    }
+
+    fn with_hit_in_window<T>(
+        window_id: Option<u32>,
+        target: &crate::target::Target,
+        max_nodes: usize,
+        max_depth: usize,
+        act: impl FnOnce(&Hit) -> Result<T>,
+    ) -> Result<T> {
         let mut hits: Vec<Hit> = Vec::new();
-        let (walked, truncated) = walk_raw(max_nodes, max_depth, |node, element, ancestors| {
-            hits.push(Hit {
-                node: node.clone(),
-                element: element.clone(),
-                ancestors: ancestors.to_vec(),
-            });
-            false
-        })?;
+        let (walked, truncated) = walk_raw_root(
+            window_id,
+            max_nodes,
+            max_depth,
+            |node, element, ancestors| {
+                hits.push(Hit {
+                    node: node.clone(),
+                    element: element.clone(),
+                    ancestors: ancestors.to_vec(),
+                });
+                false
+            },
+        )?;
         let facts: Vec<crate::target::Facts<'_>> = hits
             .iter()
             .map(|hit| crate::target::Facts {
@@ -1323,14 +1354,15 @@ mod imp {
         with_hit(target, max_nodes, max_depth, |hit| Ok(hit.node.clone()))
     }
 
-    pub fn invoke_target(
+    pub fn invoke_target_in_window(
+        window_id: Option<u32>,
         target: &crate::target::Target,
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Option<ActionReport>> {
         use windows::Win32::UI::Accessibility::{IUIAutomationInvokePattern, UIA_InvokePatternId};
 
-        with_hit(target, max_nodes, max_depth, |hit| {
+        with_hit_in_window(window_id, target, max_nodes, max_depth, |hit| {
             let element = &hit.element;
             let pattern: windows::core::Result<IUIAutomationInvokePattern> =
                 unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) };
@@ -1364,7 +1396,8 @@ mod imp {
         })
     }
 
-    pub fn set_value_target(
+    pub fn set_value_target_in_window(
+        window_id: Option<u32>,
         target: &crate::target::Target,
         text: &str,
         max_nodes: usize,
@@ -1373,7 +1406,7 @@ mod imp {
         use windows::core::BSTR;
         use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
 
-        with_hit(target, max_nodes, max_depth, |hit| {
+        with_hit_in_window(window_id, target, max_nodes, max_depth, |hit| {
             let element = &hit.element;
             let pattern: windows::core::Result<IUIAutomationValuePattern> =
                 unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId) };
@@ -1954,6 +1987,11 @@ mod imp {
         });
     }
 
+    thread_local! {
+        static CACHED_UIA: std::cell::RefCell<Option<windows::Win32::UI::Accessibility::IUIAutomation>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     fn create_automation(
         timeout_ms: u32,
     ) -> Result<windows::Win32::UI::Accessibility::IUIAutomation> {
@@ -1962,17 +2000,29 @@ mod imp {
 
         first_touch();
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if let Ok(uia2) = unsafe {
+        if let Some(cached) = CACHED_UIA.with(|slot| slot.borrow().clone()) {
+            if let Ok(uia2) = cached.cast::<IUIAutomation2>() {
+                let _ = unsafe { uia2.SetTransactionTimeout(timeout_ms) };
+                let _ = unsafe { uia2.SetConnectionTimeout(timeout_ms) };
+            }
+            return Ok(cached);
+        }
+
+        let created = if let Ok(uia2) = unsafe {
             CoCreateInstance::<_, IUIAutomation2>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
         } {
             let _ = unsafe { uia2.SetTransactionTimeout(timeout_ms) };
             let _ = unsafe { uia2.SetConnectionTimeout(timeout_ms) };
-            if let Ok(base) = uia2.cast::<IUIAutomation>() {
-                return Ok(base);
-            }
-        }
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|e| Error::Capture(format!("UIA init: {e}")))
+            uia2.cast::<IUIAutomation>()
+                .map_err(|e| Error::Capture(format!("UIA cast: {e}")))?
+        } else {
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| Error::Capture(format!("UIA init: {e}")))?
+        };
+        CACHED_UIA.with(|slot| {
+            *slot.borrow_mut() = Some(created.clone());
+        });
+        Ok(created)
     }
 
     fn window_is_responsive(hwnd: windows::Win32::Foundation::HWND, timeout_ms: u32) -> bool {
@@ -2148,23 +2198,26 @@ mod imp {
     /// nodes that are not controls are still descended through, because their
     /// children may be controls. `ancestors` is nearest-first for `container`
     /// filtering. Returns (candidates visited, walk was cut short).
-    fn walk_raw(
+    fn walk_raw_root(
+        window_id: Option<u32>,
         max_nodes: usize,
         max_depth: usize,
         mut visit: impl FnMut(&UiNode, &IUIAutomationElement, &[String]) -> bool,
     ) -> Result<(usize, bool)> {
-        use windows::Win32::UI::Accessibility::{IUIAutomation, UIA_IsControlElementPropertyId};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::UIA_IsControlElementPropertyId;
 
-        // RPC_E_CHANGED_MODE is fine: COM is already initialised differently.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let automation: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| Error::Capture(format!("UIA init: {e}")))?;
+        let automation = create_automation(1500)?;
         let cache = cache_request(&automation)?;
         let walker = unsafe { automation.RawViewWalker() }
             .map_err(|e| Error::Capture(format!("UIA raw view walker: {e}")))?;
-        let root = unsafe { automation.GetRootElementBuildCache(&cache) }
-            .map_err(|e| Error::Capture(format!("UIA root: {e}")))?;
+        let root = match window_id {
+            Some(id) => unsafe {
+                automation.ElementFromHandleBuildCache(HWND(id as *mut _), &cache)
+            },
+            None => unsafe { automation.GetRootElementBuildCache(&cache) },
+        }
+        .map_err(|e| Error::Capture(format!("UIA root: {e}")))?;
 
         let mut visited = 0usize;
         let mut truncated = false;

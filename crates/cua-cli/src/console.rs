@@ -106,7 +106,7 @@ async fn state_handler(
     if !authorized(&state, &headers, &query) {
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
     }
-    let screen = cua_io::capture_primary().ok().map(|c| {
+    let screen = cua_io::primary_display_metrics().ok().map(|c| {
         json!({
             "width": c.width,
             "height": c.height,
@@ -169,7 +169,7 @@ async fn frame(
     if !authorized(&state, &headers, &query) {
         return (StatusCode::UNAUTHORIZED, "bad token").into_response();
     }
-    match cua_io::observe(1280, 70) {
+    match cua_io::observe_fast(1280, 70) {
         Ok(frame) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),

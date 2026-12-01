@@ -60,26 +60,28 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             })?;
         }
         Action::Type { text, interval_ms } => {
-            // Qt/FreeCAD and some industrial apps ignore Unicode key events for
-            // characters that need Shift (uppercase, (), {}, quotes...). Send
-            // those as an explicit Shift press + base key instead.
-            let delay = Duration::from_millis((*interval_ms).max(1));
-            let mut unicode = String::new();
-            for ch in text.chars() {
-                if ch.is_ascii() {
-                    if !unicode.is_empty() {
-                        enigo.text(&unicode).map_err(input_err)?;
-                        unicode.clear();
+            if !try_batch_unicode_type(text, *interval_ms)? {
+                // Qt/FreeCAD and some industrial apps ignore Unicode key events for
+                // characters that need Shift (uppercase, (), {}, quotes...). Send
+                // those as an explicit Shift press + base key instead.
+                let delay = Duration::from_millis((*interval_ms).max(1));
+                let mut unicode = String::new();
+                for ch in text.chars() {
+                    if ch.is_ascii() {
+                        if !unicode.is_empty() {
+                            enigo.text(&unicode).map_err(input_err)?;
+                            unicode.clear();
+                            std::thread::sleep(delay);
+                        }
+                        type_ascii_char(&mut enigo, ch)?;
                         std::thread::sleep(delay);
+                    } else {
+                        unicode.push(ch);
                     }
-                    type_ascii_char(&mut enigo, ch)?;
-                    std::thread::sleep(delay);
-                } else {
-                    unicode.push(ch);
                 }
-            }
-            if !unicode.is_empty() {
-                enigo.text(&unicode).map_err(input_err)?;
+                if !unicode.is_empty() {
+                    enigo.text(&unicode).map_err(input_err)?;
+                }
             }
         }
         Action::Key { combo } => key_combo(&mut enigo, combo)?,
@@ -226,6 +228,69 @@ fn shifted_base(ch: char) -> Option<char> {
         '~' => '`',
         _ => return None,
     })
+}
+
+/// True when `text` is suitable for single-syscall Unicode batch injection:
+/// long plain text (`>= 8` chars, `interval_ms <= 15`) without control chars
+/// or shifted ASCII characters (which Qt/FreeCAD expect as explicit Shift chords).
+pub(crate) fn can_batch_unicode_fast(text: &str, interval_ms: u64) -> bool {
+    text.chars().count() >= 8
+        && interval_ms <= 15
+        && !text
+            .chars()
+            .any(|c| c.is_control() || shifted_base(c).is_some())
+}
+
+fn try_batch_unicode_type(text: &str, interval_ms: u64) -> Result<bool> {
+    if !can_batch_unicode_fast(text, interval_ms) {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        send_unicode_batch_windows(text)?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn send_unicode_batch_windows(text: &str) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        VIRTUAL_KEY,
+    };
+
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        return Err(Error::Input(format!(
+            "SendInput batch dispatched {sent}/{} events",
+            inputs.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Common interface for keyboard, mouse button, and pointer movement injection.
@@ -658,5 +723,16 @@ mod tests {
                 (format!("{:?}", Key::Alt), Direction::Release),
             ]
         );
+    }
+
+    #[test]
+    fn batch_unicode_eligibility_preserves_shifted_ascii_compat() {
+        assert!(!can_batch_unicode_fast("short", 8));
+        assert!(!can_batch_unicode_fast("hello world", 25));
+        assert!(!can_batch_unicode_fast("HelloWorld", 8));
+        assert!(!can_batch_unicode_fast("hello(world)", 8));
+        assert!(!can_batch_unicode_fast("line1\nline2line3", 8));
+        assert!(can_batch_unicode_fast("hello world 1234", 8));
+        assert!(can_batch_unicode_fast("打开记事本并输入系统状态", 8));
     }
 }

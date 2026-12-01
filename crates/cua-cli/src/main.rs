@@ -734,7 +734,7 @@ fn doctor() -> Result<()> {
     println!("cua-hub {}", env!("CARGO_PKG_VERSION"));
     println!("os: {} {}", std::env::consts::OS, std::env::consts::ARCH);
 
-    match cua_io::capture_primary() {
+    match cua_io::primary_display_metrics() {
         Ok(c) => println!(
             "display: {}x{} @ ({},{}) scale {:.2} -- OK",
             c.width, c.height, c.origin.0, c.origin.1, c.scale_factor
