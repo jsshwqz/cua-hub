@@ -1,0 +1,42 @@
+{
+  "name": "cua-hub",
+  "version": "0.2.1",
+  "mcpName": "io.github.jsshwqz/cua-hub",
+  "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "cua-hub": "./bin/cua-hub.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/wrapper.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jsshwqz/cua-hub.git"
+  },
+  "homepage": "https://github.com/jsshwqz/cua-hub#readme",
+  "bugs": {
+    "url": "https://github.com/jsshwqz/cua-hub/issues"
+  },
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "agent",
+    "browser",
+    "cdp",
+    "uia",
+    "at-spi2",
+    "automation",
+    "rust"
+  ]
+}

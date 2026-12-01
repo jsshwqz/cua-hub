@@ -1,0 +1,60 @@
+name: Publish npm wrapper
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Run npm wrapper unit tests
+        working-directory: npm/cua-hub
+        run: node --test test/wrapper.test.mjs
+
+      - name: Verify package.json, server.json, and release tag match
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("npm/cua-hub/package.json", "utf8"));
+            const srv = JSON.parse(fs.readFileSync("server.json", "utf8"));
+            if (pkg.version !== srv.version) {
+              throw new Error(`Version mismatch: package.json=${pkg.version}, server.json=${srv.version}`);
+            }
+            if (pkg.mcpName !== srv.name) {
+              throw new Error(`mcpName mismatch: package.json=${pkg.mcpName}, server.json=${srv.name}`);
+            }
+            if (process.env.EVENT_NAME === "release") {
+              const expected = process.env.RELEASE_TAG.replace(/^v/, "");
+              if (pkg.version !== expected) {
+                throw new Error(`Tag mismatch: release=${expected}, package.json=${pkg.version}`);
+              }
+            }
+            console.log(`Verified cua-hub@${pkg.version} (${pkg.mcpName})`);
+          '
+
+      - name: Dry-run npm pack
+        working-directory: npm/cua-hub
+        run: npm pack --dry-run
+
+      - name: Publish to npmjs.org (when NPM_TOKEN secret is configured)
+        if: ${{ secrets.NPM_TOKEN != '' }}
+        working-directory: npm/cua-hub
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

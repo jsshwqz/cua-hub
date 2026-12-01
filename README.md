@@ -74,13 +74,34 @@
 
 > 📘 完整配置、按需启停方案与实战范例请查阅 **[完整使用手册 (`docs/USAGE.md`)](docs/USAGE.md)**。
 
-### 1. 下载预编译包或源码构建
+### 1. 插件市场与一键安装（npx / Skills / Claude Plugin）
 
-从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应系统的预编译包并放入 `PATH`（或运行 `cargo build --release -p cua-cli --bin cua-hub` 源码构建），然后执行环境自检：
+支持免手动下载二进制、直接通过 MCP / Skill 市场一键接入：
 
-```bash
-cua-hub doctor
-```
+- **通用 MCP 一键配置（无需提前装包，首次运行自动拉取并校验 `SHA256SUMS.txt`）**：
+  ```json
+  {
+    "mcpServers": {
+      "cua-hub": {
+        "command": "npx",
+        "args": ["-y", "cua-hub", "serve", "--tools", "core"]
+      }
+    }
+  }
+  ```
+- **跨平台 Skill 市场（Claude Code / Cursor / Codex / Antigravity / `skills.sh`）**：
+  ```bash
+  npx skills add jsshwqz/cua-hub
+  ```
+- **Claude Code 插件市场**：
+  ```text
+  /plugin marketplace add jsshwqz/cua-hub
+  /plugin install cua-hub@cua-hub
+  ```
+- **手动下载预编译包或源码构建**：从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应系统的预编译包并放入 `PATH`（或运行 `cargo build --release -p cua-cli --bin cua-hub` 源码构建），然后执行环境自检：
+  ```bash
+  cua-hub doctor
+  ```
 
 ### 2. 一键接入任意 AI Agent（推荐 Stdio 按需模式，不用即停）
 
