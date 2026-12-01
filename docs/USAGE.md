@@ -1,6 +1,6 @@
-# cua-hub 完整使用手册 (v0.2.0)
+# cua-hub 完整使用手册 (v0.2.1)
 
-本手册面向开发者与 AI Agent 使用者，覆盖安装部署、MCP 客户端接入（推荐按需无常驻）、4 模式浏览器自动化、桌面原子控制、Antigravity 式人机共驾（HITL）及安全护栏配置。
+本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
 ---
 
@@ -22,9 +22,24 @@
 
 前往 [Releases 页面](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应平台压缩包并加入系统 `PATH`：
 
-- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.2.0.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
-- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.2.0.tar.gz` → `tar -xzf cua-hub-linux-x64-0.2.0.tar.gz && sudo mv cua-hub /usr/local/bin/`
-- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.2.0.tar.gz` 或 `cua-hub-macos-x64-0.2.0.tar.gz`
+- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.2.1.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
+- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.2.1.tar.gz` → `tar -xzf cua-hub-linux-x64-0.2.1.tar.gz && sudo mv cua-hub /usr/local/bin/`
+- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.2.1.tar.gz` 或 `cua-hub-macos-x64-0.2.1.tar.gz`
+
+### 一键本地自更新与标准 Skill 同步 (`update`)
+
+已安装用户无需重新手动下载，随时在终端（或让你的 AI Agent）执行一条命令即可：
+
+```bash
+# 仅检查是否有新版本
+cua-hub update --check
+
+# 一键拉取 GitHub Releases 最新版，校验 SHA256SUMS.txt 后安全替换当前程序并同步更新本机 SKILL.md
+cua-hub update
+```
+
+- **Windows 安全热替换**：即使当前 MCP 会话正占用旧 `cua-hub.exe`，更新器也会自动将其重命名为 `.old` 再写入新版本，下一次新会话即刻生效。
+- **跨平台标准 Skill 目录**：仓库根目录内置标准 `skills/cua-hub/SKILL.md` 与 `.claude-plugin/plugin.json`；执行 `cua-hub update` 时会自动同步更新 `~/.gemini/config/skills/cua-hub/`、`~/.claude/skills/cua-hub/`、`~/.codex/skills/cua-hub/` 与 `~/.agents/skills/cua-hub/` 中已安装的技能文件。
 
 ### 方式 B：源码编译（Rust 1.85+）
 
@@ -81,8 +96,8 @@ cua-hub mcp-config --client codex --tools core
 
 | 参数 | 暴露工具数量 | 适用场景 |
 | :--- | :--- | :--- |
-| `--tools core` | **15 个核心高频工具** | `run_task` / `start_task` / `task_status` / `task_cancel` / `browser_task` / `resume_task` / `capture_screen` / `window_state` / `invoke_element` / `set_element_value` / `browser_open` / `browser_state` / `browser_click` / `browser_type` / `browser_close`。显著节省大模型上下文 Token，推荐日常编程/通用 Agent 使用。 |
-| `--tools all`（默认） | **全部 48 个工具** | 需要细粒度像素操作（`drag`、`mouse_down`、`window_input`）、网络/控制台环形日志（`browser_console`、`browser_network`）、历史回放（`list_runs`、`replay_run`）或多步 `then` 链路调试时启用。 |
+| `--tools core` | **17 个核心高频工具** | `run_task` / `start_task` / `task_status` / `task_cancel` / `browser_task` / `resume_task` / `capture_screen` / `window_state` / `invoke_element` / `set_element_value` / `browser_open` / `browser_state` / `browser_click` / `browser_type` / `browser_fill_form` / `browser_extract` / `browser_close`。显著节省大模型上下文 Token，推荐日常 Agent 使用。 |
+| `--tools all`（默认） | **全部 51 个工具** | 需要细粒度像素操作（`drag`、`mouse_down`、`window_input`）、多 URL 并发提取（`browser_batch_extract`）、网络/控制台环形日志或历史回放时启用。 |
 
 也可通过环境变量 `CUA_HUB_TOOLS=core` 覆盖默认值。
 
@@ -135,26 +150,34 @@ export MY_PORTAL_PASS="s3cr3t!"
 cua-hub browser-ctl type --session work "input[type=password]" --secret-env MY_PORTAL_PASS
 cua-hub browser-ctl click --session work "button[type=submit]"
 
-# 4. 读取最近 3 次导航内的控制台错误与脱敏网络请求（Authorization/Cookie 等自动打码）
+# 4. 一次批量填写表单与结构化抽取数据
+cua-hub browser-ctl fill-form --session work --fields-json '[{"ref_id":"f0-4","text":"alice"},{"ref_id":"f0-6","secret_env":"MY_PORTAL_PASS"}]'
+cua-hub browser-ctl extract --session work --mode tables
+
+# 5. 读取最近 3 次导航内的控制台错误与脱敏网络请求（Authorization/Cookie 等自动打码）
 cua-hub browser-ctl console --session work --limit 30
 cua-hub browser-ctl network --session work --limit 50
 
-# 5. 关闭或安全分离会话
+# 6. 关闭或安全分离会话
 cua-hub browser-ctl close --session work
 ```
 
-### 自然语言浏览器任务
+### 自然语言浏览器任务与 System 1/2 双模型
 
 ```bash
+# 默认启用 Text-First 按需截图 + 单轮多动作预测执行
 cua-hub browser "打开 Hacker News 提取今日前三篇文章标题" \
   --start-url "https://news.ycombinator.com" --yes
+
+# 可选开启 System 1 快决策模型：常规点击/输入走极速文本模型，低置信度或 eval 自动回落 System 2
+cua-hub browser "填写报名表并提交" --system1 "google/gemini-2.5-flash" --yes
 ```
 
 ---
 
-## 4. 桌面自动化、原子 CLI 与 `then` 动作链
+## 4. 桌面自动化、轨迹微技能与 `then` 动作链
 
-### 4.1 多引擎任务与跨引擎编排
+### 4.1 多引擎任务与零 LLM 微技能编译 (`skill compile / run`)
 
 ```bash
 # 自动路由桌面/脚本/视觉/无障碍引擎
@@ -163,8 +186,13 @@ cua-hub run "查询本机磁盘剩余空间并汇总" --yes
 # 强制指定无障碍语义引擎（自动注入 ui_tree 与 ui_elements）
 cua-hub run "在计算器中依次点击 1 + 2 =" --engine access --yes
 
-# 跨引擎流水线（浏览器抓取 -> 本地脚本处理 -> 桌面弹窗/通知）
+# 跨引擎流水线编排
 cua-hub orchestrate "从目标网页获取发布版本号并保存到 D:\release.txt" --yes
+
+# 将跑通的历史轨迹编译成参数化微技能（纯 Rust 毫秒级复跑，0 LLM Token）
+cua-hub skill compile my-macro --run-dir .runs/20261201-120000 --param target=report
+cua-hub skill list
+cua-hub skill run my-macro --var target=invoice --yes
 
 # 确定性审计流回放（支持 --dry-run 预览）
 cua-hub replay .runs/20261130-120000 --dry-run
@@ -268,6 +296,10 @@ cua-hub console --bind 127.0.0.1:8787
 | `CUA_HUB_APPROVALS_PATH` | `data/app-approvals.json` | 受控应用白名单文件路径 |
 | `CUA_HUB_LOCK_POLICY` | `0` | 设为 `1` 锁定应用白名单只读 |
 | `CUA_HUB_BROWSER_MAX_TOKENS` | `700` | 浏览器单步规划输出 Token 上限 |
+| `CUA_HUB_BROWSER_TEXT_FIRST` | `1` | 设为 `1` 开启浏览器文本优先按需截图（设为 `0` 强制每步附截图） |
+| `CUA_HUB_PROMPT_CACHE` | auto | 对 Anthropic/OpenRouter 自动开启提示词缓存断点（`1` 强制启用） |
+| `CUA_HUB_BROWSER_SYSTEM1_MODEL` | - | 可选 System 1 快决策模型标识（空=关闭）；支持同前缀 `_BASE_URL` / `_API_KEY` / `_THRESHOLD` |
+| `CUA_HUB_SKILLS_DIR` | `data/skills` | `cua-hub skill compile/run` 持久化目录 |
 | `CUA_HUB_BROWSER_INDICATE_MOUSE` | `true` | 有头浏览器执行前系统光标提示 |
 | `CUA_HUB_OCR_BACKEND` | `auto` | OCR 后端：`auto` / `windows` / `tesseract` / `none` |
 | `CUA_HUB_OCR_LANG` | `eng` | Tesseract 语言包（如 `eng+chi_sim`） |

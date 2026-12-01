@@ -4,6 +4,26 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.1 — 2026-12-01
+
+### 全链路极速引擎、System 1/2 双模型、零模型轨迹编译、标准 Skill 与一键自更新
+
+- **S0 底层热路径清障（提速 3×～20×）**：
+  - 新增零像素 `primary_display_metrics()`，消除 `ensure_on_screen` / `screen_info` / `doctor` / Console 状态接口的冗余全屏抓帧。
+  - 新增 `observe_fast` 与 `observe_with_hash`，MCP/Console 跳过无损 PNG 编码，`runner.rs` 复用动作后校验帧（每步全屏截屏 3 次 → 1 次）。
+  - Windows UIA 引入线程局部 `CUIAutomation8` 单例复用，并新增窗口句柄作用域 `invoke_target_in_window` / `set_value_target_in_window`，消灭整桌面根扫描。
+  - Windows 普通长文本输入改用单次 `SendInput` `KEYEVENTF_UNICODE` 批量注入（保留 Qt/FreeCAD Shift 兼容）。
+- **S1 浏览器降往返 & Text-First**：
+  - `navigate` 采用自适应快轮询 + `wait_dom_settled()`（`MutationObserver` + `rAF` 静默探针），`click_inner` 合并缓存探测进单次点击 JS。
+  - 浏览器 Agent 支持直接执行 `<frame>-<backendNodeId>`（`f0-42`）`click_ref` / `type_ref`，支持单轮多动作预测规划（最多 4 步并自带安全熔断）、默认 Text-First 按需截图与 Anthropic/OpenRouter Prompt Caching。
+- **S2+S3 System 1/2 双模型、批量表单直抽与轨迹微技能编译**：
+  - 新增 `--system1` / `CUA_HUB_BROWSER_SYSTEM1_MODEL` 快慢脑分工，常规点击/输入走极速文本决策，复杂动作与低置信度无缝回落 System 2。
+  - 新增 `browser_fill_form`（支持 `secret_env`）、`browser_extract`（`tables`/`fields`/`links`/`text`）与 `browser_batch_extract`（最多 8 URL 后台独立标签并发提取），MCP 工具扩展至 **51 个（Core 17 个）**。
+  - 新增 `cua-hub skill compile / list / run`（`skill_compiler.rs`），可将跑通的 `steps.jsonl` 编译为参数化微技能，纯 Rust 零 Token 复跑。
+- **标准 Skill 封装、校验发布与一键本地更新**：
+  - 新增跨平台 `skills/cua-hub/SKILL.md` 与 `.claude-plugin/plugin.json`（兼容 Antigravity / Claude / Codex / Cursor 等 Skill 市场）。
+  - 发布流水线新增 `SHA256SUMS.txt`；新增 `cua-hub update`（支持 `--check`、`--version`、`--install-skill`），自动校验 SHA-256、Windows 安全 `.old` 热替换并同步本机已安装的 `SKILL.md`。
+
 ## 0.2.0 — 2026-11-30
 
 ### 全架构重构与生产级增强：安全守卫、Antigravity 式 HITL、自愈选择器与模块化 MCP

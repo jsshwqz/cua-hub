@@ -33,8 +33,11 @@ compatibility: Requires the `cua-hub` native binary (`v0.2.1+`) installed in PAT
    - If non-agent human input pauses the chain (`paused: true`), call `resume_chain { resume_token }` after refreshing observation.
 3. **Browser Sessions (`browser_*` / `browser-ctl`)**:
    - Prefer `cdp_attach` (`cdp_url: "http://127.0.0.1:9222"`) when operating a user's logged-in browser; `browser_close` detaches safely without closing user tabs.
-   - Prefer `browser_state` `<frame>-<backendNodeId>` refs (`f0-42`) for `browser_click` / `browser_type`.
+   - Prefer `browser_state` `<frame>-<backendNodeId>` refs (`f0-42`) for `browser_click` / `browser_type` / `browser_fill_form`.
+   - Use `browser_fill_form` for multi-field forms (supports `secret_env` per field), `browser_extract` (`tables`/`fields`/`links`/`text`) for zero-screenshot data extraction, and `browser_batch_extract` for up to 8 URLs.
    - Always inject passwords/tokens via `secret_env` (never pass raw secrets in `text` or prompts).
-4. **Antigravity HITL (`paused_human`) & Safety Guardrails**:
+4. **Zero-LLM Trajectory Reuse (`cua-hub skill`)**:
+   - Compile verified runs into reusable deterministic macros (`cua-hub skill compile <name> --run-dir <dir> --param key=val`) and replay them cleanly via `cua-hub skill run <name> --var key=val` with zero model tokens.
+5. **Antigravity HITL (`paused_human`) & Safety Guardrails**:
    - Never bypass CAPTCHAs, login/2FA prompts, or checkout payment walls. When paused (`paused_human`), instruct the user to complete the gate and resume via `resume_task { run_id }` or Web Console (`cua-hub console --bind 127.0.0.1:8787`).
    - `HostGuard` and `FORBIDDEN_APPS` block targeting self/ancestor terminals or password managers; high-risk actions always require explicit user confirmation (`--allow-high` / MCP Elicitation).

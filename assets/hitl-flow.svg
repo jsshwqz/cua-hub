@@ -41,9 +41,9 @@
   <g transform="translate(262, 82)">
     <rect x="0" y="0" width="194" height="106" rx="12" fill="#131B30" stroke="#818CF8" stroke-width="1.4"/>
     <text x="14" y="25" fill="#A5B4FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">STEP 02 · PLAN</text>
-    <text x="14" y="48" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="14.5" font-weight="700">路由与经济规划</text>
-    <text x="14" y="70" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5">cua-router 自动选引擎</text>
-    <text x="14" y="90" fill="#C7D2FE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">PromptCache · BatchPrune</text>
+    <text x="14" y="48" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="14.5" font-weight="700">快慢脑 &amp; 多步预测</text>
+    <text x="14" y="70" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="11.5">System 1/2 + Text-First</text>
+    <text x="14" y="90" fill="#C7D2FE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">PromptCache · 4x Speculative</text>
   </g>
   <line x1="456" y1="135" x2="484" y2="135" stroke="#64748B" stroke-width="2" marker-end="url(#arrowRight)"/>
 

@@ -48,7 +48,7 @@
 
   <g transform="translate(454, 62)">
     <rect x="0" y="0" width="166" height="32" rx="16" fill="#172554" stroke="#38BDF8" stroke-width="1.2"/>
-    <text x="83" y="21" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">v0.2.0 · Rust 1.85+</text>
+    <text x="83" y="21" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">v0.2.1 · Rust 1.85+</text>
   </g>
 
   <g transform="translate(634, 62)">
@@ -57,19 +57,19 @@
   </g>
 
   <text x="220" y="138" fill="#E2E8F0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="600">面向 AI Agent 的原生 Rust 多引擎计算机操控操作系统</text>
-  <text x="220" y="170" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5">Vision · Browser (CDP) · UIA / AT-SPI2 · Code · Perception —— 单一入口智能路由，安全人机共驾</text>
+  <text x="220" y="170" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5">Vision · Browser (CDP) · UIA / AT-SPI2 · Code · Perception —— System 1/2 极速路由，零模型微技能固化</text>
 
   <!-- 4 Feature Pills -->
   <g transform="translate(220, 194)">
     <rect x="0" y="0" width="214" height="38" rx="10" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.2"/>
     <circle cx="18" cy="19" r="4.5" fill="#38BDF8"/>
-    <text x="32" y="24" fill="#E0F2FE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">48 MCP Tools · Core / All</text>
+    <text x="32" y="24" fill="#E0F2FE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">51 MCP Tools · Core / All</text>
   </g>
 
   <g transform="translate(448, 194)">
     <rect x="0" y="0" width="206" height="38" rx="10" fill="#0F172A" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2"/>
     <circle cx="18" cy="19" r="4.5" fill="#818CF8"/>
-    <text x="32" y="24" fill="#E0E7FF" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">4-Mode Native CDP</text>
+    <text x="32" y="24" fill="#E0E7FF" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">System 1/2 · Skill 固化</text>
   </g>
 
   <g transform="translate(668, 194)">
