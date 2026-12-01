@@ -9,6 +9,7 @@ mod orchestrator;
 mod pointer;
 mod replay;
 mod runner;
+mod updater;
 
 use std::path::{Path, PathBuf};
 
@@ -279,6 +280,18 @@ enum Command {
         /// Tool profile embedded in stdio command arguments.
         #[arg(long, value_enum, default_value_t = mcp::ToolProfile::All)]
         tools: mcp::ToolProfile,
+    },
+    /// Self-update `cua-hub` and installed Agent `SKILL.md` files from GitHub Releases.
+    Update {
+        /// Only check if a newer release is available.
+        #[arg(long)]
+        check: bool,
+        /// Install or pin a specific release tag/version (e.g. `0.2.1` or `v0.2.1`).
+        #[arg(long)]
+        version: Option<String>,
+        /// Also install `SKILL.md` to `~/.gemini/config/skills/cua-hub/` if not present yet.
+        #[arg(long, default_value_t = true)]
+        install_skill: bool,
     },
 }
 
@@ -726,6 +739,14 @@ fn main() -> Result<()> {
             let cfg = build_mcp_config_json(client, http.as_deref(), tools);
             println!("{}", serde_json::to_string_pretty(&cfg)?);
             Ok(())
+        }
+        Command::Update {
+            check,
+            version,
+            install_skill,
+        } => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(updater::run_update(check, version, install_skill))
         }
     }
 }

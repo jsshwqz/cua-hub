@@ -432,6 +432,16 @@ pub fn detect_human_handoff_wall(
     None
 }
 
+/// Compute lowercase hexadecimal SHA-256 digest using `aws_lc_rs::digest`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = String::with_capacity(64);
+    for b in d.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +503,15 @@ mod tests {
         );
         assert!(w1.starts_with("<cua-untrusted-"));
         assert!(w1.contains("</cua-untrusted-"));
+    }
+
+    #[test]
+    fn sha256_hex_computes_standard_digest() {
+        let digest = sha256_hex(b"cua-hub");
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            digest,
+            "b48e10793fc92e097adb74518f2ffbbd41cc9f92e16e0f6e6da190772e3028cb"
+        );
     }
 }

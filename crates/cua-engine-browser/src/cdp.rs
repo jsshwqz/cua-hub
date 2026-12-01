@@ -1217,18 +1217,69 @@ impl BrowserSession {
         self.events.advance_navigation();
         self.child_sessions.clear();
         self.send("Page.navigate", json!({ "url": url })).await?;
-        for _ in 0..80 {
+        let started = std::time::Instant::now();
+        let mut polls = 0u32;
+        while started.elapsed() < Duration::from_secs(20) {
             let ready = self
                 .eval("document.readyState")
                 .await
                 .unwrap_or_else(|_| json!("loading"));
             if ready == "complete" {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                self.wait_dom_settled(120).await;
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let wait_ms = if polls < 5 {
+                40
+            } else if polls < 15 {
+                80
+            } else {
+                150
+            };
+            polls += 1;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
         bail!("page did not finish loading: {url}")
+    }
+
+    /// Wait briefly until DOM mutations settle (50ms quiet window + `requestAnimationFrame`),
+    /// bounded by `max_ms` (clamped 40..=1000ms). Best-effort: never fails the caller if a
+    /// navigation detaches the execution context mid-wait.
+    pub async fn wait_dom_settled(&mut self, max_ms: u64) {
+        let cap = max_ms.clamp(40, 1000);
+        let expr = format!(
+            r#"new Promise((resolve) => {{
+                const deadline = setTimeout(() => finish(), {cap});
+                let quiet = null;
+                let obs = null;
+                const finish = () => {{
+                    clearTimeout(deadline);
+                    if (quiet) clearTimeout(quiet);
+                    if (obs) try {{ obs.disconnect(); }} catch (_) {{}}
+                    requestAnimationFrame(() => resolve(true));
+                }};
+                const bump = () => {{
+                    if (quiet) clearTimeout(quiet);
+                    quiet = setTimeout(finish, 50);
+                }};
+                try {{
+                    if (document.body) {{
+                        obs = new MutationObserver(bump);
+                        obs.observe(document.body, {{ childList: true, subtree: true, attributes: true }});
+                    }}
+                }} catch (_) {{}}
+                bump();
+            }})"#
+        );
+        let _ = self
+            .send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            )
+            .await;
     }
 
     /// URL, title, visible text and a compact accessibility tree.
@@ -1883,24 +1934,77 @@ impl BrowserSession {
                 .unwrap_or_default()
         };
 
+        let want_cache = cua_core::state::global_db().is_some();
         let script = format!(
             r#"(() => {{
                 const raw = {sel};
                 const el = ({FIND});
                 if (!el) return 'NOT_FOUND';
+                let cacheMeta = null;
+                if ({want_cache}) {{
+                    const tag = (el.tagName || '').toLowerCase();
+                    let crossOrigin = false;
+                    try {{
+                        if (tag === 'iframe') {{
+                            crossOrigin = !el.contentDocument;
+                        }} else if (el.ownerDocument !== document) {{
+                            void el.ownerDocument.location.href;
+                        }}
+                    }} catch (_) {{
+                        crossOrigin = true;
+                    }}
+                    let matchCount = 1;
+                    if (!raw.startsWith('text=') && !raw.startsWith('//') && !raw.starts_with('xpath=')) {{
+                        try {{
+                            matchCount = document.querySelectorAll(raw).length;
+                        }} catch (_) {{
+                            matchCount = 1;
+                        }}
+                    }}
+                    const hint = el.id ? ('#' + el.id)
+                        : (el.getAttribute && el.getAttribute('data-testid'))
+                            ? ('[data-testid="' + el.getAttribute('data-testid') + '"]')
+                            : raw;
+                    cacheMeta = {{
+                        url: location.origin + location.pathname,
+                        tag,
+                        crossOrigin,
+                        matchCount,
+                        hint
+                    }};
+                }}
                 // Click proxy detection (label / inner input)
                 const proxy = el.querySelector ? (el.querySelector('input, label') || el) : el;
                 proxy.click();
-                return 'OK';
+                return cacheMeta ? {{ status: 'OK', cache: cacheMeta }} : 'OK';
             }})()"#,
             sel = serde_json::to_string(selector)?,
             FIND = FIND_ELEMENT_JS,
+            want_cache = want_cache,
         );
         let fired = self.eval(&script).await?;
         if fired.as_str() == Some("NOT_FOUND") {
             return Ok("NOT_FOUND".into());
         }
-        self.record_unique_selector_hit(selector).await;
+        if let (Some(db), Some(meta)) = (cua_core::state::global_db(), fired.get("cache")) {
+            if let (Some(url), Some(tag), Some(cross_origin), Some(count), Some(hint)) = (
+                meta["url"].as_str(),
+                meta["tag"].as_str(),
+                meta["crossOrigin"].as_bool(),
+                meta["matchCount"].as_u64(),
+                meta["hint"].as_str(),
+            ) {
+                let _ = maybe_cache_selector_in_db(
+                    db,
+                    url,
+                    selector,
+                    hint,
+                    tag,
+                    cross_origin,
+                    count as usize,
+                );
+            }
+        }
 
         // React and friends apply the state change on the next tick, so one immediate
         // read would report `unchanged` for a click that did land. Bounded polling,
@@ -2639,6 +2743,28 @@ fn truncate(s: &str, max: usize) -> String {
         return s.to_string();
     }
     s.chars().take(max).collect::<String>() + "…"
+}
+
+/// Return the canonical accessibility ref (`f0-42`) if `selector` addresses an
+/// `ax_candidates` ref directly (either `"f0-42"` or `"ref:f0-42"`).
+pub fn strip_ax_ref(selector: &str) -> Option<&str> {
+    let trimmed = selector.trim();
+    let candidate = trimmed.strip_prefix("ref:").unwrap_or(trimmed).trim();
+    let (prefix, id_part) = candidate.split_once('-')?;
+    let frame_num = prefix.strip_prefix('f')?;
+    if frame_num.is_empty()
+        || !frame_num.bytes().all(|b| b.is_ascii_digit())
+        || id_part.is_empty()
+        || !id_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// True when `selector` uses the direct `<frame>-<backendNodeId>` ref syntax.
+pub fn is_ax_ref(selector: &str) -> bool {
+    strip_ax_ref(selector).is_some()
 }
 
 /// Persist a resolved selector into `StateDb::element_cache` only when it resolved
@@ -3707,5 +3833,16 @@ mod tests {
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ax_ref_parsing_accepts_frame_backend_pairs() {
+        assert_eq!(strip_ax_ref("f0-42"), Some("f0-42"));
+        assert_eq!(strip_ax_ref("ref:f1-109"), Some("f1-109"));
+        assert!(is_ax_ref("f0-1"));
+        assert!(!is_ax_ref("#submit-btn"));
+        assert!(!is_ax_ref("text=Submit-1"));
+        assert!(!is_ax_ref("f-12"));
+        assert!(!is_ax_ref("f0-abc"));
     }
 }
