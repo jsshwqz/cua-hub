@@ -39,10 +39,9 @@ jobs:
           Copy-Item README.md dist/
           Copy-Item CHANGELOG.md dist/
           Copy-Item docs/USAGE.md dist/
-          Copy-Item integrations/skill/SKILL.md dist/
+          Copy-Item skills/cua-hub/SKILL.md dist/
           Compress-Archive -Path dist/* -DestinationPath "cua-hub-windows-x64-$ver.zip"
       - name: Upload artifact
-        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: cua-hub-windows-x64
@@ -75,10 +74,9 @@ jobs:
           echo "PKG_NAME=cua-hub-linux-x64-$ver.tar.gz" >> $GITHUB_ENV
           mkdir -p dist
           cp target/x86_64-unknown-linux-gnu/release/cua-hub dist/
-          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp integrations/skill/SKILL.md dist/
+          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp skills/cua-hub/SKILL.md dist/
           tar -czf "cua-hub-linux-x64-$ver.tar.gz" -C dist .
       - name: Upload artifact
-        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: cua-hub-linux-x64
@@ -110,10 +108,9 @@ jobs:
           echo "PKG_NAME=cua-hub-macos-x64-$ver.tar.gz" >> $GITHUB_ENV
           mkdir -p dist
           cp target/x86_64-apple-darwin/release/cua-hub dist/
-          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp integrations/skill/SKILL.md dist/
+          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp skills/cua-hub/SKILL.md dist/
           tar -czf "cua-hub-macos-x64-$ver.tar.gz" -C dist .
       - name: Upload artifact
-        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: cua-hub-macos-x64
@@ -142,10 +139,9 @@ jobs:
           echo "PKG_NAME=cua-hub-macos-arm64-$ver.tar.gz" >> $GITHUB_ENV
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/cua-hub dist/
-          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp integrations/skill/SKILL.md dist/
+          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp skills/cua-hub/SKILL.md dist/
           tar -czf "cua-hub-macos-arm64-$ver.tar.gz" -C dist .
       - name: Upload artifact
-        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: cua-hub-macos-arm64
@@ -157,3 +153,25 @@ jobs:
           draft: true
           prerelease: false
           files: ${{ env.PKG_NAME }}
+
+  checksums:
+    needs: [build-windows, build-linux, build-macos-x64, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v7
+        with:
+          path: dist-all
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist-all
+          sha256sum cua-hub-* > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+      - name: Attach SHA256SUMS.txt to Release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          prerelease: false
+          files: SHA256SUMS.txt

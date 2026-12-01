@@ -57,6 +57,8 @@ pub enum BrowserAction {
         #[serde(default)]
         index: Option<usize>,
     },
+    /// Request an explicit fresh screenshot on the next planning turn (used in text-first mode).
+    Screenshot,
     Done {
         summary: String,
     },
@@ -222,7 +224,8 @@ impl BrowserAction {
             | BrowserAction::TabSwitch { .. }
             | BrowserAction::TabClose { .. } => Risk::Low,
             // Nothing is fired at the browser for these; the run just stops.
-            BrowserAction::Done { .. }
+            BrowserAction::Screenshot
+            | BrowserAction::Done { .. }
             | BrowserAction::Fail { .. }
             | BrowserAction::CallUser { .. } => Risk::None,
         }
@@ -254,6 +257,7 @@ impl BrowserAction {
                 Some(i) => format!("tab_close {i}"),
                 None => "tab_close current".into(),
             },
+            BrowserAction::Screenshot => "screenshot".into(),
             BrowserAction::Done { summary } => format!("done: {summary}"),
             BrowserAction::Fail { reason } => format!("fail: {reason}"),
             BrowserAction::CallUser { reason, prompt } => {
@@ -553,6 +557,10 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
     let mut token_usage = BrowserTokenUsage::default();
     let mut blocked_actions: u32 = 0;
     let mut human_pauses: u32 = 0;
+    let text_first = text_first_from_env();
+    let mut force_screenshot = false;
+    let mut pending_actions: std::collections::VecDeque<(BrowserAction, ActionSource)> =
+        std::collections::VecDeque::new();
 
     for index in 0..opts.max_steps {
         if is_cancelled(&run_dir, opts.cancel.as_ref()) {
@@ -576,38 +584,15 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             text: String::new(),
             ax: String::new(),
         });
-        let shot = match session.screenshot_jpeg(opts.screenshot_quality).await {
-            Ok(s) => s,
-            Err(e) => {
-                let note = format!("screenshot failed: {e}");
-                eprintln!("[{index:02}] {note}");
-                let fail_action = BrowserAction::Fail {
-                    reason: note.clone(),
-                };
-                record(&mut log, index, &fail_action, &note)?;
-                executed_steps += 1;
-                outcome = BrowserOutcome::Failed(note);
-                break;
-            }
-        };
-        if let Err(e) = std::fs::write(run_dir.join(format!("browser-step-{index:02}.jpg")), &shot)
-        {
-            let note = format!("screenshot failed: failed to save step image: {e}");
-            eprintln!("[{index:02}] {note}");
-            let fail_action = BrowserAction::Fail {
-                reason: note.clone(),
-            };
-            record(&mut log, index, &fail_action, &note)?;
-            executed_steps += 1;
-            outcome = BrowserOutcome::Failed(note);
-            break;
-        }
 
         if let Some(wall) = cua_core::security::detect_human_handoff_wall(
             &summary.url,
             &summary.title,
             &summary.text,
         ) {
+            if let Ok(shot) = session.screenshot_jpeg(opts.screenshot_quality).await {
+                let _ = std::fs::write(run_dir.join(format!("browser-step-{index:02}.jpg")), &shot);
+            }
             let prompt = format!(
                 "Detected {wall} gate at {}. Complete verification or login in the browser and resume.",
                 if summary.url.is_empty() {
@@ -631,13 +616,60 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             break;
         }
 
-        // A model failure (retries exhausted) is a Failed outcome, not a
-        // crashed run: steps.jsonl gets its Fail record and outcome.json is
-        // written through the normal exit — same shape as the screenshot
-        // failure path above. Losing the audit trail to a model hiccup was
-        // the whole defect.
-        let (action, source, step_usage) =
-            match ask(&http, &config, &opts.task, &summary, &history, &shot).await {
+        let (action, source) = if let Some(next_item) = pending_actions.pop_front() {
+            next_item
+        } else {
+            let need_shot =
+                should_attach_browser_screenshot(text_first, &summary.ax, force_screenshot);
+            force_screenshot = false;
+            let shot = if need_shot {
+                let s = match session.screenshot_jpeg(opts.screenshot_quality).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let note = format!("screenshot failed: {e}");
+                        eprintln!("[{index:02}] {note}");
+                        let fail_action = BrowserAction::Fail {
+                            reason: note.clone(),
+                        };
+                        record(&mut log, index, &fail_action, &note)?;
+                        executed_steps += 1;
+                        outcome = BrowserOutcome::Failed(note);
+                        break;
+                    }
+                };
+                if let Err(e) =
+                    std::fs::write(run_dir.join(format!("browser-step-{index:02}.jpg")), &s)
+                {
+                    let note = format!("screenshot failed: failed to save step image: {e}");
+                    eprintln!("[{index:02}] {note}");
+                    let fail_action = BrowserAction::Fail {
+                        reason: note.clone(),
+                    };
+                    record(&mut log, index, &fail_action, &note)?;
+                    executed_steps += 1;
+                    outcome = BrowserOutcome::Failed(note);
+                    break;
+                }
+                Some(s)
+            } else {
+                None
+            };
+
+            // A model failure (retries exhausted) is a Failed outcome, not a
+            // crashed run: steps.jsonl gets its Fail record and outcome.json is
+            // written through the normal exit — same shape as the screenshot
+            // failure path above. Losing the audit trail to a model hiccup was
+            // the whole defect.
+            let (actions, src, step_usage) = match ask_multi(
+                &http,
+                &config,
+                &opts.task,
+                &summary,
+                &history,
+                shot.as_deref(),
+            )
+            .await
+            {
                 Ok(triple) => triple,
                 Err(e) => {
                     let note = format!("model failed at browser step {index}: {e:#}");
@@ -651,7 +683,18 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
                     break;
                 }
             };
-        token_usage.add(step_usage);
+            token_usage.add(step_usage);
+            for act in actions {
+                pending_actions.push_back((act, src));
+            }
+            match pending_actions.pop_front() {
+                Some(first) => first,
+                None => {
+                    outcome = BrowserOutcome::Failed("model returned empty actions list".into());
+                    break;
+                }
+            }
+        };
         let base_risk = action.risk(Some(&summary.url));
         let risk = if source == ActionSource::Reasoning {
             base_risk.escalate()
@@ -747,6 +790,7 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         }
 
         let result = execute(&mut session, &action, &run_dir, opts.cancel.as_ref()).await;
+        let step_failed = result.is_err();
         let note = match result {
             Ok(note) => note,
             Err(e) => format!("error: {e}"),
@@ -755,6 +799,24 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         record(&mut log, index, &action, &note)?;
         history.push(format!("#{index} {} => {}", action.describe(), note));
         executed_steps += 1;
+
+        if matches!(action, BrowserAction::Screenshot)
+            || step_failed
+            || note == "NOT_FOUND"
+            || note.contains("effect=unchanged")
+        {
+            pending_actions.clear();
+            force_screenshot = true;
+        } else if matches!(
+            action,
+            BrowserAction::Navigate { .. }
+                | BrowserAction::TabNew { .. }
+                | BrowserAction::TabSwitch { .. }
+                | BrowserAction::TabClose { .. }
+        ) || action.is_terminal()
+        {
+            pending_actions.clear();
+        }
 
         if is_cancelled(&run_dir, opts.cancel.as_ref()) {
             outcome = BrowserOutcome::Failed(
@@ -771,7 +833,11 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             break;
         }
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        if pending_actions.is_empty() {
+            session.wait_dom_settled(220).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     let _ = session.close().await;
@@ -892,14 +958,22 @@ async fn execute(
             Ok(format!("loaded {} ({})", s.url, s.title))
         }
         BrowserAction::Click { selector } => {
-            let r = session.click(selector).await?;
+            let r = if let Some(ref_id) = cdp::strip_ax_ref(selector) {
+                session.click_ref(ref_id).await?
+            } else {
+                session.click(selector).await?
+            };
             if r == "NOT_FOUND" {
                 bail!("selector not found: {selector}");
             }
             Ok(r)
         }
         BrowserAction::Type { selector, text } => {
-            let r = session.type_text(selector, text).await?;
+            let r = if let Some(ref_id) = cdp::strip_ax_ref(selector) {
+                session.type_ref(ref_id, text).await?
+            } else {
+                session.type_text(selector, text).await?
+            };
             if r == "NOT_FOUND" {
                 bail!("selector not found: {selector}");
             }
@@ -958,10 +1032,50 @@ async fn execute(
                 session.list_tabs().await?.len()
             ))
         }
+        BrowserAction::Screenshot => Ok("screenshot requested for next turn".into()),
         BrowserAction::Done { .. }
         | BrowserAction::Fail { .. }
         | BrowserAction::CallUser { .. } => Ok("terminal".into()),
     }
+}
+
+const MAX_SPECULATIVE_ACTIONS: usize = 4;
+
+fn text_first_from_env() -> bool {
+    !matches!(
+        std::env::var("CUA_HUB_BROWSER_TEXT_FIRST")
+            .unwrap_or_else(|_| "1".into())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+pub(crate) fn should_attach_browser_screenshot(
+    text_first: bool,
+    ax: &str,
+    force_screenshot: bool,
+) -> bool {
+    !text_first
+        || force_screenshot
+        || ax.trim().is_empty()
+        || ax.to_ascii_lowercase().contains("canvas")
+}
+
+pub(crate) fn supports_prompt_cache(base_url: &str) -> bool {
+    if matches!(
+        std::env::var("CUA_HUB_PROMPT_CACHE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    ) {
+        return true;
+    }
+    let lower = base_url.to_ascii_lowercase();
+    lower.contains("anthropic.com") || lower.contains("openrouter.ai")
 }
 
 fn record(file: &mut std::fs::File, index: u32, action: &BrowserAction, note: &str) -> Result<()> {
@@ -972,20 +1086,46 @@ fn record(file: &mut std::fs::File, index: u32, action: &BrowserAction, note: &s
     Ok(())
 }
 
-/// The chat-completions request for one step of the loop. Pulled out of `ask` so the
-/// shape of the body — in particular the configured `max_tokens` — is checkable
-/// without a network round trip. Every other field is deliberately left as it was.
+/// Backwards-compatible wrapper used by existing unit tests.
+#[cfg(test)]
 fn chat_body(config: &OpenAiConfig, user_text: &str, image_b64: &str) -> Value {
+    chat_body_with(
+        config,
+        user_text,
+        (!image_b64.is_empty()).then_some(image_b64),
+    )
+}
+
+/// Build the OpenAI/Anthropic-compatible chat completions request body,
+/// optionally omitting the image in text-first mode and injecting prompt-cache
+/// breakpoints on supported gateways.
+fn chat_body_with(config: &OpenAiConfig, user_text: &str, image_b64: Option<&str>) -> Value {
+    let sys_msg = if supports_prompt_cache(&config.base_url) {
+        json!({
+            "role": "system",
+            "content": [{
+                "type": "text",
+                "text": system_prompt(),
+                "cache_control": { "type": "ephemeral" }
+            }]
+        })
+    } else {
+        json!({ "role": "system", "content": system_prompt() })
+    };
+    let mut user_content = vec![json!({ "type": "text", "text": user_text })];
+    if let Some(b64) = image_b64 {
+        user_content.push(json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+        }));
+    }
     json!({
         "model": config.model,
         "max_tokens": config.max_tokens,
         "temperature": 0,
         "messages": [
-            { "role": "system", "content": system_prompt() },
-            { "role": "user", "content": [
-                { "type": "text", "text": user_text },
-                { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{image_b64}") } }
-            ]}
+            sys_msg,
+            { "role": "user", "content": user_content }
         ]
     })
 }
@@ -1019,7 +1159,7 @@ async fn ask_once(
     url: &str,
     config: &OpenAiConfig,
     body: &Value,
-) -> Result<(BrowserAction, ActionSource, BrowserTokenUsage), AskFailure> {
+) -> Result<(Vec<BrowserAction>, ActionSource, BrowserTokenUsage), AskFailure> {
     let result = http
         .post(url)
         .bearer_auth(&config.api_key)
@@ -1055,14 +1195,9 @@ async fn ask_once(
     let content = message["content"].as_str().unwrap_or_default();
     if content.trim().is_empty() {
         if let Some(reasoning) = message["reasoning"].as_str() {
-            if reasoning.contains("\"action\"") {
-                // Kept, not refused -- but it is a chain of thought, not
-                // something the model decided to say. The caller raises
-                // the tier and logs where the step really came from. A
-                // fallback that fails to parse is a content error like any
-                // other and joins the retry loop.
-                return parse_browser_action(reasoning)
-                    .map(|action| (action, ActionSource::Reasoning, usage))
+            if reasoning.contains("\"action\"") || reasoning.contains("\"actions\"") {
+                return parse_browser_actions(reasoning)
+                    .map(|actions| (actions, ActionSource::Reasoning, usage))
                     .map_err(|e| AskFailure::Content {
                         class: "reasoning parse",
                         err: format!("reasoning fallback parse failed: {e}"),
@@ -1077,14 +1212,15 @@ async fn ask_once(
             ),
         });
     }
-    parse_browser_action(content)
-        .map(|action| (action, ActionSource::Content, usage))
+    parse_browser_actions(content)
+        .map(|actions| (actions, ActionSource::Content, usage))
         .map_err(|e| AskFailure::Content {
             class: "action parse",
             err: e.to_string(),
         })
 }
 
+#[cfg(test)]
 async fn ask(
     http: &reqwest::Client,
     config: &OpenAiConfig,
@@ -1093,8 +1229,25 @@ async fn ask(
     history: &[String],
     screenshot: &[u8],
 ) -> Result<(BrowserAction, ActionSource, BrowserTokenUsage)> {
+    let (mut actions, source, usage) =
+        ask_multi(http, config, task, page, history, Some(screenshot)).await?;
+    let first = actions
+        .drain(..)
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("empty action list"))?;
+    Ok((first, source, usage))
+}
+
+async fn ask_multi(
+    http: &reqwest::Client,
+    config: &OpenAiConfig,
+    task: &str,
+    page: &PageSummary,
+    history: &[String],
+    screenshot: Option<&[u8]>,
+) -> Result<(Vec<BrowserAction>, ActionSource, BrowserTokenUsage)> {
     use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(screenshot);
+    let b64 = screenshot.map(|s| base64::engine::general_purpose::STANDARD.encode(s));
 
     let trail = if history.is_empty() {
         "(none)".to_string()
@@ -1119,7 +1272,7 @@ async fn ask(
         &page.text.chars().take(2000).collect::<String>(),
     );
     let user_text = format!(
-        "TASK: {task}\n\nURL: {}\nTITLE: {}\n\nACCESSIBILITY TREE (trimmed):\n{}\n\nPAGE TEXT (trimmed):\n{}\n\nRECENT STEPS:\n{}\n\nChoose one next action. JSON only.",
+        "TASK: {task}\n\nURL: {}\nTITLE: {}\n\nACCESSIBILITY TREE (trimmed):\n{}\n\nPAGE TEXT (trimmed):\n{}\n\nRECENT STEPS:\n{}\n\nChoose the next action (or up to 4 deterministic actions in `{{\"actions\":[...]}}`). JSON only.",
         page.url,
         page.title,
         ax_wrapped,
@@ -1134,12 +1287,16 @@ async fn ask(
         // Transport retries keep the original body; content retries append
         // the repair note — the previous reply, not the network, was wrong.
         let body = if attempt > 0 && content_error {
-            chat_body(config, &format!("{user_text}\n\n{REPAIR_NOTE}"), &b64)
+            chat_body_with(
+                config,
+                &format!("{user_text}\n\n{REPAIR_NOTE}"),
+                b64.as_deref(),
+            )
         } else {
-            chat_body(config, &user_text, &b64)
+            chat_body_with(config, &user_text, b64.as_deref())
         };
         match ask_once(http, &url, config, &body).await {
-            Ok(pair) => return Ok(pair),
+            Ok(triple) => return Ok(triple),
             Err(AskFailure::Fatal(err)) => bail!("{err}"),
             Err(AskFailure::Content { class, err }) => {
                 content_error = true;
@@ -1166,11 +1323,11 @@ async fn ask(
 
 fn system_prompt() -> &'static str {
     "You are a browser automation agent driving a Chromium page over CDP. \
-Reply with ONE JSON object, no markdown, no prose.\n\
+Reply with ONE JSON object (or `{\"actions\":[...]}` with up to 4 deterministic steps like filling inputs + clicking), no markdown, no prose.\n\
 Actions:\n\
 {\"action\":\"navigate\",\"url\":\"https://...\"}\n\
-{\"action\":\"click\",\"selector\":\"css selector or text=Visible label\"}\n\
-{\"action\":\"type\",\"selector\":\"css selector\",\"text\":\"...\"}\n\
+{\"action\":\"click\",\"selector\":\"f0-42 (ref from accessibility tree), css selector, or text=Visible label\"}\n\
+{\"action\":\"type\",\"selector\":\"f0-42 or css selector\",\"text\":\"...\"}\n\
 {\"action\":\"press\",\"key\":\"Enter|Tab|Escape\"}\n\
 {\"action\":\"eval\",\"script\":\"JS expression returning JSON-able data\"}\n\
 {\"action\":\"wait\",\"ms\":1000}\n\
@@ -1180,10 +1337,11 @@ Actions:\n\
 {\"action\":\"tab_new\",\"url\":\"https://...\"}\n\
 {\"action\":\"tab_switch\",\"index\":0}\n\
 {\"action\":\"tab_close\",\"index\":0}            omit index to close current\n\
+{\"action\":\"screenshot\"}                        request visual screenshot if accessibility text is insufficient\n\
 {\"action\":\"done\",\"summary\":\"one line result\"}\n\
 {\"action\":\"fail\",\"reason\":\"...\"}\n\
 {\"action\":\"call_user\",\"reason\":\"captcha|login|payment|2fa|confirm\",\"prompt\":\"Instruction for user\"}\n\
-Rules: prefer `text=` selectors when you cannot see exact CSS. Selectors also match inside same-origin iframes. \
+Rules: prefer `[f0-N]` ref selectors directly when visible in the accessibility tree, otherwise `text=` or CSS selectors (matched inside same-origin iframes). \
 Never issue 'scroll' to locate questions or inputs; click and type automatically scroll targets into view and resolve occlusions. \
 If you encounter a CAPTCHA, login/2FA wall, or checkout payment gate, immediately emit `call_user` instead of attempting to bypass it. \
 Use the accessibility tree for roles/names; use eval for reading data. \
@@ -1191,7 +1349,29 @@ Do not submit forms, purchase, or log in unless the task explicitly asks. \
 Never repeat a failing action more than twice. When the goal is reached, reply done."
 }
 
-/// Parse a browser action from a model reply, tolerating fences and prose.
+/// Parse one or more speculative browser actions (`{"action":...}` or `{"actions":[...]}` up to 4).
+pub fn parse_browser_actions(content: &str) -> Result<Vec<BrowserAction>> {
+    let trimmed = content
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```");
+    let value =
+        extract_object(trimmed).ok_or_else(|| anyhow::anyhow!("no JSON action in model reply"))?;
+    if let Some(arr) = value.get("actions").and_then(|v| v.as_array()) {
+        if arr.is_empty() {
+            bail!("`actions` array must not be empty");
+        }
+        let mut out = Vec::with_capacity(arr.len().min(MAX_SPECULATIVE_ACTIONS));
+        for item in arr.iter().take(MAX_SPECULATIVE_ACTIONS) {
+            out.push(parse_single_action_value(item)?);
+        }
+        return Ok(out);
+    }
+    Ok(vec![parse_single_action_value(&value)?])
+}
+
+/// Parse a single browser action from a model reply, tolerating fences and prose.
 pub fn parse_browser_action(content: &str) -> Result<BrowserAction> {
     let trimmed = content
         .trim()
@@ -1200,6 +1380,10 @@ pub fn parse_browser_action(content: &str) -> Result<BrowserAction> {
         .trim_end_matches("```");
     let value =
         extract_object(trimmed).ok_or_else(|| anyhow::anyhow!("no JSON action in model reply"))?;
+    parse_single_action_value(&value)
+}
+
+fn parse_single_action_value(value: &Value) -> Result<BrowserAction> {
     let action = value["action"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing action field"))?
@@ -1244,6 +1428,7 @@ pub fn parse_browser_action(content: &str) -> Result<BrowserAction> {
         "tab_close" => BrowserAction::TabClose {
             index: value["index"].as_u64().map(|i| i as usize),
         },
+        "screenshot" => BrowserAction::Screenshot,
         "done" => BrowserAction::Done {
             summary: value["summary"].as_str().unwrap_or("task complete").into(),
         },
@@ -1264,9 +1449,13 @@ pub fn parse_browser_action(content: &str) -> Result<BrowserAction> {
     })
 }
 
+fn is_action_envelope(v: &Value) -> bool {
+    v.get("action").is_some() || v.get("actions").is_some()
+}
+
 fn extract_object(s: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
-        if v.get("action").is_some() {
+        if is_action_envelope(&v) {
             return Some(v);
         }
     }
@@ -1296,7 +1485,7 @@ fn extract_object(s: &str) -> Option<Value> {
                     depth -= 1;
                     if depth == 0 {
                         if let Ok(v) = serde_json::from_str::<Value>(&s[i..=j]) {
-                            if v.get("action").is_some() {
+                            if is_action_envelope(&v) {
                                 return Some(v);
                             }
                         }
@@ -1978,5 +2167,66 @@ mod retry_tests {
         };
         assert!(!paused.is_success());
         assert!(paused.summary(2).contains("paused_human"));
+    }
+
+    #[test]
+    fn parses_speculative_multi_actions_with_cap_and_text_first_prompt_cache() {
+        let multi = parse_browser_actions(
+            r#"{"actions":[
+                {"action":"type","selector":"f0-12","text":"alice"},
+                {"action":"type","selector":"f0-14","text":"secret"},
+                {"action":"click","selector":"f0-16"},
+                {"action":"wait","ms":200},
+                {"action":"screenshot"}
+            ]}"#,
+        )
+        .expect("parse multi");
+        assert_eq!(multi.len(), MAX_SPECULATIVE_ACTIONS);
+        assert!(matches!(multi[0], BrowserAction::Type { .. }));
+        assert!(matches!(multi[2], BrowserAction::Click { .. }));
+        assert!(parse_browser_actions(r#"{"actions":[]}"#).is_err());
+
+        assert!(!should_attach_browser_screenshot(
+            true,
+            "[f0-1] button Submit",
+            false
+        ));
+        assert!(should_attach_browser_screenshot(true, "", false));
+        assert!(should_attach_browser_screenshot(
+            true,
+            "[f0-2] canvas Chart",
+            false
+        ));
+        assert!(should_attach_browser_screenshot(
+            true,
+            "[f0-1] button Submit",
+            true
+        ));
+        assert!(should_attach_browser_screenshot(
+            false,
+            "[f0-1] button Submit",
+            false
+        ));
+
+        assert!(supports_prompt_cache("https://openrouter.ai/api/v1"));
+        assert!(supports_prompt_cache("https://api.anthropic.com/v1"));
+        let cfg = OpenAiConfig {
+            api_key: "unit-test".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "unit-test-model".into(),
+            max_tokens: 700,
+        };
+        let cached_body = chat_body_with(&cfg, "hello", None);
+        assert_eq!(
+            cached_body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            cached_body["messages"][1]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
