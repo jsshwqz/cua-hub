@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="cua-hub hero banner">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090E1A"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1325"/>
+    </linearGradient>
+    <linearGradient id="topAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="0.18" cy="0.45" r="0.35">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="0.88" cy="0.28" r="0.32">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="280" rx="20" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1200" height="280" rx="20" fill="url(#dotGrid)"/>
+  <rect x="0" y="0" width="1200" height="280" rx="20" fill="url(#glowLeft)"/>
+  <rect x="0" y="0" width="1200" height="280" rx="20" fill="url(#glowRight)"/>
+  <rect x="1" y="1" width="1198" height="278" rx="19" fill="none" stroke="#1E293B" stroke-width="2"/>
+  <rect x="24" y="0" width="1152" height="4" rx="2" fill="url(#topAccent)"/>
+
+  <!-- Geometric Emblem -->
+  <g transform="translate(52, 56)">
+    <rect x="0" y="0" width="136" height="168" rx="18" fill="#0F172A" fill-opacity="0.92" stroke="#334155" stroke-width="1.5"/>
+    <!-- Isometric Layered OS Cube -->
+    <polygon points="68,26 112,50 68,74 24,50" fill="#38BDF8" fill-opacity="0.22" stroke="#38BDF8" stroke-width="2"/>
+    <polygon points="24,50 68,74 68,118 24,94" fill="#818CF8" fill-opacity="0.24" stroke="#818CF8" stroke-width="2"/>
+    <polygon points="112,50 68,74 68,118 112,94" fill="#34D399" fill-opacity="0.20" stroke="#34D399" stroke-width="2"/>
+    <circle cx="68" cy="50" r="6" fill="#F8FAFC"/>
+    <circle cx="68" cy="50" r="12" fill="none" stroke="#38BDF8" stroke-width="1.2" stroke-opacity="0.7"/>
+    <text x="68" y="146" text-anchor="middle" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.2">RUST OS</text>
+  </g>
+
+  <!-- Title & Tagline -->
+  <text x="220" y="96" fill="#F8FAFC" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="52" font-weight="800" letter-spacing="-0.8">cua-hub</text>
+
+  <g transform="translate(454, 62)">
+    <rect x="0" y="0" width="166" height="32" rx="16" fill="#172554" stroke="#38BDF8" stroke-width="1.2"/>
+    <text x="83" y="21" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">v0.2.0 · Rust 1.85+</text>
+  </g>
+
+  <g transform="translate(634, 62)">
+    <rect x="0" y="0" width="218" height="32" rx="16" fill="#064E3B" fill-opacity="0.65" stroke="#34D399" stroke-width="1.2"/>
+    <text x="109" y="21" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">Win · Linux · macOS</text>
+  </g>
+
+  <text x="220" y="138" fill="#E2E8F0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="600">面向 AI Agent 的原生 Rust 多引擎计算机操控操作系统</text>
+  <text x="220" y="170" fill="#94A3B8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14.5">Vision · Browser (CDP) · UIA / AT-SPI2 · Code · Perception —— 单一入口智能路由，安全人机共驾</text>
+
+  <!-- 4 Feature Pills -->
+  <g transform="translate(220, 194)">
+    <rect x="0" y="0" width="214" height="38" rx="10" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="18" cy="19" r="4.5" fill="#38BDF8"/>
+    <text x="32" y="24" fill="#E0F2FE" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">48 MCP Tools · Core / All</text>
+  </g>
+
+  <g transform="translate(448, 194)">
+    <rect x="0" y="0" width="206" height="38" rx="10" fill="#0F172A" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="18" cy="19" r="4.5" fill="#818CF8"/>
+    <text x="32" y="24" fill="#E0E7FF" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">4-Mode Native CDP</text>
+  </g>
+
+  <g transform="translate(668, 194)">
+    <rect x="0" y="0" width="220" height="38" rx="10" fill="#0F172A" stroke="#F59E0B" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="18" cy="19" r="4.5" fill="#F59E0B"/>
+    <text x="32" y="24" fill="#FEF3C7" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">Antigravity HITL 接管</text>
+  </g>
+
+  <g transform="translate(902, 194)">
+    <rect x="0" y="0" width="246" height="38" rx="10" fill="#0F172A" stroke="#34D399" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="18" cy="19" r="4.5" fill="#34D399"/>
+    <text x="32" y="24" fill="#D1FAE5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13" font-weight="600">HostGuard + AES-256-GCM</text>
+  </g>
+</svg>

@@ -38,6 +38,7 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/cua-hub.exe dist/
           Copy-Item README.md dist/
           Copy-Item CHANGELOG.md dist/
+          Copy-Item docs/USAGE.md dist/
           Copy-Item integrations/skill/SKILL.md dist/
           Compress-Archive -Path dist/* -DestinationPath "cua-hub-windows-x64-$ver.zip"
       - name: Upload artifact
@@ -74,7 +75,7 @@ jobs:
           echo "PKG_NAME=cua-hub-linux-x64-$ver.tar.gz" >> $GITHUB_ENV
           mkdir -p dist
           cp target/x86_64-unknown-linux-gnu/release/cua-hub dist/
-          cp README.md dist/ && cp CHANGELOG.md dist/ && cp integrations/skill/SKILL.md dist/
+          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp integrations/skill/SKILL.md dist/
           tar -czf "cua-hub-linux-x64-$ver.tar.gz" -C dist .
       - name: Upload artifact
         if: github.ref_type != 'tag'
@@ -91,11 +92,10 @@ jobs:
           files: ${{ env.PKG_NAME }}
 
   build-macos-x64:
-    # Cross-compile the Intel binary on an Apple Silicon runner: the macos-13
-    # (Intel) fleet is capacity-starved — both the v0.1.7 and v0.1.8 release
-    # runs sat in queue for 6-16 hours and never started. The arm64 fleet is
-    # minutes-fast, and Apple's toolchain targets x86_64 from arm64 natively.
-    runs-on: macos-14
+    # Cross-compile the Intel binary on an Apple Silicon runner: macos-13 and
+    # macos-14 have been retired by GitHub Actions, whereas macos-15 (arm64)
+    # starts quickly and cross-targets x86_64-apple-darwin cleanly.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -110,7 +110,7 @@ jobs:
           echo "PKG_NAME=cua-hub-macos-x64-$ver.tar.gz" >> $GITHUB_ENV
           mkdir -p dist
           cp target/x86_64-apple-darwin/release/cua-hub dist/
-          cp README.md dist/ && cp CHANGELOG.md dist/ && cp integrations/skill/SKILL.md dist/
+          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp integrations/skill/SKILL.md dist/
           tar -czf "cua-hub-macos-x64-$ver.tar.gz" -C dist .
       - name: Upload artifact
         if: github.ref_type != 'tag'
@@ -127,7 +127,7 @@ jobs:
           files: ${{ env.PKG_NAME }}
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -142,7 +142,7 @@ jobs:
           echo "PKG_NAME=cua-hub-macos-arm64-$ver.tar.gz" >> $GITHUB_ENV
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/cua-hub dist/
-          cp README.md dist/ && cp CHANGELOG.md dist/ && cp integrations/skill/SKILL.md dist/
+          cp README.md dist/ && cp CHANGELOG.md dist/ && cp docs/USAGE.md dist/ && cp integrations/skill/SKILL.md dist/
           tar -czf "cua-hub-macos-arm64-$ver.tar.gz" -C dist .
       - name: Upload artifact
         if: github.ref_type != 'tag'
