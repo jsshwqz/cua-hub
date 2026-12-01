@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-plugin-cua-hub
+      name: dsh-plugin-cua-hub
+      config:
+        toolset: all
+        timeoutMs: 60000
