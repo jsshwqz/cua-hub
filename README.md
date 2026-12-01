@@ -9,6 +9,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-818CF8.svg?style=flat-square" alt="Platforms">
   <img src="https://img.shields.io/badge/Rust-1.85%2B-F59E0B.svg?style=flat-square" alt="Rust 1.85+">
   <img src="https://img.shields.io/badge/MCP-51%20Tools%20(core%20%7C%20all)-A78BFA.svg?style=flat-square" alt="MCP 51 Tools">
+  <a href="https://glama.ai/mcp/servers/jsshwqz/cua-hub"><img src="https://glama.ai/mcp/servers/jsshwqz/cua-hub/badges/score.svg" alt="Glama MCP Server"></a>
 </p>
 
 <p align="center">
