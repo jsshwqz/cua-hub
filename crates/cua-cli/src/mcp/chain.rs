@@ -15,10 +15,11 @@ use crate::{elements, observations};
 /// minutes, and are what a chain is meant to replace: letting one of them be a
 /// step would hide a whole agent loop inside a single call, with no intermediate
 /// state left for the caller to see or stop.
-pub(super) const NON_CHAINABLE: [&str; 10] = [
+pub(super) const NON_CHAINABLE: [&str; 11] = [
     "run_task",
     "orchestrate",
     "browser_task",
+    "browser_batch_extract",
     "start_task",
     "task_status",
     "task_cancel",

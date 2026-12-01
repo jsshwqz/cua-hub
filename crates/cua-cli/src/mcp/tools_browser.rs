@@ -294,6 +294,117 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             let entries = session.network_logs(limit);
             tool_ok(json!({ "ok": true, "count": entries.len(), "entries": entries }))
         }
+        "browser_fill_form" => {
+            let sid = sid_arg.unwrap_or("default");
+            let Some(arr) = args["fields"].as_array() else {
+                return tool_err("`browser_fill_form` requires a `fields` array");
+            };
+            if arr.is_empty() {
+                return tool_err("`fields` array must not be empty");
+            }
+            let stop_on_error = args["stop_on_error"].as_bool().unwrap_or(true);
+            let mut resolved: Vec<(String, String, String)> = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let target = item["ref_id"]
+                    .as_str()
+                    .or_else(|| item["selector"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let Some(target) = target else {
+                    return tool_err(format!("field {i} requires `ref_id` or `selector`"));
+                };
+                let (payload, safe_label) = match resolve_browser_type_payload(item) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                resolved.push((target, payload, safe_label));
+            }
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let pairs: Vec<(String, String)> = resolved
+                .iter()
+                .map(|(t, p, _)| (t.clone(), p.clone()))
+                .collect();
+            let mut session = shared.lock().await;
+            let results = session.fill_form(&pairs, stop_on_error).await;
+            session.drain_events().await;
+            let sanitized: Vec<Value> = results
+                .into_iter()
+                .zip(resolved.iter())
+                .map(|(r, (_, _, safe_label))| {
+                    let note = if r.ok && safe_label.starts_with("<secret:") {
+                        format!("typed {safe_label}")
+                    } else {
+                        r.note
+                    };
+                    json!({ "target": r.target, "ok": r.ok, "note": note })
+                })
+                .collect();
+            let all_ok = sanitized.iter().all(|v| v["ok"].as_bool() == Some(true));
+            tool_ok(json!({ "ok": all_ok, "count": sanitized.len(), "results": sanitized }))
+        }
+        "browser_extract" => {
+            let sid = sid_arg.unwrap_or("default");
+            let req = match extract_req_from_args(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            match session.extract_structured(&req).await {
+                Ok(data) => tool_ok(json!({ "ok": true, "mode": req.mode, "data": data })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "browser_batch_extract" => {
+            let sid = sid_arg.unwrap_or("default");
+            let Some(url_arr) = args["urls"].as_array() else {
+                return tool_err("`browser_batch_extract` requires a `urls` array");
+            };
+            let urls: Vec<String> = url_arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect();
+            let req = match extract_req_from_args(args) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let shared = match get_browser_session(sid) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let mut session = shared.lock().await;
+            match session.batch_extract_urls(&urls, &req).await {
+                Ok(results) => {
+                    tool_ok(json!({ "ok": true, "count": results.len(), "results": results }))
+                }
+                Err(e) => tool_err(e),
+            }
+        }
         _ => tool_err(format!("unknown browser tool `{name}`")),
     }
+}
+
+fn extract_req_from_args(
+    args: &Value,
+) -> std::result::Result<cua_engine_browser::ExtractRequest, Value> {
+    let mode = args["mode"].as_str().unwrap_or("tables").to_string();
+    let limit = args["limit"].as_u64().unwrap_or(20) as usize;
+    let selectors = args["selectors"].as_object().map(|map| {
+        map.iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+            .collect()
+    });
+    Ok(cua_engine_browser::ExtractRequest {
+        mode,
+        selectors,
+        limit,
+    })
 }

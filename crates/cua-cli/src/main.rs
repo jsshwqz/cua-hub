@@ -9,6 +9,7 @@ mod orchestrator;
 mod pointer;
 mod replay;
 mod runner;
+mod skill_compiler;
 mod updater;
 
 use std::path::{Path, PathBuf};
@@ -172,6 +173,9 @@ enum Command {
         /// Permit `file://`, `data:`, or `chrome://` URLs (`false` by default).
         #[arg(long)]
         allow_unsafe_schemes: bool,
+        /// Optional fast text-only System 1 decision model (`CUA_HUB_BROWSER_SYSTEM1_MODEL`).
+        #[arg(long, env = "CUA_HUB_BROWSER_SYSTEM1_MODEL")]
+        system1: Option<String>,
     },
     /// Plan a task across browser/code/vision engines and execute the steps.
     Orchestrate {
@@ -293,6 +297,41 @@ enum Command {
         #[arg(long, default_value_t = true)]
         install_skill: bool,
     },
+    /// Compile successful run trajectories into zero-LLM parameterized micro-skills.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Compile a recorded `.runs/<id>` directory into a reusable micro-skill under `data/skills/`.
+    Compile {
+        /// Output skill name (`[A-Za-z0-9_-]+`).
+        name: String,
+        /// Path to recorded run directory containing `steps.jsonl`.
+        #[arg(long)]
+        run_dir: PathBuf,
+        /// Parameter bindings as `key=literal_value` to parameterize out of actions.
+        #[arg(long = "param")]
+        params: Vec<String>,
+    },
+    /// List compiled micro-skills.
+    List,
+    /// Run a compiled micro-skill deterministically with zero LLM calls.
+    Run {
+        name: String,
+        /// Variable substitutions as `key=value`.
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, env = "CUA_HUB_YES")]
+        yes: bool,
+        #[arg(long)]
+        allow_high: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -356,6 +395,24 @@ enum BrowserCtlCmd {
         #[arg(long, default_value = "default")]
         session: String,
         #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    /// Fill multiple form fields in one call via JSON array (`[{selector|ref_id, text|secret_env}]`).
+    FillForm {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        fields_json: String,
+        #[arg(long, default_value_t = true)]
+        stop_on_error: bool,
+    },
+    /// Extract structured JSON (`tables`, `fields`, `links`, `text`) from the active page.
+    Extract {
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long, default_value = "tables")]
+        mode: String,
+        #[arg(long, default_value_t = 20)]
         limit: u64,
     },
 }
@@ -595,6 +652,7 @@ fn main() -> Result<()> {
             profile_dir,
             steel_api,
             allow_unsafe_schemes,
+            system1,
         } => {
             let transport = cua_engine_browser::BrowserTransport::from_options(
                 None,
@@ -627,6 +685,7 @@ fn main() -> Result<()> {
                     transport,
                     target_query: None,
                     allow_unsafe_schemes,
+                    system1_model: system1,
                 },
             ))?;
             if !report.outcome.is_success() {
@@ -748,6 +807,7 @@ fn main() -> Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(updater::run_update(check, version, install_skill))
         }
+        Command::Skill { action } => run_skill_cmd(action),
     }
 }
 
@@ -894,6 +954,90 @@ fn run_browser_ctl(action: BrowserCtlCmd) -> Result<()> {
             "browser_network",
             serde_json::json!({ "session_id": session, "limit": limit }),
         ),
+        BrowserCtlCmd::FillForm {
+            session,
+            fields_json,
+            stop_on_error,
+        } => {
+            let fields: serde_json::Value =
+                serde_json::from_str(&fields_json).context("parse --fields-json JSON array")?;
+            invoke_mcp_cli(
+                "browser_fill_form",
+                serde_json::json!({
+                    "session_id": session,
+                    "fields": fields,
+                    "stop_on_error": stop_on_error,
+                }),
+            )
+        }
+        BrowserCtlCmd::Extract {
+            session,
+            mode,
+            limit,
+        } => invoke_mcp_cli(
+            "browser_extract",
+            serde_json::json!({ "session_id": session, "mode": mode, "limit": limit }),
+        ),
+    }
+}
+
+fn parse_kv_pairs(items: &[String], flag: &str) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let (k, v) = item
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("invalid {flag} `{item}`: expected key=value"))?;
+        out.push((k.trim().to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+fn run_skill_cmd(action: SkillCmd) -> Result<()> {
+    match action {
+        SkillCmd::Compile {
+            name,
+            run_dir,
+            params,
+        } => {
+            let bindings = parse_kv_pairs(&params, "--param")?;
+            let skill = skill_compiler::compile_from_steps_jsonl(&name, &run_dir, &bindings)?;
+            let dir = skill_compiler::skills_dir();
+            let path = skill_compiler::save_skill(&dir, &skill)?;
+            println!(
+                "compiled `{}` ({} steps, params={:?}) -> {}",
+                skill.name,
+                skill.steps.len(),
+                skill.params,
+                path.display()
+            );
+            Ok(())
+        }
+        SkillCmd::List => {
+            let dir = skill_compiler::skills_dir();
+            let names = skill_compiler::list_skills(&dir)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dir": dir,
+                    "skills": names,
+                }))?
+            );
+            Ok(())
+        }
+        SkillCmd::Run {
+            name,
+            vars,
+            dry_run,
+            yes,
+            allow_high,
+        } => {
+            let pairs = parse_kv_pairs(&vars, "--var")?;
+            let map: std::collections::HashMap<String, String> = pairs.into_iter().collect();
+            let runtime = tokio::runtime::Runtime::new()?;
+            runtime.block_on(skill_compiler::run_compiled_skill(
+                &name, &map, dry_run, yes, allow_high,
+            ))
+        }
     }
 }
 

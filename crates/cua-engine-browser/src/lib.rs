@@ -10,6 +10,7 @@
 
 mod agent;
 mod cdp;
+mod system1;
 mod telemetry;
 
 pub use agent::{
@@ -17,9 +18,11 @@ pub use agent::{
     BrowserReport, BrowserRunOptions, BrowserTokenUsage,
 };
 pub use cdp::{
-    is_ax_ref, launch, strip_ax_ref, BrowserSession, BrowserTransport, LaunchOptions, OccluderInfo,
-    PointerMover, ScrollVisibilityResult, TabInfo,
+    build_extract_js, is_ax_ref, launch, strip_ax_ref, BrowserSession, BrowserTransport,
+    ExtractRequest, FormFieldResult, LaunchOptions, OccluderInfo, PointerMover,
+    ScrollVisibilityResult, TabInfo,
 };
+pub use system1::System1Config;
 pub use telemetry::{
     parse_devtools_active_port_contents, validate_browser_url, AxCandidate, ConsoleEntry,
     NetworkEntry, BLOCKER_AT_JS, VISIBLE_JS,

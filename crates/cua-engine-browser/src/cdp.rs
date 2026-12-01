@@ -1461,6 +1461,93 @@ impl BrowserSession {
         Ok((Some(child_sid.clone()), backend_node_id))
     }
 
+    /// Fill multiple form inputs in one round-trip, resolving either `<frame>-<backendNodeId>`
+    /// refs or CSS/`text=` selectors.
+    pub async fn fill_form(
+        &mut self,
+        fields: &[(String, String)],
+        stop_on_error: bool,
+    ) -> Vec<FormFieldResult> {
+        let mut results = Vec::with_capacity(fields.len());
+        for (target, value) in fields {
+            let outcome = if let Some(ref_id) = strip_ax_ref(target) {
+                self.type_ref(ref_id, value).await
+            } else {
+                self.type_text(target, value).await
+            };
+            match outcome {
+                Ok(note) if note != "NOT_FOUND" => results.push(FormFieldResult {
+                    target: target.clone(),
+                    ok: true,
+                    note,
+                }),
+                Ok(_) => {
+                    results.push(FormFieldResult {
+                        target: target.clone(),
+                        ok: false,
+                        note: "NOT_FOUND".into(),
+                    });
+                    if stop_on_error {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    results.push(FormFieldResult {
+                        target: target.clone(),
+                        ok: false,
+                        note: e.to_string(),
+                    });
+                    if stop_on_error {
+                        break;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Extract structured JSON (`tables`, `fields`, `links`, or `text`) from the
+    /// current page in a single CDP evaluation without screenshots.
+    pub async fn extract_structured(&mut self, req: &ExtractRequest) -> Result<Value> {
+        let script = build_extract_js(req)?;
+        self.eval(&script).await
+    }
+
+    /// Navigate and extract structured JSON across up to 8 URLs inside temporary
+    /// background tabs, preserving the caller's active tab cleanly.
+    pub async fn batch_extract_urls(
+        &mut self,
+        urls: &[String],
+        req: &ExtractRequest,
+    ) -> Result<Vec<Value>> {
+        if urls.is_empty() {
+            bail!("`urls` must not be empty");
+        }
+        if urls.len() > 8 {
+            bail!("`browser_batch_extract` supports at most 8 URLs per call");
+        }
+        for url in urls {
+            validate_browser_url(url, self.allow_unsafe_schemes)?;
+        }
+        let original_sid = self.session_id.clone();
+        let mut out = Vec::with_capacity(urls.len());
+        for url in urls {
+            match self.new_tab(url).await {
+                Ok(_) => {
+                    let row = match self.extract_structured(req).await {
+                        Ok(data) => json!({ "url": url, "ok": true, "data": data }),
+                        Err(e) => json!({ "url": url, "ok": false, "error": e.to_string() }),
+                    };
+                    out.push(row);
+                    let _ = self.close_tab(None).await;
+                }
+                Err(e) => out.push(json!({ "url": url, "ok": false, "error": e.to_string() })),
+            }
+        }
+        self.session_id = original_sid;
+        Ok(out)
+    }
+
     pub async fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
         let size = self.eval("({w: innerWidth, h: innerHeight})").await?;
         let x = size["w"].as_i64().unwrap_or(800) / 2;
@@ -2745,6 +2832,82 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect::<String>() + "…"
 }
 
+/// Result for one field in [`BrowserSession::fill_form`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormFieldResult {
+    pub target: String,
+    pub ok: bool,
+    pub note: String,
+}
+
+/// Request parameters for [`BrowserSession::extract_structured`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractRequest {
+    pub mode: String,
+    pub selectors: Option<std::collections::BTreeMap<String, String>>,
+    pub limit: usize,
+}
+
+/// Build the single-evaluation extraction JavaScript for `tables`, `fields`, `links`, or `text`.
+pub fn build_extract_js(req: &ExtractRequest) -> Result<String> {
+    let limit = req.limit.clamp(1, 200);
+    match req.mode.trim().to_ascii_lowercase().as_str() {
+        "tables" => Ok(format!(
+            r#"(() => {{
+                const tables = Array.from(document.querySelectorAll('table')).slice(0, {limit});
+                return tables.map((tbl, idx) => {{
+                    const rows = Array.from(tbl.querySelectorAll('tr')).slice(0, {limit});
+                    return {{
+                        table_index: idx,
+                        rows: rows.map(tr => Array.from(tr.querySelectorAll('th, td')).map(c => (c.innerText || '').trim()))
+                    }};
+                }});
+            }})()"#
+        )),
+        "fields" => {
+            let map = req
+                .selectors
+                .as_ref()
+                .ok_or_else(|| anyhow!("`extract` mode `fields` requires a `selectors` object"))?;
+            let entries: Vec<(String, String)> = map
+                .iter()
+                .take(50)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let entries_json = serde_json::to_string(&entries)?;
+            Ok(format!(
+                r#"(() => {{
+                    const pairs = {entries_json};
+                    const out = {{}};
+                    for (const [key, raw] of pairs) {{
+                        const el = {FIND};
+                        out[key] = el ? ((el.value !== undefined && el.tagName !== 'LI') ? String(el.value) : (el.innerText || el.textContent || '').trim()) : null;
+                    }}
+                    return out;
+                }})()"#,
+                entries_json = entries_json,
+                FIND = FIND_ELEMENT_JS,
+            ))
+        }
+        "links" => Ok(format!(
+            r#"(() => {{
+                return Array.from(document.querySelectorAll('a[href]'))
+                    .slice(0, {limit})
+                    .map(a => ({{ text: (a.innerText || '').trim().slice(0, 120), href: a.href }}));
+            }})()"#
+        )),
+        "text" => Ok(format!(
+            r#"(() => ({{
+                url: location.href,
+                title: document.title,
+                text: (document.body ? document.body.innerText : '').slice(0, {max_chars})
+            }}))()"#,
+            max_chars = (limit * 200).clamp(1000, 20_000)
+        )),
+        other => bail!("unsupported extract mode `{other}`: expected tables|fields|links|text"),
+    }
+}
+
 /// Return the canonical accessibility ref (`f0-42`) if `selector` addresses an
 /// `ax_candidates` ref directly (either `"f0-42"` or `"ref:f0-42"`).
 pub fn strip_ax_ref(selector: &str) -> Option<&str> {
@@ -3844,5 +4007,34 @@ mod tests {
         assert!(!is_ax_ref("text=Submit-1"));
         assert!(!is_ax_ref("f-12"));
         assert!(!is_ax_ref("f0-abc"));
+    }
+
+    #[test]
+    fn extract_js_builder_supports_tables_fields_links_and_rejects_missing_selectors() {
+        let tbl = build_extract_js(&ExtractRequest {
+            mode: "tables".into(),
+            selectors: None,
+            limit: 10,
+        })
+        .unwrap();
+        assert!(tbl.contains("querySelectorAll('table')"));
+
+        assert!(build_extract_js(&ExtractRequest {
+            mode: "fields".into(),
+            selectors: None,
+            limit: 10,
+        })
+        .is_err());
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("title".into(), "h1".into());
+        let fld = build_extract_js(&ExtractRequest {
+            mode: "fields".into(),
+            selectors: Some(map),
+            limit: 10,
+        })
+        .unwrap();
+        assert!(fld.contains("\"title\""));
+        assert!(fld.contains("\"h1\""));
     }
 }

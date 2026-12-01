@@ -133,6 +133,7 @@ async fn dispatch_task_tool(name: &str, args: &Value) -> Value {
                 transport,
                 target_query: args["target_query"].as_str().map(str::to_string),
                 allow_unsafe_schemes: args["allow_unsafe_schemes"].as_bool().unwrap_or(false),
+                system1_model: args["system1_model"].as_str().map(str::to_string),
             };
             match cua_engine_browser::run_task(opts).await {
                 Ok(report) => {
