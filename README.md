@@ -99,6 +99,10 @@
   /plugin marketplace add jsshwqz/cua-hub
   /plugin install cua-hub@cua-hub
   ```
+- **DeepSeek Harness（DSH）插件市场**：在 DSH **Plugins → Add plugin** 搜索 `cua-hub`（[dsh-plugin-cua-hub](integrations/dsh-plugin/README.md)），或命令行安装：
+  ```bash
+  dsh plugin --profile web add https://github.com/jsshwqz/cua-hub/tree/main/integrations/dsh-plugin
+  ```
 - **手动下载预编译包或源码构建**：从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应系统的预编译包并放入 `PATH`（或运行 `cargo build --release -p cua-cli --bin cua-hub` 源码构建），然后执行环境自检：
   ```bash
   cua-hub doctor

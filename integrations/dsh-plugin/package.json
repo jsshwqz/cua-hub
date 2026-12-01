@@ -1,0 +1,64 @@
+{
+  "name": "dsh-plugin-cua-hub",
+  "version": "0.2.1",
+  "description": "Native Rust computer use and 4-mode CDP browser plugin for DeepSeek Harness (cua-hub MCP stdio bridge with 11 tools).",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "computer-use",
+    "mcp",
+    "browser",
+    "cdp",
+    "uia",
+    "at-spi2",
+    "cua-hub"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jsshwqz/cua-hub.git",
+    "directory": "integrations/dsh-plugin"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/plugin.test.mjs",
+    "check": "node --check index.js && node --check lib/installer.mjs && node --check lib/mcp-client.mjs && node --check lib/tools.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.2.0 || >=0.2.0-rc.1 <1.0.0",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "node": ">=20.0.0",
+      "dsh": ">=0.1.0-rc.1"
+    },
+    "permissions": {
+      "summary": "Spawns the native Rust cua-hub binary (resolved from config binaryPath, CUA_HUB_BIN, PATH, or auto-downloaded from official GitHub Releases with SHA-256 verification against SHA256SUMS.txt) as a stdio MCP server exposing 11 desktop and 4-mode CDP browser tools.",
+      "commands": [
+        "cua-hub serve --tools core|all (non-shell stdio spawn)"
+      ],
+      "writePaths": [
+        "<cache>/cua-hub/bin/v0.2.1/ (only when downloading verified release binary)"
+      ],
+      "externalServices": "GitHub Releases (https://github.com/jsshwqz/cua-hub/releases) on first run when local binary is absent"
+    }
+  }
+}
