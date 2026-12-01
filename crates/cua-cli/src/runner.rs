@@ -279,6 +279,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         None
     };
 
+    let mut cached_next_frame: Option<(cua_io::Frame, u64)> = None;
     for index in 0..opts.max_steps {
         if let Some(sup) = &sup {
             // ✕ pressed: the runner winds down gracefully (audit trail still
@@ -299,14 +300,17 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 "感知屏幕 / 请求模型",
             );
         }
-        let (frame, shot_path_str) = if vision_engine {
-            let frame = cua_io::observe(opts.max_edge, 80)?;
-            let shot_path = run_dir.join(format!("step-{index:02}.png"));
-            std::fs::write(&shot_path, &frame.png)?;
+        let (frame, step_before_hash, shot_path_str) = if vision_engine {
+            let (frame, hash) = match cached_next_frame.take() {
+                Some(pair) => pair,
+                None => cua_io::observe_with_hash(opts.max_edge, 80, false)?,
+            };
+            let shot_path = run_dir.join(format!("step-{index:02}.jpg"));
+            std::fs::write(&shot_path, &frame.observation.image)?;
             let shot_str = shot_path.to_string_lossy().into_owned();
-            (Some(frame), Some(shot_str))
+            (Some(frame), Some(hash), Some(shot_str))
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut observation = frame
             .as_ref()
@@ -496,10 +500,10 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             continue;
         }
 
-        // Cheap before/after fingerprint so a no-op click or typed key gets
-        // reported back to the model instead of silently "succeeding".
+        // Reuse the pre-step observation hash so we don't pay for an extra capture
+        // before the action, and reuse the post-action capture as step `index + 1`.
         let before_hash = if vision_engine {
-            cua_io::screen_hash().ok()
+            step_before_hash
         } else {
             None
         };
@@ -534,7 +538,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             Err(_) => "error",
         };
         if let (Ok(()), Some(before)) = (&result, before_hash) {
-            if let Ok(after) = cua_io::screen_hash() {
+            if let Ok((after_frame, after)) = cua_io::observe_with_hash(opts.max_edge, 80, false) {
                 if after == before {
                     record.note = Some(
                         "executed, but the screen did not change; try a different approach".into(),
@@ -543,6 +547,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 } else {
                     step_verdict = "changed";
                 }
+                cached_next_frame = Some((after_frame, after));
             }
         }
 
@@ -838,7 +843,13 @@ pub async fn execute_semantic_action(action: &Action) -> Result<String> {
                 nth: None,
                 container: None,
             };
-            if let Ok(Some(report)) = cua_engine_access::set_value_target(&target, &text, 600, 12) {
+            if let Ok(Some(report)) = cua_engine_access::set_value_target_in_window(
+                Some(window_id),
+                &target,
+                &text,
+                600,
+                12,
+            ) {
                 return Ok(format!(
                     "set_element_value effect={}",
                     report.effect.as_str()

@@ -72,6 +72,45 @@ pub fn make_dpi_aware() {
     }
 }
 
+/// Lightweight primary display dimensions and scaling metadata obtained without
+/// allocating or copying a screen framebuffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayMetrics {
+    pub width: u32,
+    pub height: u32,
+    pub origin: (i32, i32),
+    pub scale_factor: f32,
+}
+
+/// Read primary display dimensions, origin and DPI scale factor without capturing pixels.
+pub fn primary_display_metrics() -> Result<DisplayMetrics> {
+    let monitors =
+        xcap::Monitor::all().map_err(|e| Error::Capture(format!("enumerate monitors: {e}")))?;
+    let monitor = monitors
+        .iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .or_else(|| monitors.first())
+        .ok_or_else(|| Error::Capture("no monitor found".into()))?;
+    let width = monitor
+        .width()
+        .map_err(|e| Error::Capture(format!("monitor width: {e}")))?;
+    let height = monitor
+        .height()
+        .map_err(|e| Error::Capture(format!("monitor height: {e}")))?;
+    let origin = (monitor.x().unwrap_or(0), monitor.y().unwrap_or(0));
+    let scale_factor = monitor.scale_factor().unwrap_or(1.0);
+    Ok(DisplayMetrics {
+        width,
+        height,
+        origin,
+        scale_factor: if scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        },
+    })
+}
+
 /// Capture the primary display.
 pub fn capture_primary() -> Result<Captured> {
     let monitors =
@@ -589,6 +628,33 @@ pub fn observe(max_edge: u32, jpeg_quality: u8) -> Result<Frame> {
     frame_from_image(captured.image, max_edge, jpeg_quality, dpi, true)
 }
 
+/// Fast path for MCP and live Web Console previews: skips lossless PNG encoding
+/// so callers that only read JPEG bytes pay zero PNG compression cost.
+pub fn observe_fast(max_edge: u32, jpeg_quality: u8) -> Result<Frame> {
+    let captured = capture_primary()?;
+    let dpi = if captured.scale_factor > 0.0 {
+        captured.scale_factor
+    } else {
+        1.0
+    };
+    frame_from_image(captured.image, max_edge, jpeg_quality, dpi, false)
+}
+
+/// Capture once and return both the resized [`Frame`] and the 8x8 perceptual
+/// `average_hash` computed from the raw capture (eliminates a second capture
+/// for `screen_hash()`).
+pub fn observe_with_hash(max_edge: u32, jpeg_quality: u8, lossless: bool) -> Result<(Frame, u64)> {
+    let captured = capture_primary()?;
+    let dpi = if captured.scale_factor > 0.0 {
+        captured.scale_factor
+    } else {
+        1.0
+    };
+    let hash = average_hash(&captured.image);
+    let frame = frame_from_image(captured.image, max_edge, jpeg_quality, dpi, lossless)?;
+    Ok((frame, hash))
+}
+
 /// Build the frame a model sees.
 ///
 /// `lossless` additionally encodes the unscaled capture as PNG. That is the most
@@ -719,5 +785,7 @@ mod tests {
         assert_eq!(observed.scale, archived.scale);
         assert_eq!(observed.observation.width, archived.observation.width);
         assert!(!observed.observation.image.is_empty());
+        let sample = RgbaImage::from_pixel(64, 48, Rgba([12, 34, 56, 255]));
+        assert_eq!(average_hash(&sample), image_hash(&sample));
     }
 }
