@@ -198,6 +198,8 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "browser_state",
     "browser_click",
     "browser_type",
+    "browser_fill_form",
+    "browser_extract",
     "browser_close",
 ];
 
@@ -499,6 +501,7 @@ pub(super) fn tool_defs() -> Value {
                     "allow_high": { "type": "boolean", "default": false, "description": "Permit high-risk steps (arbitrary JavaScript in the page)" },
                     "headed": { "type": "boolean", "default": false, "description": "Show the browser window" },
                     "model": { "type": "string" },
+                    "system1_model": { "type": "string", "description": "Optional fast text-only System 1 model for routine clicks/types (or set CUA_HUB_BROWSER_SYSTEM1_MODEL)" },
                     "max_tokens": { "type": "integer", "default": 700, "description": "Output-token cap per planning request. Omit to keep 700, or set CUA_HUB_BROWSER_MAX_TOKENS to change it for every run" },
                     "indicate_mouse": { "type": "boolean", "default": true, "description": "Park the real cursor on each click/type target for ~300ms first, so a human watching can follow. Never presses anything; skipped for dry_run and headless. Omit to keep the default on, or set CUA_HUB_BROWSER_INDICATE_MOUSE=0" }
                 },
@@ -1076,6 +1079,58 @@ pub(super) fn tool_defs() -> Value {
                     "session_id": { "type": "string", "default": "default" },
                     "limit": { "type": "integer", "default": 50 }
                 }
+            }
+        },
+        {
+            "name": "browser_fill_form",
+            "description": "Fill multiple form fields in a single round-trip using `ref_id` (`f0-42`) or CSS/`text=` selectors; supports `secret_env` per field.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "stop_on_error": { "type": "boolean", "default": true },
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref_id": { "type": "string" },
+                                "selector": { "type": "string" },
+                                "text": { "type": "string" },
+                                "secret_env": { "type": "string" }
+                            }
+                        }
+                    }
+                },
+                "required": ["fields"]
+            }
+        },
+        {
+            "name": "browser_extract",
+            "description": "Extract structured JSON (`tables`, `fields`, `links`, `text`) from the current browser page in one eval without screenshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "mode": { "type": "string", "enum": ["tables", "fields", "links", "text"], "default": "tables" },
+                    "selectors": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "limit": { "type": "integer", "default": 20 }
+                }
+            }
+        },
+        {
+            "name": "browser_batch_extract",
+            "description": "Navigate and extract structured JSON across up to 8 URLs using temporary background tabs while preserving the original tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "default": "default" },
+                    "urls": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                    "mode": { "type": "string", "enum": ["tables", "fields", "links", "text"], "default": "tables" },
+                    "selectors": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "limit": { "type": "integer", "default": 20 }
+                },
+                "required": ["urls"]
             }
         }
     ]);

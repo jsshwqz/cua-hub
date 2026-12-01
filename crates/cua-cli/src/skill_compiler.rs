@@ -1,0 +1,316 @@
+//! Trajectory-to-micro-skill compiler (`System 2 -> System 1` zero-LLM execution).
+//!
+//! Compiles successful `steps.jsonl` runs into parameterized deterministic JSON
+//! macros stored under `data/skills/<name>.json` and executes them in pure Rust.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use cua_core::Action;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledStep {
+    pub index: usize,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledSkill {
+    pub name: String,
+    pub version: u32,
+    pub created_at: String,
+    pub source_run: String,
+    pub params: Vec<String>,
+    pub steps: Vec<CompiledStep>,
+}
+
+/// Default directory for compiled deterministic skills (`data/skills` or `CUA_HUB_SKILLS_DIR`).
+pub fn skills_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("CUA_HUB_SKILLS_DIR") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    PathBuf::from("data/skills")
+}
+
+fn validate_skill_name(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', '.', ' '])
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        bail!("invalid skill name `{name}`: expected `[A-Za-z0-9_-]+`");
+    }
+    Ok(trimmed)
+}
+
+fn replace_literals_in_value(
+    value: &mut Value,
+    bindings: &[(String, String)],
+    used_params: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::String(s) => {
+            for (param, literal) in bindings {
+                if !literal.is_empty() && s.contains(literal.as_str()) {
+                    *s = s.replace(literal.as_str(), &format!("{{{{{param}}}}}"));
+                    used_params.insert(param.clone());
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                replace_literals_in_value(item, bindings, used_params);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                replace_literals_in_value(v, bindings, used_params);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn substitute_vars_in_value(value: &mut Value, vars: &HashMap<String, String>) {
+    match value {
+        Value::String(s) => {
+            for (k, v) in vars {
+                let needle = format!("{{{{{k}}}}}");
+                if s.contains(&needle) {
+                    *s = s.replace(&needle, v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                substitute_vars_in_value(item, vars);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                substitute_vars_in_value(v, vars);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Compile a recorded `steps.jsonl` trajectory into a parameterized [`CompiledSkill`].
+pub fn compile_from_steps_jsonl(
+    name: &str,
+    run_dir: &Path,
+    param_bindings: &[(String, String)],
+) -> Result<CompiledSkill> {
+    let name = validate_skill_name(name)?.to_string();
+    let steps_path = run_dir.join("steps.jsonl");
+    let raw = std::fs::read_to_string(&steps_path)
+        .with_context(|| format!("read {}", steps_path.display()))?;
+
+    let mut used_params = BTreeSet::new();
+    let mut compiled = Vec::new();
+    for (line_no, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: Value = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse line {} of {}", line_no + 1, steps_path.display()))?;
+        let mut action_val = rec
+            .get("action")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing `action` on line {}", line_no + 1))?;
+        let pre: Action = serde_json::from_value(action_val.clone())?;
+        if matches!(
+            pre,
+            Action::Done { .. }
+                | Action::Fail { .. }
+                | Action::CallUser { .. }
+                | Action::Screenshot
+        ) {
+            continue;
+        }
+        if !param_bindings.is_empty() {
+            replace_literals_in_value(&mut action_val, param_bindings, &mut used_params);
+        }
+        let action: Action = serde_json::from_value(action_val)?;
+        let index = rec["index"].as_u64().unwrap_or(line_no as u64) as usize;
+        compiled.push(CompiledStep { index, action });
+    }
+
+    if compiled.is_empty() {
+        bail!("no replayable actions found in {}", steps_path.display());
+    }
+
+    Ok(CompiledSkill {
+        name,
+        version: 1,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        source_run: run_dir.display().to_string(),
+        params: used_params.into_iter().collect(),
+        steps: compiled,
+    })
+}
+
+pub fn save_skill(dir: &Path, skill: &CompiledSkill) -> Result<PathBuf> {
+    let name = validate_skill_name(&skill.name)?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{name}.json"));
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(skill)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+pub fn load_skill(dir: &Path, name: &str) -> Result<CompiledSkill> {
+    let name = validate_skill_name(name)?;
+    let path = dir.join(format!("{name}.json"));
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("read skill {}", path.display()))?;
+    serde_json::from_str(&raw).context("parse compiled skill JSON")
+}
+
+pub fn list_skills(dir: &Path) -> Result<Vec<String>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if !stem.starts_with('.') {
+                    names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Render concrete [`Action`] sequence after validating all required skill parameters.
+pub fn render_skill_actions(
+    skill: &CompiledSkill,
+    vars: &HashMap<String, String>,
+) -> Result<Vec<Action>> {
+    for p in &skill.params {
+        if !vars.contains_key(p) {
+            bail!("missing required skill parameter `--var {p}=...`");
+        }
+    }
+    let mut actions = Vec::with_capacity(skill.steps.len());
+    for step in &skill.steps {
+        let mut val = serde_json::to_value(&step.action)?;
+        if !vars.is_empty() {
+            substitute_vars_in_value(&mut val, vars);
+        }
+        actions.push(serde_json::from_value(val)?);
+    }
+    Ok(actions)
+}
+
+/// Execute a compiled micro-skill deterministically in pure Rust (zero LLM calls).
+pub async fn run_compiled_skill(
+    name: &str,
+    vars: &HashMap<String, String>,
+    dry_run: bool,
+    yes: bool,
+    allow_high: bool,
+) -> Result<()> {
+    let dir = skills_dir();
+    let skill = load_skill(&dir, name)?;
+    let actions = render_skill_actions(&skill, vars)?;
+
+    println!(
+        "skill `{}`: {} deterministic steps (0 LLM tokens)",
+        skill.name,
+        actions.len()
+    );
+    for (idx, action) in actions.iter().enumerate() {
+        let desc = crate::runner::describe(action);
+        println!("[{:02}] {} {}", idx, action.risk().as_str(), desc);
+        if dry_run {
+            continue;
+        }
+        if let Err(refused) =
+            cua_core::policy::confirm(action.risk(), &desc, yes, allow_high, None).await
+        {
+            bail!("blocked at step {idx}: {refused}");
+        }
+        match action {
+            Action::Wait { ms } => {
+                tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
+            }
+            Action::RunCommand { command, shell, .. } => {
+                let out = cua_io::run_command(command, *shell).await?;
+                println!("      -> {}", out.to_note());
+            }
+            Action::InvokeElement { .. } | Action::SetElementValue { .. } => {
+                let note = crate::runner::execute_semantic_action(action).await?;
+                println!("      -> {note}");
+            }
+            other => {
+                let act = other.clone();
+                tokio::task::spawn_blocking(move || cua_io::apply(&act, 1.0))
+                    .await
+                    .context("skill input task panicked")??;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_save_load_and_render_skill_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("cua-skill-comp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run_dir = dir.join("run-01");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let steps = r#"{"index":0,"action":{"kind":"type","text":"alice@example.com","interval_ms":8}}
+{"index":1,"action":{"kind":"key","combo":"Return"}}
+{"index":2,"action":{"kind":"done","summary":"finished"}}
+"#;
+        std::fs::write(run_dir.join("steps.jsonl"), steps).unwrap();
+
+        let skill = compile_from_steps_jsonl(
+            "login-macro",
+            &run_dir,
+            &[("email".into(), "alice@example.com".into())],
+        )
+        .unwrap();
+        assert_eq!(skill.params, vec!["email"]);
+        assert_eq!(skill.steps.len(), 2);
+
+        let skills_root = dir.join("skills");
+        save_skill(&skills_root, &skill).unwrap();
+        assert_eq!(list_skills(&skills_root).unwrap(), vec!["login-macro"]);
+        let loaded = load_skill(&skills_root, "login-macro").unwrap();
+        assert_eq!(loaded, skill);
+
+        assert!(render_skill_actions(&loaded, &HashMap::new()).is_err());
+        let mut vars = HashMap::new();
+        vars.insert("email".into(), "bob@corp.test".into());
+        let actions = render_skill_actions(&loaded, &vars).unwrap();
+        assert_eq!(
+            actions[0],
+            Action::Type {
+                text: "bob@corp.test".into(),
+                interval_ms: 8
+            }
+        );
+        assert!(validate_skill_name("../bad").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -372,6 +372,8 @@ pub struct BrowserRunOptions {
     pub target_query: Option<String>,
     /// Allow `file://`, `data:`, or `chrome://` URLs (`false` by default).
     pub allow_unsafe_schemes: bool,
+    /// Optional System 1 fast text-only decision model (`CUA_HUB_BROWSER_SYSTEM1_MODEL`).
+    pub system1_model: Option<String>,
 }
 
 impl Default for BrowserRunOptions {
@@ -398,6 +400,7 @@ impl Default for BrowserRunOptions {
             transport: None,
             target_query: None,
             allow_unsafe_schemes: false,
+            system1_model: None,
         }
     }
 }
@@ -559,6 +562,8 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
     let mut human_pauses: u32 = 0;
     let text_first = text_first_from_env();
     let mut force_screenshot = false;
+    let system1_cfg =
+        crate::system1::System1Config::resolve(opts.system1_model.as_deref(), &config);
     let mut pending_actions: std::collections::VecDeque<(BrowserAction, ActionSource)> =
         std::collections::VecDeque::new();
 
@@ -618,6 +623,14 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
 
         let (action, source) = if let Some(next_item) = pending_actions.pop_front() {
             next_item
+        } else if let Some((s1_action, s1_usage)) = match system1_cfg.as_ref() {
+            Some(s1) if !force_screenshot && !summary.ax.trim().is_empty() => {
+                crate::system1::decide(&http, s1, &opts.task, &summary, &history).await
+            }
+            _ => None,
+        } {
+            token_usage.add(s1_usage);
+            (s1_action, ActionSource::Content)
         } else {
             let need_shot =
                 should_attach_browser_screenshot(text_first, &summary.ax, force_screenshot);

@@ -32,10 +32,17 @@ async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
         return res;
     }
     match name {
-        "browser_open" | "browser_close" | "browser_navigate" | "browser_state"
-        | "browser_click" | "browser_type" | "browser_console" | "browser_network" => {
-            tools_browser::handle_browser_session_tool(name, args).await
-        }
+        "browser_open"
+        | "browser_close"
+        | "browser_navigate"
+        | "browser_state"
+        | "browser_click"
+        | "browser_type"
+        | "browser_fill_form"
+        | "browser_extract"
+        | "browser_batch_extract"
+        | "browser_console"
+        | "browser_network" => tools_browser::handle_browser_session_tool(name, args).await,
         _ => tools_desktop::handle_desktop_tool(name, args).await,
     }
 }
@@ -1422,5 +1429,32 @@ mod tests {
         assert!(!contents.contains("abcdefghijklmnop123456"));
         *AUDIT_OVERRIDE_PATH.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_fill_form_and_extract_tools_are_registered_and_validated() {
+        let all_resp = handle_request_with_profile(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            ToolProfile::All,
+        )
+        .await
+        .unwrap();
+        let all_names: Vec<&str> = all_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(all_names.len(), 51);
+        assert!(all_names.contains(&"browser_fill_form"));
+        assert!(all_names.contains(&"browser_extract"));
+        assert!(all_names.contains(&"browser_batch_extract"));
+
+        let missing_env = call_tool_single(
+            "browser_fill_form",
+            &json!({ "fields": [{ "selector": "#pw", "secret_env": "CUA_MISSING_PW_XYZ" }] }),
+        )
+        .await;
+        assert_eq!(missing_env["isError"], true);
     }
 }
