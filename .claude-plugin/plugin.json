@@ -7,8 +7,8 @@
   "skills": ["./skills"],
   "mcpServers": {
     "cua-hub": {
-      "command": "cua-hub",
-      "args": ["serve", "--tools", "core"]
+      "command": "npx",
+      "args": ["-y", "cua-hub", "serve", "--tools", "core"]
     }
   }
 }

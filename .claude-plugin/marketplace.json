@@ -1,0 +1,33 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "cua-hub",
+  "owner": {
+    "name": "jsshwqz",
+    "url": "https://github.com/jsshwqz"
+  },
+  "metadata": {
+    "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",
+    "version": "0.2.1"
+  },
+  "plugins": [
+    {
+      "name": "cua-hub",
+      "source": "./",
+      "version": "0.2.1",
+      "license": "MIT",
+      "repository": "https://github.com/jsshwqz/cua-hub",
+      "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",
+      "keywords": [
+        "computer-use",
+        "mcp",
+        "browser",
+        "cdp",
+        "uia",
+        "at-spi2",
+        "automation",
+        "hitl",
+        "rust"
+      ]
+    }
+  ]
+}

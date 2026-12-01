@@ -1,0 +1,32 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jsshwqz/cua-hub",
+  "title": "cua-hub",
+  "description": "Native Rust multi-engine computer use OS for AI agents: Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & HITL.",
+  "repository": {
+    "url": "https://github.com/jsshwqz/cua-hub",
+    "source": "github"
+  },
+  "version": "0.2.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "cua-hub",
+      "version": "0.2.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--tools",
+          "value": "core"
+        }
+      ]
+    }
+  ]
+}
