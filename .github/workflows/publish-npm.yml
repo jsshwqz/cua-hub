@@ -60,8 +60,8 @@ jobs:
 
       - name: Dry-run npm pack
         run: |
-          npm --prefix npm/cua-hub pack --dry-run
-          npm --prefix integrations/dsh-plugin pack --dry-run
+          (cd npm/cua-hub && npm pack --dry-run)
+          (cd integrations/dsh-plugin && npm pack --dry-run)
 
       - name: Publish npm packages to npmjs.org (when NPM_TOKEN secret is configured)
         env:
