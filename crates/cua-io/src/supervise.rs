@@ -46,6 +46,10 @@ static HUB: Mutex<Option<Arc<Supervision>>> = Mutex::new(None);
 static GLOBAL_STATE: OnceLock<Arc<TakeoverState>> = OnceLock::new();
 static EXPLICITLY_DISABLED: AtomicBool = AtomicBool::new(false);
 
+fn current_hub() -> Option<Arc<Supervision>> {
+    HUB.lock().ok().and_then(|hub| hub.clone())
+}
+
 /// Single process-wide takeover state machine shared across Windows hooks,
 /// control bar, MCP `pointer_control`, and `input::apply` gate checks.
 pub fn global_state() -> &'static Arc<TakeoverState> {
@@ -60,7 +64,7 @@ pub fn set_explicitly_disabled(disabled: bool) {
     EXPLICITLY_DISABLED.store(disabled, Ordering::Relaxed);
     if disabled {
         hide_cursor_overlay();
-        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(sup) = current_hub() {
             sup.disable();
         }
     }
@@ -72,13 +76,9 @@ pub fn set_explicitly_disabled(disabled: bool) {
 /// kill-switch is set, or the platform has no interactive desktop. Subsequent
 /// calls reuse the existing bar — it is deliberately NOT bound to one task.
 pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervision>> {
-    if let Ok(hub) = HUB.lock() {
-        if let Some(existing) = hub.as_ref() {
-            let existing = existing.clone();
-            drop(hub);
-            existing.begin_task(task, max_steps);
-            return Some(existing);
-        }
+    if let Some(existing) = current_hub() {
+        existing.begin_task(task, max_steps);
+        return Some(existing);
     }
 
     if !enabled
@@ -107,10 +107,8 @@ pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervi
 /// Lazily mounts the standby bar & AI cursor halo before direct desktop input
 /// actions so MCP / CLI callers get the exact same interactive controls.
 pub fn ensure_for_input() -> Option<Arc<Supervision>> {
-    if let Ok(hub) = HUB.lock() {
-        if let Some(existing) = hub.as_ref() {
-            return Some(existing.clone());
-        }
+    if let Some(existing) = current_hub() {
+        return Some(existing);
     }
     if EXPLICITLY_DISABLED.load(Ordering::Relaxed)
         || !supervise_env_enabled()
@@ -135,13 +133,11 @@ pub fn ensure_for_input() -> Option<Arc<Supervision>> {
 /// Process-wide access for the hotkey pump: `Ctrl+Alt+O` toggles supervision
 /// even when no task is running. No-op when supervision was never created.
 pub fn toggle_supervision() {
-    if let Ok(hub) = HUB.lock() {
-        if let Some(sup) = hub.as_ref() {
-            if sup.enabled.load(Ordering::Relaxed) {
-                sup.disable();
-            } else {
-                sup.enable();
-            }
+    if let Some(sup) = current_hub() {
+        if sup.enabled.load(Ordering::Relaxed) {
+            sup.disable();
+        } else {
+            sup.enable();
         }
     }
 }
@@ -152,9 +148,7 @@ pub fn supervision_enabled() -> bool {
     if control::current_policy() == ControlPolicy::Unrestricted {
         return false;
     }
-    HUB.lock()
-        .ok()
-        .and_then(|hub| hub.clone())
+    current_hub()
         .map(|sup| sup.enabled.load(Ordering::Relaxed))
         .unwrap_or(false)
 }
@@ -203,7 +197,7 @@ pub fn sync_policy_settings() {
     global_state().set_idle_auto_resume_ms(prefs.auto_resume_ms);
     if prefs.policy == ControlPolicy::Unrestricted {
         hide_cursor_overlay();
-        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(sup) = current_hub() {
             sup.disable();
         }
     } else if prefs.policy == ControlPolicy::ManualSwitch && global_state().is_paused() {
@@ -215,7 +209,7 @@ pub fn sync_policy_settings() {
 pub fn set_bar_visible(show: bool) {
     if show {
         EXPLICITLY_DISABLED.store(false, Ordering::Relaxed);
-        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(sup) = current_hub() {
             sup.enable();
         } else {
             #[cfg(windows)]
@@ -226,7 +220,7 @@ pub fn set_bar_visible(show: bool) {
                 }
             }
         }
-    } else if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+    } else if let Some(sup) = current_hub() {
         sup.disable();
     } else {
         hide_cursor_overlay();
@@ -235,15 +229,13 @@ pub fn set_bar_visible(show: bool) {
 }
 
 pub fn is_bar_visible() -> bool {
-    HUB.lock()
-        .ok()
-        .and_then(|hub| hub.clone())
+    current_hub()
         .map(|sup| sup.visible.load(Ordering::Relaxed))
         .unwrap_or(false)
 }
 
 pub fn is_hub_active() -> bool {
-    HUB.lock().ok().and_then(|hub| hub.clone()).is_some()
+    current_hub().is_some()
 }
 
 /// Gate checked before agent input injection to guarantee AI and human never fight over input.
@@ -276,7 +268,7 @@ pub fn is_agent_interrupted() -> bool {
 
 pub fn refresh_bar() {
     #[cfg(windows)]
-    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+    if let Some(sup) = current_hub() {
         if let Some(bar) = &sup.bar {
             bar.refresh();
         }
@@ -285,7 +277,7 @@ pub fn refresh_bar() {
 
 pub fn hide_cursor_overlay() {
     #[cfg(windows)]
-    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+    if let Some(sup) = current_hub() {
         if let Some(cursor) = &sup.cursor {
             cursor.hide();
         }
@@ -293,7 +285,7 @@ pub fn hide_cursor_overlay() {
 }
 
 pub fn notify_action_start(label: &str, at: Option<(i32, i32)>) {
-    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+    if let Some(sup) = current_hub() {
         sup.set_action_executing(true);
         #[cfg(windows)]
         {
@@ -318,7 +310,7 @@ pub fn notify_action_start(label: &str, at: Option<(i32, i32)>) {
 pub fn notify_cursor_step(x: i32, y: i32) {
     #[cfg(windows)]
     if control::visual_cursor_enabled() {
-        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(sup) = current_hub() {
             if let Some(cursor) = &sup.cursor {
                 cursor.move_to(x, y);
             }
@@ -331,7 +323,7 @@ pub fn notify_cursor_step(x: i32, y: i32) {
 pub fn notify_click_ripple(x: i32, y: i32, kind: RippleKind, label: &str) {
     #[cfg(windows)]
     if control::visual_cursor_enabled() {
-        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(sup) = current_hub() {
             if let Some(cursor) = &sup.cursor {
                 cursor.trigger_ripple(x, y, kind, label);
             }
@@ -342,7 +334,7 @@ pub fn notify_click_ripple(x: i32, y: i32, kind: RippleKind, label: &str) {
 }
 
 pub fn notify_action_end() {
-    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+    if let Some(sup) = current_hub() {
         sup.set_action_executing(false);
     }
     if control::current_prefs().auto_release_after_action {
@@ -353,10 +345,8 @@ pub fn notify_action_end() {
 /// The bar's ⏻ button: supervision off (pure background). The bar hides and
 /// the hooks stand down; `Ctrl+Alt+O` is the way back.
 pub fn turn_off() {
-    if let Ok(hub) = HUB.lock() {
-        if let Some(sup) = hub.as_ref() {
-            sup.disable();
-        }
+    if let Some(sup) = current_hub() {
+        sup.disable();
     }
 }
 
@@ -364,11 +354,9 @@ pub fn turn_off() {
 /// and the quit flag rises; the runner finishes the current step, writes its
 /// audit trail and returns — the process then exits on its own.
 pub fn request_quit() {
-    if let Ok(hub) = HUB.lock() {
-        if let Some(sup) = hub.as_ref() {
-            sup.quit.store(true, Ordering::Relaxed);
-            sup.state.stop();
-        }
+    if let Some(sup) = current_hub() {
+        sup.quit.store(true, Ordering::Relaxed);
+        sup.state.stop();
     }
 }
 
