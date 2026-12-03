@@ -3,12 +3,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.1-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.1"></a>
+  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.2-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.2"></a>
   <a href="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml"><img src="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34D399.svg?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-818CF8.svg?style=flat-square" alt="Platforms">
   <img src="https://img.shields.io/badge/Rust-1.85%2B-F59E0B.svg?style=flat-square" alt="Rust 1.85+">
-  <img src="https://img.shields.io/badge/MCP-51%20Tools%20(core%20%7C%20all)-A78BFA.svg?style=flat-square" alt="MCP 51 Tools">
+  <img src="https://img.shields.io/badge/MCP-52%20Tools%20(core%20%7C%20all)-A78BFA.svg?style=flat-square" alt="MCP 52 Tools">
   <a href="https://glama.ai/mcp/servers/jsshwqz/cua-hub"><img src="https://glama.ai/mcp/servers/jsshwqz/cua-hub/badges/score.svg" alt="Glama MCP Server"></a>
 </p>
 
@@ -18,7 +18,7 @@
   <a href="#安全执行与人机共驾闭环">HITL 闭环</a> ·
   <a href="#核心引擎矩阵">核心引擎</a> ·
   <a href="#3-分钟快速上手">快速上手</a> ·
-  <a href="#mcp-51-工具全景">MCP 工具</a> ·
+  <a href="#mcp-52-工具全景">MCP 工具</a> ·
   <a href="docs/USAGE.md"><strong>完整使用手册</strong></a>
 </p>
 
@@ -26,7 +26,7 @@
 
 > **不做新的 Agent 基础模型，做面向 Agent 的计算机操控“操作系统”。**
 >
-> 大模型直接操控计算机往往面临四重困境：纯视觉坐标漂移、无障碍树遇到无名控件失效、浏览器自动化受困于跨域 iframe / 遮罩、系统命令缺少越权护盾。`cua-hub` 以纯原生 Rust 构建统一操作系统抽象与编排中枢，让同一任务在**视觉（Vision）**、**浏览器（CDP）**、**无障碍（Access）**、**确定性脚本（Code）**与**结构化感知（Perception）**之间无缝协同，并原生暴露 **51 个标准化 MCP 工具**、**标准跨平台 Skill 壳**与**原子 CLI**。
+> 大模型直接操控计算机往往面临四重困境：纯视觉坐标漂移、无障碍树遇到无名控件失效、浏览器自动化受困于跨域 iframe / 遮罩、系统命令缺少越权护盾。`cua-hub` 以纯原生 Rust 构建统一操作系统抽象与编排中枢，让同一任务在**视觉（Vision）**、**浏览器（CDP）**、**无障碍（Access）**、**确定性脚本（Code）**与**结构化感知（Perception）**之间无缝协同，并原生暴露 **52 个标准化 MCP 工具**、**标准跨平台 Skill 壳**与**原子 CLI**。
 
 ---
 
@@ -38,8 +38,9 @@
 | **System 1/2 & 多动作浏览器** | Text-First 按需截图、`f0-N` `ref_id` 直连、单轮 4 步预测执行、可选 System 1 快慢脑 + PromptCache | 浏览器任务提速 **3×～5×**，Token 成本直降 **60%～80%**；支持 `browser_fill_form` / `browser_extract` / 8-URL 并发提取。 |
 | **零模型轨迹微技能** | `cua-hub skill compile / run` 将跑通的 `steps.jsonl` 编译为参数化宏 | 重复流程纯 Rust 毫秒级复跑，**0 LLM 调用、趋近 0 Token**，全程保留确认门禁。 |
 | **标准 Skill 与一键更新** | 原生提供 `skills/cua-hub/SKILL.md` + `.claude-plugin/plugin.json` + `cua-hub update`（`SHA256SUMS.txt` 校验） | 一套仓库兼容各大 Skill/Plugin 市场；支持 Windows `.old` 安全热替换并同步更新本机 Skill。 |
+| **可视教学光标与人机切权** | 平滑弧线轨迹（Teach Mode）+ `WDA_EXCLUDEFROMCAPTURE` AI 专属光环/波纹 + `Ctrl+Alt+M` / 控制条 `[AI 控]/[人工控]` + `pointer_control` | 人类可清晰观摩 AI 鼠标操作轨迹，且一键锁权给人类后 AI 彻底停手、绝不抢鼠标。 |
 | **Antigravity 式 HITL** | `CallUser` 原语 + CAPTCHA / 登录 / 2FA / 支付拦截自动进入 `paused_human` | 绝不尝试暴力绕过验证墙；保留截图现场并在 Console / MCP `resume_task` 一键续跑。 |
-| **纵深安全防御与按需 MCP** | `HostGuard` + `FORBIDDEN_APPS` + AES-256-GCM + 128-bit Nonce 隔离 + Stdio 按需 `--tools core\|all` | 防误伤宿主与密码库；不用即停零常驻；`--tools core` 仅暴露 17 个核心工具大幅省 Token。 |
+| **纵深安全防御与按需 MCP** | `HostGuard` + `FORBIDDEN_APPS` + AES-256-GCM + 128-bit Nonce 隔离 + Stdio 按需 `--tools core\|all` | 防误伤宿主与密码库；不用即停零常驻；`--tools core` 仅暴露 18 个核心工具大幅省 Token。 |
 
 ---
 
@@ -157,18 +158,19 @@ cua-hub console --bind 127.0.0.1:8787
 
 ---
 
-## MCP 51 工具全景
+## MCP 52 工具全景
 
-通过 `cua-hub serve --tools core` 仅暴露标有 **`[core]`** 的 **17 个核心工具**；默认 `--tools all` 暴露全部 **51 个工具**（支持 `then` 确定性动作链、`stop_on_unchanged` 与 `CUA_HUB_MCP_TOKEN` 鉴权）：
+通过 `cua-hub serve --tools core` 仅暴露标有 **`[core]`** 的 **18 个核心工具**；默认 `--tools all` 暴露全部 **52 个工具**（支持 `then` 确定性动作链、`stop_on_unchanged` 与 `CUA_HUB_MCP_TOKEN` 鉴权）：
 
 <details>
-<summary><strong>点击展开全部 51 个 MCP 工具按层分类清单</strong></summary>
+<summary><strong>点击展开全部 52 个 MCP 工具按层分类清单</strong></summary>
 
-#### 1. 任务编排、HITL 恢复与审计回放（10 个）
+#### 1. 任务编排、HITL 恢复与人机控制权（11 个）
 - **`run_task`** `[core]`：阻塞式多引擎自然语言任务执行，返回 `RuntimeLedger`（耗时、Token、拦截与暂停统计）。
 - **`start_task`** / **`task_status`** / **`task_cancel`** `[core]`：后台长任务非阻塞启动、状态轮询与即时终止。
 - **`browser_task`** `[core]`：隔离或附着 CDP 浏览器执行网页任务，支持 `system1_model`、Text-First、多动作预测与人类拦截墙检测。
 - **`resume_task`** `[core]`：恢复处于 `paused_human` 状态（验证码 / 登录 / 2FA / `call_user`）的任务。
+- **`pointer_control`** `[core]`：查询或切换人机键鼠控制权归属（`acquire` / `release` / `toggle`），并配置教学平滑光标（`smooth` / `instant`）、捕获隐形 AI 光环（`visual_cursor`）与防抢策略（`manual` / `auto_yield` / `unrestricted`）。
 - `orchestrate`：跨引擎多阶段流水线编排与步骤间变量传递。
 - `resume_chain`：在外部鼠标/键盘打断 `then` 链路后，先刷新观测再从最后已验证步骤安全续跑。
 - `list_runs` / `replay_run`：历史运行审计记录查询与基于 `steps.jsonl` 的确定性回放。
@@ -219,10 +221,10 @@ cua-hub console --bind 127.0.0.1:8787
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | `x86_64` | `cua-hub-windows-x64-0.2.1.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
-| **Linux** | `x86_64` | `cua-hub-linux-x64-0.2.1.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
-| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.2.1.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
-| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.2.1.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
+| **Windows** | `x86_64` | `cua-hub-windows-x64-0.2.2.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
+| **Linux** | `x86_64` | `cua-hub-linux-x64-0.2.2.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
+| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.2.2.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
+| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.2.2.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
 
 ---
 
@@ -234,7 +236,7 @@ cua-hub console --bind 127.0.0.1:8787
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
 - 🔄 **[上游生态同步指南 (`docs/UPGRADING.md`)](docs/UPGRADING.md)** —— 依赖库与行业前沿协议跟踪准则。
 - 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD 等复杂工程软件的规则包与接入模板。
-- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.2.1` 及历史各版本详细变更记录。
+- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.2.2` 及历史各版本详细变更记录。
 
 ---
 

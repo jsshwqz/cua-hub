@@ -190,6 +190,7 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "run_task",
     "browser_task",
     "resume_task",
+    "pointer_control",
     "capture_screen",
     "window_state",
     "invoke_element",
@@ -978,6 +979,49 @@ pub(super) fn tool_defs() -> Value {
                     "run_id": { "type": "string", "description": "Run ID from data/runs or SQLite runs table" }
                 },
                 "required": ["run_id"]
+            }
+        },
+        {
+            "name": "pointer_control",
+            "description": "Inspect or switch Human/AI mouse & keyboard control ownership (`status`, `acquire`, `release`, `toggle`, `configure`) and configure visible smooth AI cursor / teach mode so human and agent never fight over the mouse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "acquire", "release", "toggle", "configure"],
+                        "default": "status",
+                        "description": "`status`: read owner and preferences; `release`: hand control to human and lock AI out; `acquire`: hand control back to AI; `toggle`: flip owner; `configure`: update policy/motion settings"
+                    },
+                    "policy": {
+                        "type": "string",
+                        "enum": ["manual", "auto_yield", "unrestricted"],
+                        "description": "`manual`: human stays in control until switched back; `auto_yield`: auto-resume after idle; `unrestricted`: background mode without gate"
+                    },
+                    "motion": {
+                        "type": "string",
+                        "enum": ["smooth", "instant"],
+                        "description": "`smooth`: eased visible cursor trajectory (teach mode); `instant`: direct jump"
+                    },
+                    "visual_cursor": {
+                        "type": "boolean",
+                        "description": "Show capture-immune AI cursor halo, action badge and click ripples while agent acts"
+                    },
+                    "auto_resume_ms": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 60000,
+                        "description": "Idle duration (ms) before AI auto-resumes in `auto_yield` policy"
+                    },
+                    "auto_release_after_action": {
+                        "type": "boolean",
+                        "description": "Automatically hand control back to Human after each single desktop action completes"
+                    },
+                    "show_bar": {
+                        "type": "boolean",
+                        "description": "Show or hide the interactive desktop supervision control bar"
+                    }
+                }
             }
         },
         {

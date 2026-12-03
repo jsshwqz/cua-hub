@@ -48,7 +48,7 @@
 
   <g transform="translate(454, 62)">
     <rect x="0" y="0" width="166" height="32" rx="16" fill="#172554" stroke="#38BDF8" stroke-width="1.2"/>
-    <text x="83" y="21" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">v0.2.1 · Rust 1.85+</text>
+    <text x="83" y="21" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">v0.2.2 · Rust 1.85+</text>
   </g>
 
   <g transform="translate(634, 62)">

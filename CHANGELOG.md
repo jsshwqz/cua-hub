@@ -4,6 +4,24 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.2 — 2026-12-03
+
+### 人机控制权开关、可视平滑 AI 光标与捕获隐形操作光环
+
+- **教学级可视平滑光标轨迹（Teach Mode）**：
+  - 新增 `cua_io::control`（`ControlPreferences` / `PointerMotion::Smooth | Instant` / `plan_pointer_path` / `plan_linear_drag_path`）：桌面移动与点击默认采用带轻微自然弧度的三次缓出插值移动并伴随目标停顿，拖拽采用严格线性插值，方便人类实时观看并学习 AI 每一步轨迹；支持通过 `CUA_HUB_POINTER_MOTION=instant`、热键或 MCP 一键切换为极速直跳。
+  - 滑移途中实时检测物理鼠标偏移，一旦人类强行挪动鼠标立即交权急停。
+- **捕获隐形 AI 专属状态光环（`cursor_overlay.rs`）**：
+  - 新增独立无焦点点击穿透透明悬浮层 `CUA_AI_Cursor_Halo`，在 AI 操控瞬间于光标周围渲染青绿色科技光环、准星刻度、动作标签胶囊（如 `AI · 左键点击`、`AI · 拖拽`、`AI · 滚动`）及点击波纹动画。
+  - 严格通过 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 对所有截屏与视觉模型完全隐身，且绝不调用 `SetSystemCursor`，进程崩溃或退出不会残留系统光标异常。
+- **人机控制权显式切换与彻底防抢锁（`takeover.rs` + `overlay.rs` + `supervise.rs`）**：
+  - `TakeoverState` 新增 `manual_hold` 锁定状态与 `ControlPolicy`（`manual` / `auto_yield` / `unrestricted`）；桌面顶部监督控制条扩展至 `528×50`，新增 **`[AI 控]/[人工控]`** 一键切权按钮与 **`[教学]/[极速]`** 一键模式开关。
+  - 新增全局快捷键 **`Ctrl+Alt+M`**（秒级切换 AI/人工控制权，主动权在人手时彻底锁定 AI 绝不反向抢鼠标）与 **`Ctrl+Alt+T`**（随时开关教学平滑光标与光环）。
+  - `cua_io::apply` / `mouse_button` / `key_state` 在执行输入前统一校验 `check_agent_control()`，若控制权归人直接返回 `control_held_by_human` 阻止越权输入（松开按键/鼠标抬起始终放行防卡键）。
+- **MCP / CLI / DSH 全栈对齐与生态维护**：
+  - 新增核心 MCP 工具 `pointer_control`（MCP 工具总数 **52 个**，Core **18 个**）、CLI `desktop-ctl control`、`serve/run --control-policy / --pointer-motion` 以及 DSH 插件第 12 个工具 `cua_hub_pointer_control`。
+  - 修复 `npm/cua-hub/package.json` `bin` 路径 `./` 规范化警告，并在 `.github/workflows/publish-npm.yml` 补充 `dsh-plugin-cua-hub` 单元测试与双包发布校验。
+
 ## 0.2.1 — 2026-12-01
 
 ### 全链路极速引擎、System 1/2 双模型、零模型轨迹编译、标准 Skill 与一键自更新

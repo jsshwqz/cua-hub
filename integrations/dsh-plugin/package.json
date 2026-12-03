@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-cua-hub",
-  "version": "0.2.1",
-  "description": "Native Rust computer use and 4-mode CDP browser plugin for DeepSeek Harness (cua-hub MCP stdio bridge with 11 tools).",
+  "version": "0.2.2",
+  "description": "Native Rust computer use and 4-mode CDP browser plugin for DeepSeek Harness (cua-hub MCP stdio bridge with 12 tools).",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -51,12 +51,12 @@
       "dsh": ">=0.1.0-rc.1"
     },
     "permissions": {
-      "summary": "Spawns the native Rust cua-hub binary (resolved from config binaryPath, CUA_HUB_BIN, PATH, or auto-downloaded from official GitHub Releases with SHA-256 verification against SHA256SUMS.txt) as a stdio MCP server exposing 11 desktop and 4-mode CDP browser tools.",
+      "summary": "Spawns the native Rust cua-hub binary (resolved from config binaryPath, CUA_HUB_BIN, PATH, or auto-downloaded from official GitHub Releases with SHA-256 verification against SHA256SUMS.txt) as a stdio MCP server exposing 12 desktop and 4-mode CDP browser tools.",
       "commands": [
         "cua-hub serve --tools core|all (non-shell stdio spawn)"
       ],
       "writePaths": [
-        "<cache>/cua-hub/bin/v0.2.1/ (only when downloading verified release binary)"
+        "<cache>/cua-hub/bin/v0.2.2/ (only when downloading verified release binary)"
       ],
       "externalServices": "GitHub Releases (https://github.com/jsshwqz/cua-hub/releases) on first run when local binary is absent"
     }

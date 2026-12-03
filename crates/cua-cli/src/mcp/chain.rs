@@ -15,7 +15,7 @@ use crate::{elements, observations};
 /// minutes, and are what a chain is meant to replace: letting one of them be a
 /// step would hide a whole agent loop inside a single call, with no intermediate
 /// state left for the caller to see or stop.
-pub(super) const NON_CHAINABLE: [&str; 11] = [
+pub(super) const NON_CHAINABLE: [&str; 12] = [
     "run_task",
     "orchestrate",
     "browser_task",
@@ -27,6 +27,7 @@ pub(super) const NON_CHAINABLE: [&str; 11] = [
     "replay_run",
     "list_runs",
     "resume_chain",
+    "pointer_control",
 ];
 
 /// A longer sequence belongs in a planned task. Past this many actions the

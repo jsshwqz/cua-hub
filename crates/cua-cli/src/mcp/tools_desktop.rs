@@ -2233,6 +2233,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
         "screen_info" => match cua_io::primary_display_metrics() {
             Ok(screen) => {
                 let cursor = cua_io::cursor_position().ok();
+                let prefs = cua_io::control::current_prefs();
                 tool_ok(json!({
                     "width": screen.width,
                     "height": screen.height,
@@ -2240,10 +2241,18 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     "scale_factor": screen.scale_factor,
                     "dpi": cua_io::dpi_scale(),
                     "cursor": cursor.map(|(x, y)| json!({ "x": x, "y": y })),
+                    "control": {
+                        "owner": cua_io::supervise::current_owner().as_str(),
+                        "manual_hold": cua_io::supervise::is_manual_hold(),
+                        "policy": prefs.policy.as_str(),
+                        "motion": prefs.motion.as_str(),
+                        "visual_cursor": prefs.visual_cursor,
+                    },
                 }))
             }
             Err(e) => tool_err(e),
         },
+        "pointer_control" => handle_pointer_control(args),
         "mouse_down" | "mouse_up" => {
             let button = match args["button"].as_str().unwrap_or("left") {
                 "left" => cua_core::MouseButton::Left,
@@ -2283,4 +2292,114 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
         }
         other => tool_err(format!("unknown tool: {other}")),
     }
+}
+
+pub(super) fn handle_pointer_control(args: &Value) -> Value {
+    let action = args["action"]
+        .as_str()
+        .unwrap_or("status")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "status" | "acquire" | "release" | "toggle" | "configure"
+    ) {
+        return tool_err(format!(
+            "unknown pointer_control action `{action}` (expected status, acquire, release, toggle, or configure)"
+        ));
+    }
+
+    let mut parsed_policy = None;
+    if let Some(raw) = args["policy"].as_str() {
+        let Some(p) = cua_io::control::parse_policy(raw) else {
+            return tool_err(format!(
+                "invalid control policy `{raw}` (expected manual, auto_yield, or unrestricted)"
+            ));
+        };
+        parsed_policy = Some(p);
+    }
+
+    let mut parsed_motion = None;
+    if let Some(raw) = args["motion"].as_str() {
+        let Some(m) = cua_io::control::parse_motion(raw) else {
+            return tool_err(format!(
+                "invalid pointer motion `{raw}` (expected smooth or instant)"
+            ));
+        };
+        parsed_motion = Some(m);
+    }
+
+    let parsed_visual = args["visual_cursor"].as_bool();
+    let parsed_auto_resume = args["auto_resume_ms"].as_u64();
+    let parsed_auto_release = args["auto_release_after_action"].as_bool();
+
+    let has_config_update = parsed_policy.is_some()
+        || parsed_motion.is_some()
+        || parsed_visual.is_some()
+        || parsed_auto_resume.is_some()
+        || parsed_auto_release.is_some();
+
+    if has_config_update {
+        cua_io::control::update_prefs(
+            |prefs| {
+                if let Some(p) = parsed_policy {
+                    prefs.policy = p;
+                }
+                if let Some(m) = parsed_motion {
+                    prefs.motion = m;
+                }
+                if let Some(v) = parsed_visual {
+                    prefs.visual_cursor = v;
+                }
+                if let Some(ms) = parsed_auto_resume {
+                    prefs.auto_resume_ms = ms.clamp(200, 60_000);
+                }
+                if let Some(ar) = parsed_auto_release {
+                    prefs.auto_release_after_action = ar;
+                }
+            },
+            true,
+        );
+        cua_io::supervise::sync_policy_settings();
+    }
+
+    if let Some(show) = args["show_bar"].as_bool() {
+        cua_io::supervise::set_bar_visible(show);
+    }
+
+    match action.as_str() {
+        "acquire" => {
+            let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
+        }
+        "release" => {
+            let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Human);
+        }
+        "toggle" => {
+            let _ = cua_io::supervise::toggle_control_owner();
+        }
+        "status" | "configure" => {}
+        _ => {}
+    }
+
+    let prefs = cua_io::control::current_prefs();
+    tool_ok(json!({
+        "ok": true,
+        "action": action,
+        "owner": cua_io::supervise::current_owner().as_str(),
+        "manual_hold": cua_io::supervise::is_manual_hold(),
+        "policy": prefs.policy.as_str(),
+        "motion": prefs.motion.as_str(),
+        "visual_cursor": prefs.visual_cursor,
+        "auto_resume_ms": prefs.auto_resume_ms,
+        "auto_release_after_action": prefs.auto_release_after_action,
+        "supervision_active": cua_io::supervise::is_hub_active(),
+        "bar_visible": cua_io::supervise::is_bar_visible(),
+        "hotkeys": {
+            "control_switch": "Ctrl+Alt+M",
+            "teach_toggle": "Ctrl+Alt+T",
+            "pause_resume": "Ctrl+Alt+H",
+            "supervision_bar": "Ctrl+Alt+O",
+            "stop_task": "Ctrl+Alt+X"
+        }
+    }))
 }

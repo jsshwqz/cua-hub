@@ -24,6 +24,12 @@ jobs:
         working-directory: npm/cua-hub
         run: node --test test/wrapper.test.mjs
 
+      - name: Run DSH plugin checks and unit tests
+        working-directory: integrations/dsh-plugin
+        run: |
+          npm run check
+          npm test
+
       - name: Verify package.json, server.json, and release tag match
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -32,12 +38,16 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const pkg = JSON.parse(fs.readFileSync("npm/cua-hub/package.json", "utf8"));
+            const dsh = JSON.parse(fs.readFileSync("integrations/dsh-plugin/package.json", "utf8"));
             const srv = JSON.parse(fs.readFileSync("server.json", "utf8"));
-            if (pkg.version !== srv.version) {
-              throw new Error(`Version mismatch: package.json=${pkg.version}, server.json=${srv.version}`);
+            if (pkg.version !== srv.version || pkg.version !== dsh.version) {
+              throw new Error(`Version mismatch: package.json=${pkg.version}, dsh-plugin=${dsh.version}, server.json=${srv.version}`);
             }
             if (pkg.mcpName !== srv.name) {
               throw new Error(`mcpName mismatch: package.json=${pkg.mcpName}, server.json=${srv.name}`);
+            }
+            if (srv.description.length > 100) {
+              throw new Error(`server.json description exceeds 100 chars (${srv.description.length})`);
             }
             if (process.env.EVENT_NAME === "release") {
               const expected = process.env.RELEASE_TAG.replace(/^v/, "");
@@ -45,20 +55,21 @@ jobs:
                 throw new Error(`Tag mismatch: release=${expected}, package.json=${pkg.version}`);
               }
             }
-            console.log(`Verified cua-hub@${pkg.version} (${pkg.mcpName})`);
+            console.log(`Verified cua-hub@${pkg.version} & dsh-plugin-cua-hub@${dsh.version} (${pkg.mcpName})`);
           '
 
       - name: Dry-run npm pack
-        working-directory: npm/cua-hub
-        run: npm pack --dry-run
+        run: |
+          npm --prefix npm/cua-hub pack --dry-run
+          npm --prefix integrations/dsh-plugin pack --dry-run
 
-      - name: Publish to npmjs.org (when NPM_TOKEN secret is configured)
-        working-directory: npm/cua-hub
+      - name: Publish npm packages to npmjs.org (when NPM_TOKEN secret is configured)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -n "$NODE_AUTH_TOKEN" ]; then
-            npm publish --provenance --access public
+            (cd npm/cua-hub && npm publish --provenance --access public) || echo "cua-hub publish skipped/already exists"
+            (cd integrations/dsh-plugin && npm publish --provenance --access public) || echo "dsh-plugin-cua-hub publish skipped/already exists"
           else
             echo "NPM_TOKEN secret not configured; skipping npm publish."
           fi

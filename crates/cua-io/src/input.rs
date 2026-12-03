@@ -3,8 +3,121 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use cua_core::{Action, Error, Point, Result};
+use cua_core::{Action, Error, MouseButton, Point, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+
+use crate::control::{
+    self, plan_linear_drag_path, plan_pointer_path, ControlOwner, PointerMotion, RippleKind,
+};
+
+struct ActionVisualGuard;
+
+impl Drop for ActionVisualGuard {
+    fn drop(&mut self) {
+        crate::supervise::notify_action_end();
+    }
+}
+
+fn action_visual_meta(action: &Action, scale: f32) -> Option<(&'static str, Option<(i32, i32)>)> {
+    match action {
+        Action::Move { to } => Some(("移动", Some(phys(*to, scale)))),
+        Action::Click { at, button, double } => {
+            let label = if *double {
+                "双击"
+            } else {
+                match button {
+                    MouseButton::Left => "左键点击",
+                    MouseButton::Right => "右键点击",
+                    MouseButton::Middle => "中键点击",
+                }
+            };
+            Some((label, Some(phys(*at, scale))))
+        }
+        Action::Drag { from, .. } => Some(("拖拽", Some(phys(*from, scale)))),
+        Action::Type { .. } => Some(("输入文字", None)),
+        Action::Key { .. } => Some(("快捷键", None)),
+        Action::Scroll { at, .. } => Some(("滚动", Some(phys(*at, scale)))),
+        Action::Screenshot
+        | Action::Wait { .. }
+        | Action::Done { .. }
+        | Action::Fail { .. }
+        | Action::RunCommand { .. }
+        | Action::InvokeElement { .. }
+        | Action::SetElementValue { .. }
+        | Action::CallUser { .. } => None,
+    }
+}
+
+fn click_ripple_kind(button: MouseButton, double: bool) -> RippleKind {
+    if double {
+        RippleKind::DoubleClick
+    } else {
+        match button {
+            MouseButton::Left => RippleKind::LeftClick,
+            MouseButton::Right => RippleKind::RightClick,
+            MouseButton::Middle => RippleKind::MiddleClick,
+        }
+    }
+}
+
+fn move_mouse_animated<D: InputDevice + MousePosReader>(
+    device: &mut D,
+    x: i32,
+    y: i32,
+    linear: bool,
+) -> Result<()> {
+    let prefs = control::current_prefs();
+    if prefs.motion == PointerMotion::Instant {
+        device.send_move_mouse(x, y, Coordinate::Abs)?;
+        crate::supervise::notify_cursor_step(x, y);
+        return Ok(());
+    }
+
+    let from = device.current_location().unwrap_or((x, y));
+    let path = if linear {
+        plan_linear_drag_path(from, (x, y), prefs.glide_min_ms, prefs.glide_max_ms)
+    } else {
+        plan_pointer_path(from, (x, y), prefs.glide_min_ms, prefs.glide_max_ms)
+    };
+
+    let mut prev_sent = from;
+    let total = path.points.len();
+    for (idx, (px, py)) in path.points.into_iter().enumerate() {
+        if crate::supervise::is_agent_interrupted() {
+            return Err(Error::Input(
+                "control_held_by_human: interrupted during pointer movement".into(),
+            ));
+        }
+        if idx > 0 {
+            if let Ok((cx, cy)) = device.current_location() {
+                if (cx - prev_sent.0).abs() + (cy - prev_sent.1).abs() > 36 {
+                    let _ = crate::supervise::set_owner(ControlOwner::Human);
+                    return Err(Error::Input(
+                        "control_held_by_human: physical mouse movement detected during glide"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        device.send_move_mouse(px, py, Coordinate::Abs)?;
+        crate::supervise::notify_cursor_step(px, py);
+        prev_sent = (px, py);
+        if path.step_delay_ms > 0 && idx + 1 < total {
+            std::thread::sleep(Duration::from_millis(path.step_delay_ms));
+        }
+    }
+    Ok(())
+}
+
+trait MousePosReader {
+    fn current_location(&self) -> Result<(i32, i32)>;
+}
+
+impl MousePosReader for Enigo {
+    fn current_location(&self) -> Result<(i32, i32)> {
+        self.location().map_err(input_err)
+    }
+}
 
 /// One process-wide Enigo instance so held buttons/keys survive across calls
 /// (`mouse_down` → later `mouse_up`), which a per-call instance cannot do.
@@ -22,21 +135,38 @@ fn enigo() -> Result<MutexGuard<'static, Enigo>> {
 /// Execute a mutating action. Points are in model space and are scaled by
 /// `scale` (physical = model * scale).
 pub fn apply(action: &Action, scale: f32) -> Result<()> {
+    let Some((label, target)) = action_visual_meta(action, scale) else {
+        return Ok(());
+    };
+
+    let _sup = crate::supervise::ensure_for_input();
+    crate::supervise::check_agent_control()?;
+    crate::supervise::notify_action_start(label, target);
+    let _visual_guard = ActionVisualGuard;
+
     let mut enigo = enigo()?;
 
     match action {
         Action::Move { to } => {
             let (x, y) = phys(*to, scale);
-            enigo.move_mouse(x, y, Coordinate::Abs).map_err(input_err)?;
+            move_mouse_animated(&mut *enigo, x, y, false)?;
         }
         Action::Click { at, button, double } => {
             let (x, y) = phys(*at, scale);
-            enigo.move_mouse(x, y, Coordinate::Abs).map_err(input_err)?;
+            move_mouse_animated(&mut *enigo, x, y, false)?;
             // Win32/Qt hit-testing can act on the pointer position from the
             // previous event when the button arrives in the same tick, which
             // shows up as "the click landed where the cursor used to be". Give
-            // the move a frame to be processed before pressing.
-            std::thread::sleep(Duration::from_millis(25));
+            // the move a frame (or teach dwell) before pressing.
+            let prefs = control::current_prefs();
+            let dwell = if prefs.motion == PointerMotion::Smooth {
+                prefs.click_dwell_ms.max(25)
+            } else {
+                25
+            };
+            std::thread::sleep(Duration::from_millis(dwell));
+            crate::supervise::check_agent_control()?;
+            crate::supervise::notify_click_ripple(x, y, click_ripple_kind(*button, *double), label);
             let btn = map_button(*button);
             if *double {
                 press_release(&mut enigo, btn, 40)?;
@@ -47,14 +177,14 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
         Action::Drag { from, to } => {
             let (x1, y1) = phys(*from, scale);
             let (x2, y2) = phys(*to, scale);
-            enigo
-                .move_mouse(x1, y1, Coordinate::Abs)
-                .map_err(input_err)?;
+            move_mouse_animated(&mut *enigo, x1, y1, false)?;
+            crate::supervise::check_agent_control()?;
+            crate::supervise::notify_click_ripple(x1, y1, RippleKind::Drag, label);
             let mut guard = InputGuard::new(&mut *enigo);
             guard.run_and_release(|g| {
                 g.press_button(Button::Left)?;
                 std::thread::sleep(Duration::from_millis(80));
-                g.device.send_move_mouse(x2, y2, Coordinate::Abs)?;
+                move_mouse_animated(g.device, x2, y2, true)?;
                 std::thread::sleep(Duration::from_millis(80));
                 Ok(())
             })?;
@@ -87,7 +217,9 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
         Action::Key { combo } => key_combo(&mut enigo, combo)?,
         Action::Scroll { at, dx, dy } => {
             let (x, y) = phys(*at, scale);
-            enigo.move_mouse(x, y, Coordinate::Abs).map_err(input_err)?;
+            move_mouse_animated(&mut *enigo, x, y, false)?;
+            crate::supervise::check_agent_control()?;
+            crate::supervise::notify_click_ripple(x, y, RippleKind::Scroll, label);
             if *dy != 0 {
                 enigo.scroll(*dy, Axis::Vertical).map_err(input_err)?;
             }
@@ -95,7 +227,6 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
                 enigo.scroll(*dx, Axis::Horizontal).map_err(input_err)?;
             }
         }
-        // Non-input actions are handled by the runner.
         Action::Screenshot
         | Action::Wait { .. }
         | Action::Done { .. }
@@ -116,6 +247,15 @@ pub fn cursor_position() -> Result<(i32, i32)> {
 
 /// Press or release a mouse button without moving the pointer.
 pub fn mouse_button(button: cua_core::MouseButton, down: bool) -> Result<()> {
+    let _visual_guard = if down {
+        let _sup = crate::supervise::ensure_for_input();
+        crate::supervise::check_agent_control()?;
+        crate::supervise::notify_action_start("按下鼠标", None);
+        Some(ActionVisualGuard)
+    } else {
+        None
+    };
+
     let held = crate::hold::Held::from_mouse_button(button);
     let mut enigo = enigo()?;
     let direction = if down {
@@ -136,6 +276,15 @@ pub fn mouse_button(button: cua_core::MouseButton, down: bool) -> Result<()> {
 
 /// Press or release a key or chord, e.g. `"shift"` or `"ctrl+shift"`.
 pub fn key_state(combo: &str, down: bool) -> Result<()> {
+    let _visual_guard = if down {
+        let _sup = crate::supervise::ensure_for_input();
+        crate::supervise::check_agent_control()?;
+        crate::supervise::notify_action_start("按住按键", None);
+        Some(ActionVisualGuard)
+    } else {
+        None
+    };
+
     let mut enigo = enigo()?;
     let parts: Vec<&str> = combo
         .split('+')
@@ -734,5 +883,34 @@ mod tests {
         assert!(!can_batch_unicode_fast("line1\nline2line3", 8));
         assert!(can_batch_unicode_fast("hello world 1234", 8));
         assert!(can_batch_unicode_fast("打开记事本并输入系统状态", 8));
+    }
+
+    #[test]
+    fn apply_refuses_desktop_input_when_human_holds_control() {
+        let _guard = control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join("cua-hub-test-input-gate-prefs.json");
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        control::reset_for_tests();
+        crate::supervise::global_state().reset_running();
+
+        let _ = crate::supervise::set_owner(ControlOwner::Human);
+        let err = apply(
+            &Action::Click {
+                at: Point::new(100, 100),
+                button: MouseButton::Left,
+                double: false,
+            },
+            1.0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("control_held_by_human"), "{err}");
+
+        crate::supervise::global_state().reset_running();
+        control::reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

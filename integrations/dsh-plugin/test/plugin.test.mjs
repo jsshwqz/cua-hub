@@ -26,17 +26,18 @@ const EXPECTED_TOOL_NAMES = [
   "cua_hub_browser_click",
   "cua_hub_browser_type",
   "cua_hub_browser_close",
+  "cua_hub_pointer_control",
   "cua_hub_call",
 ];
 
-test("buildToolSpecs defines exact 11 tools with valid schemas and renderers", () => {
+test("buildToolSpecs defines exact 12 tools with valid schemas and renderers", () => {
   const fakeBridge = {
     async callTool() {
       return { ok: true, text: "ok" };
     },
   };
   const specs = buildToolSpecs(fakeBridge, { timeoutMs: 5000 });
-  assert.equal(specs.length, 11);
+  assert.equal(specs.length, 12);
   assert.deepEqual(
     specs.map((s) => s.name),
     EXPECTED_TOOL_NAMES,
@@ -141,6 +142,17 @@ rl.on("line", (line) => {
       });
       assert.equal(toolErr.ok, false);
       assert.equal(toolErr.result, "simulated failure");
+
+      const ctrlRes = await byName.get("cua_hub_pointer_control").execute({
+        action: "release",
+        policy: "manual",
+        motion: "smooth",
+      });
+      assert.equal(ctrlRes.ok, true);
+      assert.deepEqual(JSON.parse(ctrlRes.result), {
+        tool: "pointer_control",
+        args: { action: "release", policy: "manual", motion: "smooth" },
+      });
     } finally {
       await bridge.close();
     }

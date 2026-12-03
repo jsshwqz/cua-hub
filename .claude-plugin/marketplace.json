@@ -7,13 +7,13 @@
   },
   "metadata": {
     "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",
-    "version": "0.2.1"
+    "version": "0.2.2"
   },
   "plugins": [
     {
       "name": "cua-hub",
       "source": "./",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "license": "MIT",
       "repository": "https://github.com/jsshwqz/cua-hub",
       "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",

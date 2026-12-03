@@ -1,4 +1,4 @@
-# cua-hub 完整使用手册 (v0.2.1)
+# cua-hub 完整使用手册 (v0.2.2)
 
 本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
@@ -22,9 +22,9 @@
 
 前往 [Releases 页面](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应平台压缩包并加入系统 `PATH`：
 
-- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.2.1.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
-- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.2.1.tar.gz` → `tar -xzf cua-hub-linux-x64-0.2.1.tar.gz && sudo mv cua-hub /usr/local/bin/`
-- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.2.1.tar.gz` 或 `cua-hub-macos-x64-0.2.1.tar.gz`
+- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.2.2.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
+- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.2.2.tar.gz` → `tar -xzf cua-hub-linux-x64-0.2.2.tar.gz && sudo mv cua-hub /usr/local/bin/`
+- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.2.2.tar.gz` 或 `cua-hub-macos-x64-0.2.2.tar.gz`
 
 ### 一键本地自更新与标准 Skill 同步 (`update`)
 

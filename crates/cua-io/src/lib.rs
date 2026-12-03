@@ -3,6 +3,8 @@
 pub mod apps;
 pub mod capture;
 pub mod clipboard;
+pub mod control;
+pub mod cursor_overlay;
 pub mod exec;
 pub mod hold;
 pub mod input;

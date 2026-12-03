@@ -27,18 +27,24 @@
 //!
 //! Non-Windows platforms get a no-op implementation with the same API.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(windows)]
 use std::sync::Arc;
 
+use crate::control::{ControlOwner, ControlPolicy};
+
 /// Shared takeover state machine.
 ///
-/// `status` is read by the runner (to gate each step) and by the overlay (to
-/// recolor the capsule); it is written by the hook callbacks (auto seizure),
-/// the hotkey handler (manual override) and the auto-resume tick.
+/// `status` is read by the runner (to gate each step), by `input::apply` (to
+/// prevent mouse/keyboard fights) and by the overlay (to recolor the bar); it
+/// is written by the hook callbacks (auto seizure), the hotkey/bar switch
+/// (`hand_to_human`/`hand_to_agent`) and the auto-resume tick.
 #[derive(Debug)]
 pub struct TakeoverState {
     status: AtomicU8,
+    /// Explicit human lock: stays `PAUSED` even after idle until handed back
+    /// to Agent (`Ctrl+Alt+M`, `[人工控]`/`[AI 控]`, or `pointer_control`).
+    manual_hold: AtomicBool,
     /// `GetTickCount64()` of the last genuine human input, in ms.
     last_human: AtomicU64,
     /// Milliseconds without human input after which the agent auto-resumes.
@@ -63,6 +69,7 @@ impl TakeoverState {
     pub fn new() -> Self {
         Self {
             status: AtomicU8::new(RUNNING),
+            manual_hold: AtomicBool::new(false),
             last_human: AtomicU64::new(0),
             idle_auto_resume_ms: AtomicU64::new(IDLE_AUTO_RESUME_MS),
         }
@@ -70,12 +77,14 @@ impl TakeoverState {
 
     /// Force-resets to `RUNNING` for a fresh supervised task.
     pub fn reset_running(&self) {
+        self.manual_hold.store(false, Ordering::Relaxed);
         self.status.store(RUNNING, Ordering::Relaxed);
     }
 
     /// Resumes a paused agent (`PAUSED -> RUNNING`); a `STOPPED` task is never
     /// revived here — only a fresh `begin_task` may reset it.
     pub fn resume_running(&self) {
+        self.manual_hold.store(false, Ordering::Relaxed);
         let _ = self
             .status
             .compare_exchange(PAUSED, RUNNING, Ordering::Relaxed, Ordering::Relaxed);
@@ -94,24 +103,76 @@ impl TakeoverState {
         self.status() == STOPPED
     }
 
-    /// Marks that genuine human input just arrived. Only flips `RUNNING` to
-    /// `PAUSED`; a manual `STOPPED` is never silently undone by input.
-    pub fn note_human_input(&self, now_ms: u64) {
-        self.last_human.store(now_ms, Ordering::Relaxed);
+    pub fn is_manual_hold(&self) -> bool {
+        self.manual_hold.load(Ordering::Relaxed)
+    }
+
+    pub fn owner(&self) -> ControlOwner {
+        if self.status() == RUNNING {
+            ControlOwner::Agent
+        } else {
+            ControlOwner::Human
+        }
+    }
+
+    pub fn set_idle_auto_resume_ms(&self, ms: u64) {
+        self.idle_auto_resume_ms
+            .store(ms.clamp(200, 60_000), Ordering::Relaxed);
+    }
+
+    /// Explicitly hand desktop control to the human operator and lock the AI out
+    /// until `hand_to_agent()` (or `reset_running()`) is triggered.
+    pub fn hand_to_human(&self) {
+        self.last_human.store(now_ms(), Ordering::Relaxed);
+        self.manual_hold.store(true, Ordering::Relaxed);
         let _ = self
             .status
             .compare_exchange(RUNNING, PAUSED, Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    /// Manual pause toggle from the hotkey. Pause and resume are explicit and
-    /// override the automatic path; stop is one-way.
+    /// Explicitly hand desktop control back to the AI agent (clears `manual_hold`).
+    pub fn hand_to_agent(&self) {
+        self.manual_hold.store(false, Ordering::Relaxed);
+        self.last_human.store(now_ms(), Ordering::Relaxed);
+        let _ = self
+            .status
+            .compare_exchange(PAUSED, RUNNING, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Toggle control lease between AI and Human, returning the new owner.
+    pub fn toggle_control_owner(&self) -> ControlOwner {
+        match self.status() {
+            RUNNING => {
+                self.hand_to_human();
+                ControlOwner::Human
+            }
+            PAUSED => {
+                self.hand_to_agent();
+                ControlOwner::Agent
+            }
+            _ => ControlOwner::Human,
+        }
+    }
+
+    /// Marks that genuine human input just arrived. Only flips `RUNNING` to
+    /// `PAUSED`; a manual `STOPPED` is never silently undone by input.
+    /// Under [`ControlPolicy::ManualSwitch`], also engages `manual_hold` so
+    /// the AI never auto-steals focus back on idle.
+    pub fn note_human_input(&self, now_ms: u64) {
+        self.last_human.store(now_ms, Ordering::Relaxed);
+        if crate::control::current_policy() == ControlPolicy::ManualSwitch {
+            self.manual_hold.store(true, Ordering::Relaxed);
+        }
+        let _ = self
+            .status
+            .compare_exchange(RUNNING, PAUSED, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Manual pause toggle from hotkey (`Ctrl+Alt+H`).
     pub fn toggle_pause(&self) {
         match self.status() {
-            RUNNING => self.status.store(PAUSED, Ordering::Relaxed),
-            PAUSED => {
-                self.last_human.store(now_ms(), Ordering::Relaxed);
-                self.status.store(RUNNING, Ordering::Relaxed);
-            }
+            RUNNING => self.hand_to_human(),
+            PAUSED => self.hand_to_agent(),
             _ => {}
         }
     }
@@ -120,11 +181,13 @@ impl TakeoverState {
         self.status.store(STOPPED, Ordering::Relaxed);
     }
 
-    /// Resumes when the human has been idle past the threshold. Returns true
-    /// if it transitioned `PAUSED -> RUNNING`.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Resumes when the human has been idle past the threshold (only under
+    /// [`ControlPolicy::AutoYield`] when `manual_hold` is not engaged).
     pub fn auto_resume_if_idle(&self) -> bool {
-        if self.status() != PAUSED {
+        if self.status() != PAUSED
+            || self.manual_hold.load(Ordering::Relaxed)
+            || crate::control::current_policy() != ControlPolicy::AutoYield
+        {
             return false;
         }
         let last = self.last_human.load(Ordering::Relaxed);
@@ -167,7 +230,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT,
         LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
-        WM_KEYDOWN, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
     };
 
     /// Low-level hook timeout is 300ms by default; stay far under it by doing
@@ -191,7 +254,12 @@ mod imp {
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let msg = wparam.0 as u32;
-        if code >= 0 && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+        if code >= 0
+            && (msg == WM_LBUTTONDOWN
+                || msg == WM_RBUTTONDOWN
+                || msg == WM_MBUTTONDOWN
+                || msg == WM_MOUSEWHEEL)
+        {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             // MSLLHOOKSTRUCT.flags uses LLMHF_INJECTED (0x01) / LLMHF_LOWER_IL_INJECTED (0x02),
             // NOT LLKHF_INJECTED (0x10).
@@ -207,6 +275,8 @@ mod imp {
     const HK_TOGGLE: i32 = 1;
     const HK_STOP: i32 = 2;
     const HK_BAR: i32 = 3;
+    const HK_CONTROL_SWITCH: i32 = 4;
+    const HK_TEACH_TOGGLE: i32 = 5;
 
     /// Drives the hook + hotkey message loop for the process lifetime. The
     /// hooks and hotkeys die with the process — the supervision hub that owns
@@ -220,10 +290,12 @@ mod imp {
             let _kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
             let _mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
 
-            // Manual overrides: Ctrl+Alt+H toggles pause, Ctrl+Alt+X stops,
-            // Ctrl+Alt+O shows/hides + on/offs the whole supervision (the
-            // fallback when the bar itself is hidden or turned off).
-            // NOREPEAT keeps a held key from retriggering.
+            // Manual overrides:
+            // - Ctrl+Alt+M toggles Human/AI control lease
+            // - Ctrl+Alt+T toggles smooth teach-mode pointer + halo
+            // - Ctrl+Alt+H toggles pause/resume
+            // - Ctrl+Alt+X stops the task outright
+            // - Ctrl+Alt+O toggles supervision bar visibility
             let _ = RegisterHotKey(
                 None,
                 HK_TOGGLE,
@@ -242,6 +314,18 @@ mod imp {
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('O' as u16),
             );
+            let _ = RegisterHotKey(
+                None,
+                HK_CONTROL_SWITCH,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from('M' as u16),
+            );
+            let _ = RegisterHotKey(
+                None,
+                HK_TEACH_TOGGLE,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from('T' as u16),
+            );
 
             let mut msg = MSG::default();
             loop {
@@ -252,9 +336,29 @@ mod imp {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_HOTKEY {
                         match msg.wParam.0 as i32 {
-                            HK_TOGGLE => state.toggle_pause(),
-                            HK_STOP => state.stop(),
+                            HK_TOGGLE => {
+                                state.toggle_pause();
+                                if state.owner() == crate::control::ControlOwner::Agent {
+                                    nudge_modifier_release();
+                                } else {
+                                    crate::supervise::hide_cursor_overlay();
+                                }
+                            }
+                            HK_STOP => {
+                                state.stop();
+                                crate::supervise::hide_cursor_overlay();
+                            }
                             HK_BAR => crate::supervise::toggle_supervision(),
+                            HK_CONTROL_SWITCH => {
+                                if crate::supervise::toggle_control_owner()
+                                    == crate::control::ControlOwner::Agent
+                                {
+                                    nudge_modifier_release();
+                                }
+                            }
+                            HK_TEACH_TOGGLE => {
+                                let _ = crate::supervise::toggle_teach_mode();
+                            }
                             _ => {}
                         }
                         continue;
@@ -370,6 +474,10 @@ mod tests {
 
     #[test]
     fn idle_auto_resume_only_after_threshold() {
+        let _guard = crate::control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::control::reset_for_tests();
         // Drive the threshold rather than the wall clock: a huge threshold can
         // never elapse during the test, so no resume is correct; a zero
         // threshold is always exceeded, so an immediate resume is correct.
@@ -386,6 +494,42 @@ mod tests {
         assert_eq!(st.status(), RUNNING);
         // Already running: a further idle check is a no-op.
         assert!(!st.auto_resume_if_idle());
+    }
+
+    #[test]
+    fn manual_hold_and_manual_policy_prevent_auto_resume() {
+        let _guard = crate::control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::control::reset_for_tests();
+
+        let st = TakeoverState::new();
+        st.idle_auto_resume_ms.store(0, Ordering::Relaxed);
+        st.hand_to_human();
+        assert_eq!(st.owner(), ControlOwner::Human);
+        assert!(st.is_manual_hold());
+        assert!(
+            !st.auto_resume_if_idle(),
+            "explicit manual hold must never auto-resume"
+        );
+
+        assert_eq!(st.toggle_control_owner(), ControlOwner::Agent);
+        assert_eq!(st.owner(), ControlOwner::Agent);
+        assert!(!st.is_manual_hold());
+
+        // Under ManualSwitch policy, physical input also locks manual_hold.
+        let tmp = std::env::temp_dir().join("cua-hub-test-takeover-prefs.json");
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        crate::control::update_prefs(|p| p.policy = ControlPolicy::ManualSwitch, false);
+        st.note_human_input(now_ms());
+        assert!(st.is_manual_hold());
+        assert!(!st.auto_resume_if_idle());
+
+        st.hand_to_agent();
+        assert_eq!(st.owner(), ControlOwner::Agent);
+        crate::control::reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

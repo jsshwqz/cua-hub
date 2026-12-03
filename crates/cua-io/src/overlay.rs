@@ -38,9 +38,10 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, MoveToEx,
-        RoundRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_NORMAL,
-        HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT, DT_NOPREFIX,
+        DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+        FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+        TRANSPARENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
@@ -54,16 +55,36 @@ mod imp {
         WS_POPUP,
     };
 
-    pub const BAR_WIDTH: i32 = 380;
-    pub const BAR_HEIGHT: i32 = 46;
+    pub const BAR_WIDTH: i32 = 528;
+    pub const BAR_HEIGHT: i32 = 50;
+
+    /// The `[AI 控]` / `[人工控]` control-lease switch rect, in client coordinates.
+    pub fn control_rect() -> RECT {
+        RECT {
+            left: BAR_WIDTH - 208,
+            top: 8,
+            right: BAR_WIDTH - 138,
+            bottom: 42,
+        }
+    }
+
+    /// The `[教学]` / `[极速]` smooth-cursor & visual-halo toggle rect, in client coordinates.
+    pub fn teach_rect() -> RECT {
+        RECT {
+            left: BAR_WIDTH - 132,
+            top: 8,
+            right: BAR_WIDTH - 82,
+            bottom: 42,
+        }
+    }
 
     /// The ⏻ (supervision on/off) button rect, in client coordinates.
     pub fn power_rect() -> RECT {
         RECT {
-            left: BAR_WIDTH - 78,
-            top: 7,
+            left: BAR_WIDTH - 76,
+            top: 8,
             right: BAR_WIDTH - 44,
-            bottom: 39,
+            bottom: 42,
         }
     }
 
@@ -71,9 +92,9 @@ mod imp {
     pub fn close_rect() -> RECT {
         RECT {
             left: BAR_WIDTH - 40,
-            top: 7,
+            top: 8,
             right: BAR_WIDTH - 8,
-            bottom: 39,
+            bottom: 42,
         }
     }
 
@@ -84,6 +105,8 @@ mod imp {
     /// Which interactive zone a client point falls into. Pure, testable.
     #[derive(Clone, Copy, PartialEq, Debug)]
     pub enum Zone {
+        ControlToggle,
+        TeachToggle,
         Power,
         Close,
         /// Blank area: drag handle (OS caption semantics).
@@ -91,7 +114,11 @@ mod imp {
     }
 
     pub fn zone_at(x: i32, y: i32) -> Zone {
-        if rect_contains(&power_rect(), x, y) {
+        if rect_contains(&control_rect(), x, y) {
+            Zone::ControlToggle
+        } else if rect_contains(&teach_rect(), x, y) {
+            Zone::TeachToggle
+        } else if rect_contains(&power_rect(), x, y) {
             Zone::Power
         } else if rect_contains(&close_rect(), x, y) {
             Zone::Close
@@ -183,6 +210,8 @@ mod imp {
         Begin { task: String, max_steps: usize },
         /// Task over: show the standby face (the bar outlives the task).
         Idle(String),
+        /// Trigger immediate repaint after owner/mode switch.
+        Refresh,
     }
 
     pub struct WindowsBar {
@@ -203,7 +232,7 @@ mod imp {
             let alive_clone = alive.clone();
 
             let initial_status = if task.is_empty() {
-                "监督待机中".to_string()
+                "待机就绪 · Ctrl+Alt+M 切权".to_string()
             } else {
                 task.chars().take(28).collect::<String>()
             };
@@ -260,6 +289,12 @@ mod imp {
                 let _ = self
                     .tx
                     .send(Command::Idle(summary.chars().take(35).collect()));
+            }
+        }
+
+        pub fn refresh(&self) {
+            if self.alive.load(Ordering::Relaxed) {
+                let _ = self.tx.send(Command::Refresh);
             }
         }
     }
@@ -431,6 +466,13 @@ mod imp {
                                 false,
                             );
                         }
+                        Command::Refresh => {
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(hwnd),
+                                None,
+                                false,
+                            );
+                        }
                     }
                 }
 
@@ -487,6 +529,16 @@ mod imp {
                 let mut pt = point_from_lparam(lparam);
                 screen_to_client(hwnd, &mut pt);
                 match zone_at(pt.x, pt.y) {
+                    Zone::ControlToggle => {
+                        let _ = crate::supervise::toggle_control_owner();
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                    }
+                    Zone::TeachToggle => {
+                        let _ = crate::supervise::toggle_teach_mode();
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                    }
                     Zone::Power => crate::supervise::turn_off(),
                     Zone::Close => crate::supervise::request_quit(),
                     Zone::Drag => {}
@@ -524,24 +576,39 @@ mod imp {
             WM_PAINT => {
                 if !ptr.is_null() {
                     let arc = &*ptr;
-                    let (step, max_steps, status, breath, mode, idle) = if let Ok(s) = arc.lock() {
-                        let mode = RunMode::from_status(s.takeover.status());
-                        (
-                            s.step,
-                            s.max_steps,
-                            s.status.clone(),
-                            s.breath,
-                            mode,
-                            s.idle,
-                        )
-                    } else {
-                        (0, 0, String::new(), 0, RunMode::Running, false)
-                    };
+                    let (step, max_steps, status, breath, mode, idle, manual_hold) =
+                        if let Ok(s) = arc.lock() {
+                            let mode = RunMode::from_status(s.takeover.status());
+                            (
+                                s.step,
+                                s.max_steps,
+                                s.status.clone(),
+                                s.breath,
+                                mode,
+                                s.idle,
+                                s.takeover.is_manual_hold(),
+                            )
+                        } else {
+                            (0, 0, String::new(), 0, RunMode::Running, false, false)
+                        };
 
+                    let prefs = crate::control::current_prefs();
+                    let teach_on = prefs.motion == crate::control::PointerMotion::Smooth
+                        && prefs.visual_cursor;
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
                     if !hdc.0.is_null() {
-                        draw_bar(hdc, step, max_steps, &status, breath, mode, idle);
+                        draw_bar(
+                            hdc,
+                            step,
+                            max_steps,
+                            &status,
+                            breath,
+                            mode,
+                            idle,
+                            manual_hold,
+                            teach_on,
+                        );
                         let _ = EndPaint(hwnd, &ps);
                     }
                 }
@@ -563,6 +630,7 @@ mod imp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_bar(
         hdc: HDC,
         step: usize,
@@ -571,6 +639,8 @@ mod imp {
         breath: u8,
         mode: RunMode,
         idle: bool,
+        manual_hold: bool,
+        teach_on: bool,
     ) {
         // Double-buffering in memory DC to guarantee flicker-free rendering
         let mem_dc = CreateCompatibleDC(Some(hdc));
@@ -619,7 +689,7 @@ mod imp {
         let old_b = SelectObject(mem_dc, HGDIOBJ(dot_brush.0));
         let old_p = SelectObject(mem_dc, HGDIOBJ(null_pen.0));
 
-        let _ = windows::Win32::Graphics::Gdi::Ellipse(mem_dc, 16, 17, 28, 29);
+        let _ = windows::Win32::Graphics::Gdi::Ellipse(mem_dc, 16, 18, 28, 30);
 
         SelectObject(mem_dc, old_b);
         SelectObject(mem_dc, old_p);
@@ -633,19 +703,29 @@ mod imp {
         SelectObject(mem_dc, HGDIOBJ(font_title.0));
         SetTextColor(mem_dc, COLORREF(0x00FFFFFF)); // White
 
-        let title_text: Vec<u16> = match (idle, mode) {
-            (true, _) => "CUA-HUB 监督待机".to_string(),
-            (false, RunMode::Running) => format!("CUA-HUB 监督中 · Step {}/{}", step, max_steps),
-            (false, RunMode::Paused) => format!("CUA-HUB 人工接管 · Step {}/{}", step, max_steps),
-            (false, RunMode::Stopped) => "CUA-HUB 已停止".to_string(),
+        let title_text: Vec<u16> = match mode {
+            RunMode::Paused if manual_hold => "CUA-HUB 人工操控 · AI 已锁定".to_string(),
+            RunMode::Paused => {
+                if max_steps > 0 {
+                    format!("CUA-HUB 人工接管 · Step {step}/{max_steps}")
+                } else {
+                    "CUA-HUB 人工接管中".to_string()
+                }
+            }
+            RunMode::Stopped => "CUA-HUB 已停止".to_string(),
+            RunMode::Running if idle => "CUA-HUB 待机 · AI 就绪".to_string(),
+            RunMode::Running if max_steps > 0 => {
+                format!("CUA-HUB AI 操控中 · Step {step}/{max_steps}")
+            }
+            RunMode::Running => "CUA-HUB AI 操控中".to_string(),
         }
         .encode_utf16()
         .collect();
         let mut title_rect = RECT {
             left: 38,
-            top: 7,
-            right: power_rect().left - 8,
-            bottom: 23,
+            top: 8,
+            right: control_rect().left - 8,
+            bottom: 24,
         };
         DrawTextW(
             mem_dc,
@@ -659,23 +739,25 @@ mod imp {
         SetTextColor(mem_dc, mode.accent());
 
         let status_str = match mode {
+            RunMode::Paused if manual_hold => "点右侧 [人工控] 或 Ctrl+Alt+M 交还 AI · 不抢鼠标",
+            RunMode::Paused => "松手后自动恢复，或点 [人工控] / Ctrl+Alt+M 切换",
+            RunMode::Stopped => mode.status_text(),
             RunMode::Running => {
                 if idle {
-                    "Ctrl+Alt+O 显隐 · 拖动空白移动 · ⏻ 关闭 · ✕ 结束"
+                    "Ctrl+Alt+M 切权 · Ctrl+Alt+T 教学 · 拖动移动"
                 } else if status.is_empty() {
-                    "正在规划下一步..."
+                    "AI 正在执行桌面操作..."
                 } else {
                     status
                 }
             }
-            _ => mode.status_text(),
         };
         let mut sub_text: Vec<u16> = status_str.encode_utf16().collect();
         let mut sub_rect = RECT {
             left: 38,
-            top: 24,
-            right: power_rect().left - 8,
-            bottom: 39,
+            top: 26,
+            right: control_rect().left - 8,
+            bottom: 42,
         };
         DrawTextW(
             mem_dc,
@@ -684,7 +766,58 @@ mod imp {
             DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER,
         );
 
-        // 5. Buttons: subtle raised squares with white vector icons.
+        // 5. Interactive buttons: Control lease switch, Teach toggle, Power, Close.
+        let font_btn = create_gdi_font(11, FW_BOLD);
+        SelectObject(mem_dc, HGDIOBJ(font_btn.0));
+
+        let (ctrl_bg, ctrl_border, ctrl_fg, ctrl_label) = if mode == RunMode::Running {
+            (
+                COLORREF(0x00243022),
+                COLORREF(0x0096DC00),
+                COLORREF(0x00B8FF80),
+                "AI 控",
+            )
+        } else {
+            (
+                COLORREF(0x0010283A),
+                COLORREF(0x0000B0FF),
+                COLORREF(0x0040D0FF),
+                "人工控",
+            )
+        };
+        draw_pill_button(
+            mem_dc,
+            control_rect(),
+            ctrl_bg,
+            ctrl_border,
+            ctrl_fg,
+            ctrl_label,
+        );
+
+        let (teach_bg, teach_border, teach_fg, teach_label) = if teach_on {
+            (
+                COLORREF(0x002E2A1A),
+                COLORREF(0x00E0C800),
+                COLORREF(0x00FFF080),
+                "教学",
+            )
+        } else {
+            (
+                COLORREF(0x002A2624),
+                COLORREF(0x00606870),
+                COLORREF(0x00A0A8B0),
+                "极速",
+            )
+        };
+        draw_pill_button(
+            mem_dc,
+            teach_rect(),
+            teach_bg,
+            teach_border,
+            teach_fg,
+            teach_label,
+        );
+
         draw_button_chrome(mem_dc, power_rect());
         draw_power_icon(mem_dc, power_rect());
         draw_button_chrome(mem_dc, close_rect());
@@ -705,10 +838,39 @@ mod imp {
 
         let _ = DeleteObject(HGDIOBJ(font_title.0));
         let _ = DeleteObject(HGDIOBJ(font_sub.0));
+        let _ = DeleteObject(HGDIOBJ(font_btn.0));
 
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
         let _ = DeleteDC(mem_dc);
+    }
+
+    unsafe fn draw_pill_button(
+        hdc: HDC,
+        mut rect: RECT,
+        bg: COLORREF,
+        border: COLORREF,
+        fg: COLORREF,
+        label: &str,
+    ) {
+        let body = CreateSolidBrush(bg);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_brush = SelectObject(hdc, HGDIOBJ(body.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 10, 10);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(body.0));
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+
+        SetTextColor(hdc, fg);
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut text,
+            &mut rect,
+            DT_CENTER | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER,
+        );
     }
 
     /// Raised button chrome: lighter body + grey border so both icons read
@@ -803,13 +965,14 @@ mod imp {
 #[cfg(all(test, windows))]
 mod tests {
     use super::imp::{
-        close_rect, point_from_lparam, power_rect, rect_contains, zone_at, Zone, BAR_HEIGHT,
-        BAR_WIDTH,
+        close_rect, control_rect, point_from_lparam, power_rect, rect_contains, teach_rect,
+        zone_at, Zone, BAR_HEIGHT, BAR_WIDTH,
     };
 
     #[test]
     fn buttons_live_inside_the_bar() {
-        for r in [power_rect(), close_rect()] {
+        let rects = [control_rect(), teach_rect(), power_rect(), close_rect()];
+        for r in rects {
             assert!(r.left >= 0 && r.right <= BAR_WIDTH, "button x within bar");
             assert!(r.top >= 0 && r.bottom <= BAR_HEIGHT, "button y within bar");
             assert!(
@@ -817,25 +980,30 @@ mod tests {
                 "button rect non-empty"
             );
         }
-        // The two buttons must not overlap.
-        let p = power_rect();
-        let c = close_rect();
-        assert!(
-            p.right <= c.left,
-            "power and close buttons must not overlap"
-        );
+        // Adjacent buttons must be strictly ordered and non-overlapping.
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0].right <= pair[1].left,
+                "adjacent buttons must not overlap"
+            );
+        }
     }
 
     #[test]
     fn zone_hit_testing_routes_clicks() {
+        let ctrl = control_rect();
+        let teach = teach_rect();
         let p = power_rect();
         let c = close_rect();
+        assert_eq!(zone_at(ctrl.left + 2, ctrl.top + 2), Zone::ControlToggle);
+        assert_eq!(zone_at(teach.left + 2, teach.top + 2), Zone::TeachToggle);
         assert_eq!(zone_at(p.left + 2, p.top + 2), Zone::Power);
         assert_eq!(zone_at(c.left + 2, c.top + 2), Zone::Close);
         // Everything else is the drag handle.
         assert_eq!(zone_at(20, 20), Zone::Drag);
         assert_eq!(zone_at(200, 23), Zone::Drag);
         // Boundary: right-exclusive.
+        assert_eq!(zone_at(ctrl.right, ctrl.top + 2), Zone::Drag);
         assert_eq!(zone_at(p.right, p.top + 2), Zone::Drag);
     }
 

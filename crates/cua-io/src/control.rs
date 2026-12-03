@@ -1,0 +1,513 @@
+//! Human/AI control lease preferences and smooth teach-mode pointer trajectory planning.
+//!
+//! Centralises two user-facing interaction controls:
+//! 1. **Control policy & ownership**: whether the AI auto-resumes after human
+//!    idle (`auto_yield`), locks to the human until explicitly switched back
+//!    (`manual`), or runs unobstructed in background (`unrestricted`).
+//! 2. **Teach-mode pointer motion**: smooth eased interpolation between screen
+//!    points (with linear interpolation for drags) vs instant jumps.
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+/// How desktop keyboard/mouse control is arbitrated between human and agent.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ControlPolicy {
+    /// Human input pauses the agent; the human stays in control until manually
+    /// switched back (`Ctrl+Alt+M`, control bar `[人工控]`/`[AI 控]`, or `pointer_control`).
+    #[serde(rename = "manual")]
+    ManualSwitch,
+    /// Human input pauses the agent, and the agent resumes automatically after
+    /// `auto_resume_ms` of human inactivity (unless manually locked).
+    #[default]
+    #[serde(rename = "auto_yield")]
+    AutoYield,
+    /// Background automation: supervision bar, hooks and control gate stand down.
+    #[serde(rename = "unrestricted")]
+    Unrestricted,
+}
+
+impl ControlPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualSwitch => "manual",
+            Self::AutoYield => "auto_yield",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+}
+
+/// Who currently holds the desktop keyboard/mouse lease.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlOwner {
+    #[serde(rename = "agent")]
+    Agent,
+    #[serde(rename = "human")]
+    Human,
+}
+
+impl ControlOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Human => "human",
+        }
+    }
+}
+
+/// Pointer movement style when the agent executes mouse actions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PointerMotion {
+    /// Smooth eased cursor glide so the user can follow and learn every step.
+    #[default]
+    #[serde(rename = "smooth")]
+    Smooth,
+    /// Direct teleportation to target coordinates with no glide delay.
+    #[serde(rename = "instant")]
+    Instant,
+}
+
+impl PointerMotion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Instant => "instant",
+        }
+    }
+}
+
+/// Visual pulse style triggered on the capture-immune cursor halo overlay.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RippleKind {
+    LeftClick,
+    DoubleClick,
+    RightClick,
+    MiddleClick,
+    Drag,
+    Scroll,
+}
+
+/// Persistent + env-overridable preferences for control lease and visual pointer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlPreferences {
+    pub policy: ControlPolicy,
+    pub motion: PointerMotion,
+    pub visual_cursor: bool,
+    pub auto_resume_ms: u64,
+    pub glide_min_ms: u64,
+    pub glide_max_ms: u64,
+    pub click_dwell_ms: u64,
+    pub auto_release_after_action: bool,
+}
+
+impl Default for ControlPreferences {
+    fn default() -> Self {
+        Self {
+            policy: ControlPolicy::AutoYield,
+            motion: PointerMotion::Smooth,
+            visual_cursor: true,
+            auto_resume_ms: 2500,
+            glide_min_ms: 140,
+            glide_max_ms: 380,
+            click_dwell_ms: 55,
+            auto_release_after_action: false,
+        }
+    }
+}
+
+/// A planned sequence of intermediate cursor coordinates and inter-step dwell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerPath {
+    pub points: Vec<(i32, i32)>,
+    pub step_delay_ms: u64,
+}
+
+static PREFS_STORE: OnceLock<Mutex<Option<ControlPreferences>>> = OnceLock::new();
+
+fn prefs_mutex() -> &'static Mutex<Option<ControlPreferences>> {
+    PREFS_STORE.get_or_init(|| Mutex::new(None))
+}
+
+/// Path where user control preferences are persisted across restarts.
+pub fn prefs_path() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CUA_HUB_PREFS_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::var("APPDATA").ok().map(|base| {
+            PathBuf::from(base)
+                .join("cua-hub")
+                .join("control_prefs.json")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("cua-hub")
+                        .join("control_prefs.json"),
+                );
+            }
+        }
+        std::env::var("HOME").ok().map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("cua-hub")
+                .join("control_prefs.json")
+        })
+    }
+}
+
+pub fn parse_policy(raw: &str) -> Option<ControlPolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" | "manual_switch" | "manual-switch" => Some(ControlPolicy::ManualSwitch),
+        "auto" | "auto_yield" | "auto-yield" | "yield" => Some(ControlPolicy::AutoYield),
+        "unrestricted" | "background" | "none" | "off" => Some(ControlPolicy::Unrestricted),
+        _ => None,
+    }
+}
+
+pub fn parse_motion(raw: &str) -> Option<PointerMotion> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smooth" | "teach" | "visible" | "glide" => Some(PointerMotion::Smooth),
+        "instant" | "fast" | "direct" | "jump" => Some(PointerMotion::Instant),
+        _ => None,
+    }
+}
+
+pub fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply standard `CUA_HUB_*` environment overrides onto `prefs`.
+pub fn apply_env_overrides(
+    prefs: &mut ControlPreferences,
+    env_fn: impl Fn(&str) -> Option<String>,
+) {
+    if let Some(raw) = env_fn("CUA_HUB_CONTROL_POLICY") {
+        if let Some(policy) = parse_policy(&raw) {
+            prefs.policy = policy;
+        }
+    }
+    if let Some(raw) = env_fn("CUA_HUB_POINTER_MOTION") {
+        if let Some(motion) = parse_motion(&raw) {
+            prefs.motion = motion;
+        }
+    }
+    if let Some(raw) = env_fn("CUA_HUB_VISUAL_CURSOR") {
+        if let Some(v) = parse_bool_flag(&raw) {
+            prefs.visual_cursor = v;
+        }
+    }
+    if let Some(raw) = env_fn("CUA_HUB_AUTO_RESUME_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            prefs.auto_resume_ms = ms.clamp(200, 60_000);
+        }
+    }
+    if let Some(raw) = env_fn("CUA_HUB_AUTO_RELEASE") {
+        if let Some(v) = parse_bool_flag(&raw) {
+            prefs.auto_release_after_action = v;
+        }
+    }
+}
+
+fn load_persisted_prefs() -> ControlPreferences {
+    let mut prefs = prefs_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<ControlPreferences>(&raw).ok())
+        .unwrap_or_default();
+    prefs.auto_resume_ms = prefs.auto_resume_ms.clamp(200, 60_000);
+    prefs
+}
+
+fn save_persisted_prefs(prefs: &ControlPreferences) {
+    let Some(path) = prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Returns effective preferences (persisted or updated in-memory + live env overrides).
+pub fn current_prefs() -> ControlPreferences {
+    let mut base = {
+        let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        guard.get_or_insert_with(load_persisted_prefs).clone()
+    };
+    apply_env_overrides(&mut base, |k| std::env::var(k).ok());
+    base
+}
+
+/// Mutate process-wide preferences and optionally persist to disk.
+pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> ControlPreferences {
+    let updated = {
+        let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = guard.get_or_insert_with(load_persisted_prefs);
+        f(slot);
+        slot.auto_resume_ms = slot.auto_resume_ms.clamp(200, 60_000);
+        slot.clone()
+    };
+    if persist {
+        save_persisted_prefs(&updated);
+    }
+    let mut effective = updated;
+    apply_env_overrides(&mut effective, |k| std::env::var(k).ok());
+    effective
+}
+
+pub fn current_policy() -> ControlPolicy {
+    current_prefs().policy
+}
+
+pub fn current_motion() -> PointerMotion {
+    current_prefs().motion
+}
+
+pub fn visual_cursor_enabled() -> bool {
+    current_prefs().visual_cursor
+}
+
+/// Toggle visible teach mode (`Smooth + visual_cursor` <-> `Instant + hidden`) and persist.
+pub fn toggle_teach_mode() -> ControlPreferences {
+    update_prefs(
+        |prefs| {
+            let currently_teach = prefs.motion == PointerMotion::Smooth && prefs.visual_cursor;
+            if currently_teach {
+                prefs.motion = PointerMotion::Instant;
+                prefs.visual_cursor = false;
+            } else {
+                prefs.motion = PointerMotion::Smooth;
+                prefs.visual_cursor = true;
+            }
+        },
+        true,
+    )
+}
+
+#[cfg(test)]
+pub fn reset_for_tests() {
+    let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some(ControlPreferences::default());
+}
+
+/// Plan a smooth cubic ease-out trajectory with a subtle perpendicular arc.
+pub fn plan_pointer_path(
+    from: (i32, i32),
+    to: (i32, i32),
+    min_ms: u64,
+    max_ms: u64,
+) -> PointerPath {
+    let dx = (to.0 - from.0) as f64;
+    let dy = (to.1 - from.1) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 3.0 {
+        return PointerPath {
+            points: vec![to],
+            step_delay_ms: 0,
+        };
+    }
+
+    let safe_max = max_ms.max(min_ms);
+    let duration_ms = (min_ms + (dist / 4.5).round() as u64).clamp(min_ms, safe_max);
+    let steps = ((duration_ms / 12) as usize).clamp(6, 42);
+    let step_delay_ms = (duration_ms / steps as u64).max(4);
+
+    let perp_x = -dy / dist;
+    let perp_y = dx / dist;
+    let bow_amp = (dist * 0.05).clamp(0.0, 24.0);
+
+    let mut points = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        if i == steps {
+            points.push(to);
+            break;
+        }
+        let t = i as f64 / steps as f64;
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let arc = bow_amp * 4.0 * ease * (1.0 - ease);
+        let px = (from.0 as f64 + dx * ease + perp_x * arc).round() as i32;
+        let py = (from.1 as f64 + dy * ease + perp_y * arc).round() as i32;
+        points.push((px, py));
+    }
+
+    PointerPath {
+        points,
+        step_delay_ms,
+    }
+}
+
+/// Plan a straight-line trajectory for drag operations so sliders/selections stay on track.
+pub fn plan_linear_drag_path(
+    from: (i32, i32),
+    to: (i32, i32),
+    min_ms: u64,
+    max_ms: u64,
+) -> PointerPath {
+    let dx = (to.0 - from.0) as f64;
+    let dy = (to.1 - from.1) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 3.0 {
+        return PointerPath {
+            points: vec![to],
+            step_delay_ms: 0,
+        };
+    }
+
+    let safe_max = max_ms.max(min_ms);
+    let duration_ms = (min_ms + (dist / 4.5).round() as u64).clamp(min_ms, safe_max);
+    let steps = ((duration_ms / 12) as usize).clamp(6, 42);
+    let step_delay_ms = (duration_ms / steps as u64).max(4);
+
+    let mut points = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        if i == steps {
+            points.push(to);
+            break;
+        }
+        let t = i as f64 / steps as f64;
+        let px = (from.0 as f64 + dx * t).round() as i32;
+        let py = (from.1 as f64 + dy * t).round() as i32;
+        points.push((px, py));
+    }
+
+    PointerPath {
+        points,
+        step_delay_ms,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    pub(crate) static TEST_CONTROL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn parses_policy_motion_and_bool_variants() {
+        assert_eq!(parse_policy("manual"), Some(ControlPolicy::ManualSwitch));
+        assert_eq!(
+            parse_policy("manual_switch"),
+            Some(ControlPolicy::ManualSwitch)
+        );
+        assert_eq!(parse_policy("auto_yield"), Some(ControlPolicy::AutoYield));
+        assert_eq!(parse_policy("auto"), Some(ControlPolicy::AutoYield));
+        assert_eq!(
+            parse_policy("unrestricted"),
+            Some(ControlPolicy::Unrestricted)
+        );
+        assert_eq!(
+            parse_policy("background"),
+            Some(ControlPolicy::Unrestricted)
+        );
+        assert_eq!(parse_policy("unknown"), None);
+
+        assert_eq!(parse_motion("smooth"), Some(PointerMotion::Smooth));
+        assert_eq!(parse_motion("teach"), Some(PointerMotion::Smooth));
+        assert_eq!(parse_motion("instant"), Some(PointerMotion::Instant));
+        assert_eq!(parse_motion("fast"), Some(PointerMotion::Instant));
+        assert_eq!(parse_motion("weird"), None);
+
+        assert_eq!(parse_bool_flag("true"), Some(true));
+        assert_eq!(parse_bool_flag("1"), Some(true));
+        assert_eq!(parse_bool_flag("OFF"), Some(false));
+        assert_eq!(parse_bool_flag("0"), Some(false));
+        assert_eq!(parse_bool_flag("maybe"), None);
+    }
+
+    #[test]
+    fn env_overrides_and_json_roundtrip_work() {
+        let mut prefs = ControlPreferences::default();
+        let json = serde_json::to_string(&prefs).expect("serialize prefs");
+        let parsed: ControlPreferences = serde_json::from_str(&json).expect("deserialize prefs");
+        assert_eq!(parsed, prefs);
+
+        let mut env = HashMap::new();
+        env.insert("CUA_HUB_CONTROL_POLICY", "manual".to_string());
+        env.insert("CUA_HUB_POINTER_MOTION", "instant".to_string());
+        env.insert("CUA_HUB_VISUAL_CURSOR", "0".to_string());
+        env.insert("CUA_HUB_AUTO_RESUME_MS", "999999".to_string());
+        env.insert("CUA_HUB_AUTO_RELEASE", "true".to_string());
+
+        apply_env_overrides(&mut prefs, |k| env.get(k).cloned());
+        assert_eq!(prefs.policy, ControlPolicy::ManualSwitch);
+        assert_eq!(prefs.motion, PointerMotion::Instant);
+        assert!(!prefs.visual_cursor);
+        assert_eq!(prefs.auto_resume_ms, 60_000);
+        assert!(prefs.auto_release_after_action);
+    }
+
+    #[test]
+    fn pointer_path_short_circuits_and_converges_cleanly() {
+        let short = plan_pointer_path((100, 100), (101, 101), 140, 380);
+        assert_eq!(short.points, vec![(101, 101)]);
+        assert_eq!(short.step_delay_ms, 0);
+
+        let long = plan_pointer_path((50, 80), (950, 680), 140, 380);
+        assert!((6..=42).contains(&long.points.len()));
+        assert!(long.step_delay_ms >= 4);
+        assert_eq!(long.points.last().copied(), Some((950, 680)));
+
+        // Eased trajectory monotonically reduces remaining Euclidean distance to target.
+        let mut prev_dist = f64::MAX;
+        for (px, py) in &long.points {
+            let rem = (((950 - *px) as f64).powi(2) + ((680 - *py) as f64).powi(2)).sqrt();
+            assert!(
+                rem <= prev_dist + 2.0,
+                "remaining distance should converge smoothly: prev={prev_dist} cur={rem}"
+            );
+            prev_dist = rem;
+        }
+    }
+
+    #[test]
+    fn linear_drag_path_stays_collinear_and_hits_exact_target() {
+        let path = plan_linear_drag_path((100, 200), (500, 200), 140, 380);
+        assert!(path.points.len() >= 6);
+        assert_eq!(path.points.last().copied(), Some((500, 200)));
+        for (x, y) in &path.points {
+            assert_eq!(*y, 200, "horizontal drag must stay collinear");
+            assert!((100..=500).contains(x));
+        }
+    }
+
+    #[test]
+    fn toggle_teach_mode_round_trips_with_isolated_prefs_path() {
+        let _guard = TEST_CONTROL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join("cua-hub-test-control-prefs.json");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        reset_for_tests();
+
+        let p1 = toggle_teach_mode();
+        assert_eq!(p1.motion, PointerMotion::Instant);
+        assert!(!p1.visual_cursor);
+
+        let p2 = toggle_teach_mode();
+        assert_eq!(p2.motion, PointerMotion::Smooth);
+        assert!(p2.visual_cursor);
+
+        reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

@@ -17,11 +17,14 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use cua_core::{Error, Result};
+
+use crate::control::{self, ControlOwner, ControlPolicy, ControlPreferences, RippleKind};
 use crate::takeover::TakeoverState;
 
-/// Everything the runner, the bar window and the hook thread share.
+/// Everything the runner, the bar window, the cursor halo, and the hook thread share.
 pub struct Supervision {
     /// Takeover state machine (`RUNNING`/`PAUSED`/`STOPPED`).
     pub state: Arc<TakeoverState>,
@@ -35,9 +38,33 @@ pub struct Supervision {
     pub action: Arc<AtomicBool>,
     #[cfg(windows)]
     bar: Option<crate::overlay::WindowsBar>,
+    #[cfg(windows)]
+    cursor: Option<crate::cursor_overlay::WindowsCursorOverlay>,
 }
 
 static HUB: Mutex<Option<Arc<Supervision>>> = Mutex::new(None);
+static GLOBAL_STATE: OnceLock<Arc<TakeoverState>> = OnceLock::new();
+static EXPLICITLY_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Single process-wide takeover state machine shared across Windows hooks,
+/// control bar, MCP `pointer_control`, and `input::apply` gate checks.
+pub fn global_state() -> &'static Arc<TakeoverState> {
+    GLOBAL_STATE.get_or_init(|| {
+        let st = Arc::new(TakeoverState::new());
+        st.set_idle_auto_resume_ms(control::current_prefs().auto_resume_ms);
+        st
+    })
+}
+
+pub fn set_explicitly_disabled(disabled: bool) {
+    EXPLICITLY_DISABLED.store(disabled, Ordering::Relaxed);
+    if disabled {
+        hide_cursor_overlay();
+        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+            sup.disable();
+        }
+    }
+}
 
 /// Returns the process-wide supervision hub, creating it on first call.
 ///
@@ -54,7 +81,11 @@ pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervi
         }
     }
 
-    if !enabled || !supervise_env_enabled() {
+    if !enabled
+        || EXPLICITLY_DISABLED.load(Ordering::Relaxed)
+        || !supervise_env_enabled()
+        || control::current_policy() == ControlPolicy::Unrestricted
+    {
         return None;
     }
 
@@ -69,6 +100,34 @@ pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervi
     #[cfg(not(windows))]
     {
         let _ = (task, max_steps);
+        None
+    }
+}
+
+/// Lazily mounts the standby bar & AI cursor halo before direct desktop input
+/// actions so MCP / CLI callers get the exact same interactive controls.
+pub fn ensure_for_input() -> Option<Arc<Supervision>> {
+    if let Ok(hub) = HUB.lock() {
+        if let Some(existing) = hub.as_ref() {
+            return Some(existing.clone());
+        }
+    }
+    if EXPLICITLY_DISABLED.load(Ordering::Relaxed)
+        || !supervise_env_enabled()
+        || control::current_policy() == ControlPolicy::Unrestricted
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let sup = create("", 0);
+        if let Ok(mut hub) = HUB.lock() {
+            *hub = Some(sup.clone());
+        }
+        Some(sup)
+    }
+    #[cfg(not(windows))]
+    {
         None
     }
 }
@@ -88,13 +147,207 @@ pub fn toggle_supervision() {
 }
 
 /// Whether takeover hooks should act on genuine human input. Hooks call this
-/// so the ⏻ button can turn supervision into pure background mid-run.
+/// so the ⏻ button (or `Unrestricted` policy) stands down cleanly.
 pub fn supervision_enabled() -> bool {
+    if control::current_policy() == ControlPolicy::Unrestricted {
+        return false;
+    }
     HUB.lock()
         .ok()
         .and_then(|hub| hub.clone())
         .map(|sup| sup.enabled.load(Ordering::Relaxed))
         .unwrap_or(false)
+}
+
+pub fn current_owner() -> ControlOwner {
+    global_state().owner()
+}
+
+pub fn is_manual_hold() -> bool {
+    global_state().is_manual_hold()
+}
+
+pub fn set_owner(owner: ControlOwner) -> ControlOwner {
+    let state = global_state();
+    match owner {
+        ControlOwner::Human => {
+            state.hand_to_human();
+            hide_cursor_overlay();
+        }
+        ControlOwner::Agent => state.hand_to_agent(),
+    }
+    refresh_bar();
+    state.owner()
+}
+
+pub fn toggle_control_owner() -> ControlOwner {
+    let owner = global_state().toggle_control_owner();
+    if owner == ControlOwner::Human {
+        hide_cursor_overlay();
+    }
+    refresh_bar();
+    owner
+}
+
+pub fn toggle_teach_mode() -> ControlPreferences {
+    let prefs = control::toggle_teach_mode();
+    if !(prefs.motion == control::PointerMotion::Smooth && prefs.visual_cursor) {
+        hide_cursor_overlay();
+    }
+    refresh_bar();
+    prefs
+}
+
+pub fn sync_policy_settings() {
+    let prefs = control::current_prefs();
+    global_state().set_idle_auto_resume_ms(prefs.auto_resume_ms);
+    if prefs.policy == ControlPolicy::Unrestricted {
+        hide_cursor_overlay();
+        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+            sup.disable();
+        }
+    } else if prefs.policy == ControlPolicy::ManualSwitch && global_state().is_paused() {
+        global_state().hand_to_human();
+    }
+    refresh_bar();
+}
+
+pub fn set_bar_visible(show: bool) {
+    if show {
+        EXPLICITLY_DISABLED.store(false, Ordering::Relaxed);
+        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+            sup.enable();
+        } else {
+            #[cfg(windows)]
+            {
+                let sup = create("", 0);
+                if let Ok(mut hub) = HUB.lock() {
+                    *hub = Some(sup);
+                }
+            }
+        }
+    } else if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        sup.disable();
+    } else {
+        hide_cursor_overlay();
+    }
+    refresh_bar();
+}
+
+pub fn is_bar_visible() -> bool {
+    HUB.lock()
+        .ok()
+        .and_then(|hub| hub.clone())
+        .map(|sup| sup.visible.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+pub fn is_hub_active() -> bool {
+    HUB.lock().ok().and_then(|hub| hub.clone()).is_some()
+}
+
+/// Gate checked before agent input injection to guarantee AI and human never fight over input.
+pub fn check_agent_control() -> Result<()> {
+    if control::current_policy() == ControlPolicy::Unrestricted {
+        return Ok(());
+    }
+    let state = global_state();
+    if state.is_stopped() {
+        return Err(Error::Input(
+            "control_stopped_by_human: supervision was stopped by human takeover; reset task or call pointer_control(action=\"acquire\")".into(),
+        ));
+    }
+    if state.is_paused() {
+        return Err(Error::Input(
+            "control_held_by_human: human holds desktop input control; click [人工控]/[AI 控], press Ctrl+Alt+M, or call pointer_control(action=\"acquire\")".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Fast non-blocking check used mid-glide to abort smooth motion immediately on human takeover.
+pub fn is_agent_interrupted() -> bool {
+    if control::current_policy() == ControlPolicy::Unrestricted {
+        return false;
+    }
+    let state = global_state();
+    state.is_paused() || state.is_stopped()
+}
+
+pub fn refresh_bar() {
+    #[cfg(windows)]
+    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(bar) = &sup.bar {
+            bar.refresh();
+        }
+    }
+}
+
+pub fn hide_cursor_overlay() {
+    #[cfg(windows)]
+    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        if let Some(cursor) = &sup.cursor {
+            cursor.hide();
+        }
+    }
+}
+
+pub fn notify_action_start(label: &str, at: Option<(i32, i32)>) {
+    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        sup.set_action_executing(true);
+        #[cfg(windows)]
+        {
+            if let Some(bar) = &sup.bar {
+                if !label.is_empty() {
+                    bar.update(0, 0, label);
+                }
+            }
+            if control::visual_cursor_enabled() {
+                if let Some(cursor) = &sup.cursor {
+                    if let Some((x, y)) = at.or_else(|| crate::input::cursor_position().ok()) {
+                        cursor.show_at(x, y, label);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (label, at);
+    }
+}
+
+pub fn notify_cursor_step(x: i32, y: i32) {
+    #[cfg(windows)]
+    if control::visual_cursor_enabled() {
+        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+            if let Some(cursor) = &sup.cursor {
+                cursor.move_to(x, y);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (x, y);
+}
+
+pub fn notify_click_ripple(x: i32, y: i32, kind: RippleKind, label: &str) {
+    #[cfg(windows)]
+    if control::visual_cursor_enabled() {
+        if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+            if let Some(cursor) = &sup.cursor {
+                cursor.trigger_ripple(x, y, kind, label);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (x, y, kind, label);
+}
+
+pub fn notify_action_end() {
+    if let Some(sup) = HUB.lock().ok().and_then(|h| h.clone()) {
+        sup.set_action_executing(false);
+    }
+    if control::current_prefs().auto_release_after_action {
+        let _ = set_owner(ControlOwner::Human);
+    }
 }
 
 /// The bar's ⏻ button: supervision off (pure background). The bar hides and
@@ -121,13 +374,14 @@ pub fn request_quit() {
 
 #[cfg(windows)]
 fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
-    let state = Arc::new(TakeoverState::new());
+    let state = global_state().clone();
+    state.set_idle_auto_resume_ms(control::current_prefs().auto_resume_ms);
     let enabled = Arc::new(AtomicBool::new(true));
     let visible = Arc::new(AtomicBool::new(true));
     let quit = Arc::new(AtomicBool::new(false));
     let action = Arc::new(AtomicBool::new(false));
     // Hooks first so the very first human keystroke is already observed when
-    // the bar appears; the bar thread then owns the window for the process.
+    // the bar appears; the bar & cursor overlay threads live for the process.
     crate::takeover::spawn_takeover_shared(state.clone());
     let bar = crate::overlay::WindowsBar::start(
         task,
@@ -136,6 +390,7 @@ fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
         visible.clone(),
         action.clone(),
     );
+    let cursor = crate::cursor_overlay::WindowsCursorOverlay::start();
     Arc::new(Supervision {
         state,
         enabled,
@@ -143,6 +398,7 @@ fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
         quit,
         action,
         bar,
+        cursor,
     })
 }
 
@@ -150,6 +406,7 @@ impl Supervision {
     /// Per-task reset: a fresh run always starts visible, enabled and running.
     /// This is what lets the bar outlive tasks — each task reuses the same one.
     pub fn begin_task(&self, task: &str, max_steps: usize) {
+        EXPLICITLY_DISABLED.store(false, Ordering::Relaxed);
         self.quit.store(false, Ordering::Relaxed);
         self.enabled.store(true, Ordering::Relaxed);
         self.visible.store(true, Ordering::Relaxed);
@@ -213,16 +470,21 @@ impl Supervision {
     }
 
     /// ⏻ off: pure background. Hooks stand down, a paused agent resumes, the
-    /// bar hides. `Ctrl+Alt+O` (or the next supervised task) brings it back.
+    /// bar & cursor halo hide. `Ctrl+Alt+O` (or the next supervised task) brings it back.
     pub fn disable(&self) {
         self.enabled.store(false, Ordering::Relaxed);
         self.visible.store(false, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(cursor) = &self.cursor {
+            cursor.hide();
+        }
         // A paused agent must not stay parked just because the bar went away.
         self.state.resume_running();
     }
 
     /// Back on (hotkey fallback / next supervised task).
     pub fn enable(&self) {
+        EXPLICITLY_DISABLED.store(false, Ordering::Relaxed);
         self.enabled.store(true, Ordering::Relaxed);
         self.visible.store(true, Ordering::Relaxed);
     }
@@ -338,5 +600,43 @@ mod tests {
         assert_eq!(clamp_position(100, 100, 380, 46, 1920, 1080), (100, 100));
         // Degenerate tiny screen: never negative.
         assert_eq!(clamp_position(10, 10, 380, 46, 100, 20), (0, 0));
+    }
+
+    #[test]
+    fn control_lease_blocks_agent_when_human_and_respects_unrestricted() {
+        let _guard = control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join("cua-hub-test-supervise-prefs.json");
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        control::reset_for_tests();
+        global_state().reset_running();
+
+        assert!(check_agent_control().is_ok());
+        assert_eq!(set_owner(ControlOwner::Human), ControlOwner::Human);
+        assert!(is_manual_hold());
+        let err = check_agent_control().unwrap_err().to_string();
+        assert!(err.contains("control_held_by_human"), "{err}");
+
+        // Unrestricted policy bypasses the gate even if paused.
+        control::update_prefs(|p| p.policy = ControlPolicy::Unrestricted, false);
+        assert!(check_agent_control().is_ok());
+
+        // Switching back to ManualSwitch re-enforces gate until Agent reacquires.
+        control::update_prefs(|p| p.policy = ControlPolicy::ManualSwitch, false);
+        assert!(check_agent_control().is_err());
+        assert_eq!(set_owner(ControlOwner::Agent), ControlOwner::Agent);
+        assert!(check_agent_control().is_ok());
+
+        // auto_release_after_action hands control to human upon notify_action_end().
+        control::update_prefs(|p| p.auto_release_after_action = true, false);
+        notify_action_end();
+        assert_eq!(current_owner(), ControlOwner::Human);
+        assert!(check_agent_control().is_err());
+
+        global_state().reset_running();
+        control::reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

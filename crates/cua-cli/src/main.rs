@@ -130,6 +130,12 @@ enum Command {
         /// Run in pure background without the supervision control bar.
         #[arg(long)]
         no_supervise: bool,
+        /// Control ownership policy: `manual` (no auto-resume), `auto_yield`, or `unrestricted`.
+        #[arg(long, env = "CUA_HUB_CONTROL_POLICY")]
+        control_policy: Option<String>,
+        /// Pointer movement style: `smooth` (teach glide) or `instant`.
+        #[arg(long, env = "CUA_HUB_POINTER_MOTION")]
+        pointer_motion: Option<String>,
         /// Show the browser window for browser-routed tasks.
         #[arg(long)]
         browser_headed: bool,
@@ -253,9 +259,18 @@ enum Command {
         /// Mount the supervision control bar for the whole server lifetime:
         /// it shows standby between tasks and every supervised task attaches
         /// to it. Ctrl+Alt+O toggles it; ✕ ends the server gracefully.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_supervise")]
         supervise: bool,
-        /// Tool exposure profile: `core` (~15 essential tools) or `all` (default).
+        /// Run in pure background without mounting the supervision control bar.
+        #[arg(long)]
+        no_supervise: bool,
+        /// Control ownership policy: `manual`, `auto_yield`, or `unrestricted`.
+        #[arg(long, env = "CUA_HUB_CONTROL_POLICY")]
+        control_policy: Option<String>,
+        /// Pointer movement style: `smooth` (teach glide) or `instant`.
+        #[arg(long, env = "CUA_HUB_POINTER_MOTION")]
+        pointer_motion: Option<String>,
+        /// Tool exposure profile: `core` (~18 essential tools) or `all` (default).
         #[arg(long, value_enum, env = "CUA_HUB_TOOLS", default_value_t = mcp::ToolProfile::All)]
         tools: mcp::ToolProfile,
     },
@@ -447,6 +462,30 @@ enum DesktopCtlCmd {
     RevokeApp { app: String },
     /// List approved applications.
     ListApprovedApps,
+    /// Inspect or switch Human/AI control ownership and visual teach-mode pointer settings.
+    Control {
+        /// Action: status, acquire, release, toggle, or configure
+        #[arg(default_value = "status")]
+        action: String,
+        /// Control policy: manual, auto_yield, or unrestricted
+        #[arg(long)]
+        policy: Option<String>,
+        /// Pointer motion: smooth or instant
+        #[arg(long)]
+        motion: Option<String>,
+        /// Enable or disable capture-immune AI cursor halo overlay
+        #[arg(long)]
+        visual_cursor: Option<bool>,
+        /// Auto-resume delay (ms) under auto_yield policy
+        #[arg(long)]
+        auto_resume_ms: Option<u64>,
+        /// Hand control back to Human automatically after each desktop action
+        #[arg(long)]
+        auto_release_after_action: Option<bool>,
+        /// Show or hide the interactive desktop supervision bar
+        #[arg(long)]
+        show_bar: Option<bool>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -612,8 +651,15 @@ fn main() -> Result<()> {
             ui_elements,
             supervise: _,
             no_supervise,
+            control_policy,
+            pointer_motion,
             browser_headed,
         } => {
+            apply_cli_control_flags(
+                control_policy.as_deref(),
+                pointer_motion.as_deref(),
+                no_supervise,
+            )?;
             let runtime = tokio::runtime::Runtime::new()?;
             let report = runtime.block_on(runner::run_task(RunOptions {
                 task,
@@ -774,11 +820,19 @@ fn main() -> Result<()> {
         Command::Serve {
             http,
             supervise,
+            no_supervise,
+            control_policy,
+            pointer_motion,
             tools,
         } => {
+            apply_cli_control_flags(
+                control_policy.as_deref(),
+                pointer_motion.as_deref(),
+                no_supervise,
+            )?;
             // Mount the control bar for the whole server lifetime when asked:
             // standby between tasks, every supervised task attaches to it.
-            if supervise {
+            if supervise && !no_supervise {
                 let _bar = cua_io::supervise::ensure(true, "", 0);
             }
             let runtime = tokio::runtime::Runtime::new()?;
@@ -1088,7 +1142,66 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
             );
             Ok(())
         }
+        DesktopCtlCmd::Control {
+            action,
+            policy,
+            motion,
+            visual_cursor,
+            auto_resume_ms,
+            auto_release_after_action,
+            show_bar,
+        } => invoke_mcp_cli(
+            "pointer_control",
+            serde_json::json!({
+                "action": action,
+                "policy": policy,
+                "motion": motion,
+                "visual_cursor": visual_cursor,
+                "auto_resume_ms": auto_resume_ms,
+                "auto_release_after_action": auto_release_after_action,
+                "show_bar": show_bar,
+            }),
+        ),
     }
+}
+
+fn apply_cli_control_flags(
+    control_policy: Option<&str>,
+    pointer_motion: Option<&str>,
+    no_supervise: bool,
+) -> Result<()> {
+    let parsed_policy = match control_policy {
+        Some(raw) => Some(cua_io::control::parse_policy(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --control-policy `{raw}` (expected manual, auto_yield, or unrestricted)"
+            )
+        })?),
+        None => None,
+    };
+    let parsed_motion = match pointer_motion {
+        Some(raw) => Some(cua_io::control::parse_motion(raw).ok_or_else(|| {
+            anyhow::anyhow!("invalid --pointer-motion `{raw}` (expected smooth or instant)")
+        })?),
+        None => None,
+    };
+    if parsed_policy.is_some() || parsed_motion.is_some() {
+        cua_io::control::update_prefs(
+            |prefs| {
+                if let Some(p) = parsed_policy {
+                    prefs.policy = p;
+                }
+                if let Some(m) = parsed_motion {
+                    prefs.motion = m;
+                }
+            },
+            false,
+        );
+        cua_io::supervise::sync_policy_settings();
+    }
+    if no_supervise {
+        cua_io::supervise::set_explicitly_disabled(true);
+    }
+    Ok(())
 }
 
 fn systemd_unit_path() -> PathBuf {

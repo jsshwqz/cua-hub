@@ -36,7 +36,7 @@ async function runBridgeCall(bridge, toolName, args, timeoutMs) {
 }
 
 /**
- * Build the 11 DSH tool specifications backed by `bridge`.
+ * Build the 12 DSH tool specifications backed by `bridge`.
  */
 export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
   return [
@@ -362,6 +362,61 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
           "browser_close",
           {
             session_id: args.session_id,
+          },
+          timeoutMs,
+        );
+      },
+    },
+    {
+      name: "cua_hub_pointer_control",
+      description:
+        "Switch Human/AI mouse & keyboard control ownership (status, acquire, release, toggle, configure) and configure visible smooth teach-mode pointer / cursor halo.",
+      parameters: {
+        action: {
+          type: "string",
+          enum: ["status", "acquire", "release", "toggle", "configure"],
+          description: "Control lease action (default: 'status').",
+        },
+        policy: {
+          type: "string",
+          enum: ["manual", "auto_yield", "unrestricted"],
+          description: "Arbitration policy: manual (human locked), auto_yield, or unrestricted.",
+        },
+        motion: {
+          type: "string",
+          enum: ["smooth", "instant"],
+          description: "Pointer glide style: smooth (teach mode) or instant.",
+        },
+        visual_cursor: {
+          type: "boolean",
+          description: "Enable capture-immune AI cursor halo and click ripples.",
+        },
+        auto_resume_ms: {
+          type: "integer",
+          description: "Idle timeout (ms) before AI auto-resumes under auto_yield.",
+        },
+        auto_release_after_action: {
+          type: "boolean",
+          description: "Automatically release control back to Human after each action.",
+        },
+        show_bar: {
+          type: "boolean",
+          description: "Show or hide the interactive supervision control bar.",
+        },
+      },
+      output: OUTPUT_SCHEMA,
+      async execute(args) {
+        return runBridgeCall(
+          bridge,
+          "pointer_control",
+          {
+            action: args.action,
+            policy: args.policy,
+            motion: args.motion,
+            visual_cursor: args.visual_cursor,
+            auto_resume_ms: args.auto_resume_ms,
+            auto_release_after_action: args.auto_release_after_action,
+            show_bar: args.show_bar,
           },
           timeoutMs,
         );

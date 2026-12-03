@@ -1445,10 +1445,26 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(all_names.len(), 51);
+        assert_eq!(all_names.len(), 52);
         assert!(all_names.contains(&"browser_fill_form"));
         assert!(all_names.contains(&"browser_extract"));
         assert!(all_names.contains(&"browser_batch_extract"));
+        assert!(all_names.contains(&"pointer_control"));
+
+        let core_resp = handle_request_with_profile(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            ToolProfile::Core,
+        )
+        .await
+        .unwrap();
+        let core_names: Vec<&str> = core_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(core_names.contains(&"pointer_control"));
+        assert!(!chainable("pointer_control"));
 
         let missing_env = call_tool_single(
             "browser_fill_form",
@@ -1456,5 +1472,69 @@ mod tests {
         )
         .await;
         assert_eq!(missing_env["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn pointer_control_switches_owner_and_updates_preferences() {
+        let tmp = std::env::temp_dir().join("cua-hub-test-mcp-pointer-control.json");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        cua_io::supervise::global_state().reset_running();
+
+        let rel = call_tool_single("pointer_control", &json!({ "action": "release" })).await;
+        assert_ne!(rel["isError"], true);
+        let rel_json: Value =
+            serde_json::from_str(rel["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rel_json["owner"], "human");
+        assert_eq!(rel_json["manual_hold"], true);
+
+        let cfg = call_tool_single(
+            "pointer_control",
+            &json!({
+                "action": "configure",
+                "policy": "manual",
+                "motion": "instant",
+                "visual_cursor": false,
+                "auto_resume_ms": 4200,
+                "auto_release_after_action": true
+            }),
+        )
+        .await;
+        assert_ne!(cfg["isError"], true);
+        let cfg_json: Value =
+            serde_json::from_str(cfg["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cfg_json["policy"], "manual");
+        assert_eq!(cfg_json["motion"], "instant");
+        assert_eq!(cfg_json["visual_cursor"], false);
+        assert_eq!(cfg_json["auto_resume_ms"], 4200);
+        assert_eq!(cfg_json["auto_release_after_action"], true);
+
+        let acq = call_tool_single(
+            "pointer_control",
+            &json!({
+                "action": "acquire",
+                "policy": "auto_yield",
+                "motion": "smooth",
+                "visual_cursor": true,
+                "auto_release_after_action": false
+            }),
+        )
+        .await;
+        assert_ne!(acq["isError"], true);
+        let acq_json: Value =
+            serde_json::from_str(acq["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(acq_json["owner"], "agent");
+        assert_eq!(acq_json["manual_hold"], false);
+
+        let bad = call_tool_single(
+            "pointer_control",
+            &json!({ "action": "configure", "policy": "bogus_policy" }),
+        )
+        .await;
+        assert_eq!(bad["isError"], true);
+
+        cua_io::supervise::global_state().reset_running();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
