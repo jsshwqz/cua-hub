@@ -1218,6 +1218,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_flow_validates_before_executing_and_supports_hitl_pause_resume() {
+        let _guard = super::super::chain::TEST_GLOBAL_LOCK.lock().await;
+        super::super::chain::reset_concurrency_state();
         let bad = run_flow(&json!({
             "steps": [
                 { "op": "wait_for", "ms": 1 },

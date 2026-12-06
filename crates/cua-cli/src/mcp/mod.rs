@@ -1359,6 +1359,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_on_unchanged_halts_chain_on_unchanged_step() {
+        let _guard = TEST_GLOBAL_LOCK.lock().await;
+        reset_concurrency_state();
         let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ran_clone = ran.clone();
         let res = call_tool_with(
@@ -1503,6 +1505,7 @@ mod tests {
 
     #[tokio::test]
     async fn pointer_control_switches_owner_and_updates_preferences() {
+        let _guard = TEST_GLOBAL_LOCK.lock().await;
         let tmp = std::env::temp_dir().join("cua-hub-test-mcp-pointer-control.json");
         let _ = std::fs::remove_file(&tmp);
         std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);

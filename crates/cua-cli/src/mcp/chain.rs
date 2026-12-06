@@ -249,7 +249,11 @@ pub fn notify_external_input(step_index: usize, detail: impl Into<String>) {
 }
 
 #[cfg(test)]
+pub(super) static TEST_GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 pub(super) fn reset_concurrency_state() {
+    cua_io::supervise::global_state().reset_running();
     if let Ok(mut g) = LAST_AGENT_CURSOR.lock() {
         *g = None;
     }
