@@ -4,6 +4,18 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.5 — 2026-12-06
+
+### `SKILL.md` / `README.md` 实战范式体系化打磨与国内外生态市场上架完备包
+
+- **Agent Skill 黄金操作准则与四大端到端实战剧本（`skills/cua-hub/SKILL.md` & `integrations/skill/SKILL.md`）**：
+  - 明确 `super`（8 工具 < 1.8k Tokens，推荐默认）/ `core`（18 工具）/ `all`（60 工具）三档选型矩阵与五大黄金操作守则。
+  - 新增四大可直接复用的 JSON 场景范例：① 工业电气 CAD / PLC 桌面软件（EPLAN、STEP 7-Micro/WIN SMART、FreeCAD）无障碍+画布混合操控与 10 秒人工演示录制泛化；② `cdp_attach` 已登录内网系统批量填表（`secret_env`）与零截图表格直抽；③ 最多 8 标签页后台并发调研抽取；④ 登录/2FA/支付墙 `pause_for_human` + `resume_chain` 无损交接。
+- **全仓库文档与元数据一致性对齐（`README.md`、`npm/cua-hub`、`dsh-plugin-cua-hub`）**：
+  - 全面对齐 `8 Super | 18 Core | 60 All` 工具全景表、`demo_recorder` 与 `run_flow` 本地自愈说明，修正 DSH 插件权限元数据与双语文档至 14 工具 `v0.2.5`。
+- **国内外 MCP / Skill 生态提交清单（`docs/ECOSYSTEM_SUBMISSIONS.md`）**：
+  - 新增涵盖 Official MCP Registry、npmjs.org、`mcp.so`（`chatmcp/mcpso`）、**ModelScope 魔搭 MCP 广场**（本地分发型 Stdio 配置模板与环境变量表）及 **腾讯 SkillHub / ClawHub**（AgentSkills 合规核验与一键发布指令）的标准化上架手册。
+
 ## 0.2.4 — 2026-12-06
 
 ### 人类演示录制微技能编译器（`demo_recorder`）与 `run_flow` 零 Token 本地自愈

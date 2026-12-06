@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.4-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.4"></a>
+  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.5-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.5"></a>
   <a href="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml"><img src="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34D399.svg?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-818CF8.svg?style=flat-square" alt="Platforms">
@@ -18,7 +18,8 @@
   <a href="#安全执行与人机共驾闭环">HITL 闭环</a> ·
   <a href="#核心引擎矩阵">核心引擎</a> ·
   <a href="#3-分钟快速上手">快速上手</a> ·
-  <a href="#mcp-52-工具全景">MCP 工具</a> ·
+  <a href="#最佳实践与四大实战场景范例">实战范例</a> ·
+  <a href="#mcp-60-工具三档全景">MCP 工具</a> ·
   <a href="docs/USAGE.md"><strong>完整使用手册</strong></a>
 </p>
 
@@ -26,7 +27,7 @@
 
 > **不做新的 Agent 基础模型，做面向 Agent 的计算机操控“操作系统”。**
 >
-> 大模型直接操控计算机往往面临四重困境：纯视觉坐标漂移、无障碍树遇到无名控件失效、浏览器自动化受困于跨域 iframe / 遮罩、系统命令缺少越权护盾。`cua-hub` 以纯原生 Rust 构建统一操作系统抽象与编排中枢，让同一任务在**视觉（Vision）**、**浏览器（CDP）**、**无障碍（Access）**、**确定性脚本（Code）**与**结构化感知（Perception）**之间无缝协同，并原生暴露 **52 个标准化 MCP 工具**、**标准跨平台 Skill 壳**与**原子 CLI**。
+> 大模型直接操控计算机往往面临四重困境：纯视觉坐标漂移、无障碍树遇到无名控件失效、浏览器自动化受困于跨域 iframe / 遮罩、系统命令缺少越权护盾。`cua-hub` 以纯原生 Rust 构建统一操作系统抽象与编排中枢，让同一任务在**视觉（Vision）**、**浏览器（CDP）**、**无障碍（Access）**、**确定性脚本（Code）**与**结构化感知（Perception）**之间无缝协同，并原生暴露 **三档按需 MCP 工具面（8 Super / 18 Core / 60 All）**、**人类演示录制微技能**、**标准跨平台 Skill 壳**与**原子 CLI**。
 
 ---
 
@@ -36,8 +37,8 @@
 | :--- | :--- | :--- |
 | **极速底层热路径** | 零像素显示指标、去重截屏（`3→1`）、线程局部 UIA 复用 & 窗口直达、单次 `SendInput` 批量注入 | 桌面控件与高频键鼠操作提速 **3×～20×**，Console/MCP 后台 CPU 降 **70%+**。 |
 | **System 1/2 & 多动作浏览器** | Text-First 按需截图、`f0-N` `ref_id` 直连、单轮 4 步预测执行、可选 System 1 快慢脑 + PromptCache | 浏览器任务提速 **3×～5×**，Token 成本直降 **60%～80%**；支持 `browser_fill_form` / `browser_extract` / 8-URL 并发提取。 |
-| **8 工具极速面 & `run_flow`** | `--tools super`（8 正交超级工具，Schema < 1.8k Tokens）+ `run_flow` 单次 1–30 步桌面/浏览器混合工作流 + `data/snapshots/` 大树自动落盘 | 往返次数直降 **5×～10×**，Prompt 成本省 **80%+**；默认 `background_preferred` 非抢焦 UIA/CDP 优先执行。 |
-| **零模型微技能 MCP 闭环** | MCP `skill` 工具 + `cua-hub skill compile / run` 将跑通的 `run_flow` 或 `steps.jsonl` 编译为参数化微技能 | 重复流程纯 Rust 毫秒级复跑，**0 LLM 调用、趋近 0 Token**，全程保留确认门禁。 |
+| **8 工具极速面 & 本地自愈 `run_flow`** | `--tools super`（8 正交超级工具，Schema < 1.8k Tokens）+ `run_flow` 单次 1–30 步混合工作流 + 三级零 Token 本地自愈（`self_heal`） + `data/snapshots/` 大树自动落盘 | 往返次数直降 **5×～10×**，Prompt 成本省 **80%+**；控件微改版自动靠 `element_cache` / 锚点模糊匹配 / `rel_xy` 毫秒级恢复（内置高危按钮熔断守卫）。 |
+| **人类演示录制 → 零模型微技能** | `Ctrl+Alt+R` / 控制条 `[● 录制]/[■ 停止]` / MCP `skill(record_start/stop)` 实时采集键鼠与弹窗 UIA 语义，一键编译为带 `{{param}}` 默认值的 `run_flow` 微技能 | 人类演示 10 秒即可教会 AI 复杂行业软件宏操作；密码框自动转 `secret_env`；复跑 **0 LLM 调用、0 Token**。 |
 | **标准 Skill 与一键更新** | 原生提供 `skills/cua-hub/SKILL.md` + `.claude-plugin/plugin.json` + `cua-hub update`（`SHA256SUMS.txt` 校验） | 一套仓库兼容各大 Skill/Plugin 市场；支持 Windows `.old` 安全热替换并同步更新本机 Skill。 |
 | **可视教学光标与人机切权** | 平滑弧线轨迹（Teach Mode）+ `WDA_EXCLUDEFROMCAPTURE` AI 专属光环/波纹 + `Ctrl+Alt+M` / 控制条 `[AI 控]/[人工控]` + `pointer_control` | 人类可清晰观摩 AI 鼠标操作轨迹，且一键锁权给人类后 AI 彻底停手、绝不抢鼠标。 |
 | **Antigravity 式 HITL** | `CallUser` 原语 + CAPTCHA / 登录 / 2FA / 支付拦截自动进入 `paused_human` | 绝不尝试暴力绕过验证墙；保留截图现场并在 Console / MCP `resume_task` 一键续跑。 |
@@ -81,13 +82,13 @@
 
 支持免手动下载二进制、直接通过 MCP / Skill 市场一键接入：
 
-- **通用 MCP 一键配置（无需提前装包，首次运行自动拉取并校验 `SHA256SUMS.txt`）**：
+- **通用 MCP 一键配置（无需提前装包，首次运行自动拉取并校验 `SHA256SUMS.txt`；推荐 `--tools super` 极速省 Token）**：
   ```json
   {
     "mcpServers": {
       "cua-hub": {
         "command": "npx",
-        "args": ["-y", "cua-hub", "serve", "--tools", "core"]
+        "args": ["-y", "cua-hub", "serve", "--tools", "super"]
       }
     }
   }
@@ -114,8 +115,8 @@
 
 ```bash
 # 按客户端生成配置 JSON（支持 antigravity / claude-desktop / claude-code / cursor / codex / json）
-# 推荐日常使用 --tools core（仅暴露 17 个核心高频工具，省 Token）；需要全部 51 个工具传 --tools all
-cua-hub mcp-config --client claude-desktop --tools core
+# 推荐日常使用 --tools super（8 个正交超级工具，<1.8k Tokens）；传统平铺客户端传 --tools core（18 工具）或 --tools all（60 工具）
+cua-hub mcp-config --client antigravity --tools super
 
 # 随时一键升级二进制与已安装的本机 Skill（自动校验 SHA256SUMS.txt）
 cua-hub update
@@ -128,7 +129,7 @@ cua-hub update
   "mcpServers": {
     "cua-hub": {
       "command": "/path/to/cua-hub",
-      "args": ["serve", "--tools", "core"]
+      "args": ["serve", "--tools", "super"]
     }
   }
 }
@@ -149,7 +150,11 @@ cua-hub browser-ctl fill-form --session work --fields-json '[{"selector":"#user"
 cua-hub browser-ctl extract --session work --mode tables
 cua-hub browser-ctl close --session work
 
-# 把跑通的轨迹编译为“零大模型 Token”确定性微技能，下次毫秒级复跑
+# 人类现场演示录制（按 Ctrl+Alt+R 或回车结束）→ 自动生成参数化 0-Token 微技能并泛化复跑
+cua-hub skill record insert_plc_rung --description "插入标准电机启保停梯形图网络"
+cua-hub skill run insert_plc_rung --var coil_tag=Q0.1 --yes
+
+# 或把跑通的轨迹编译为“零大模型 Token”确定性微技能
 cua-hub skill compile daily-export --run-dir .runs/20261201-120000 --param keyword=订单
 cua-hub skill run daily-export --var keyword=账单 --yes
 
@@ -159,12 +164,38 @@ cua-hub console --bind 127.0.0.1:8787
 
 ---
 
-## MCP 52 工具全景
+## 最佳实践与四大实战场景范例
 
-通过 `cua-hub serve --tools core` 仅暴露标有 **`[core]`** 的 **18 个核心工具**；默认 `--tools all` 暴露全部 **52 个工具**（支持 `then` 确定性动作链、`stop_on_unchanged` 与 `CUA_HUB_MCP_TOKEN` 鉴权）：
+1. **工业电气 CAD / PLC 工程软件协同（EPLAN、西门子 STEP 7-Micro/WIN SMART、FreeCAD）**：
+   - **读结构免截图**：先调 `sense { target: "window", window: "EPLAN" }` 读取菜单树与属性框（超 6KB 自动落盘 `data/snapshots/`），仅在校验原理图/梯形图画布连线时按需 `capture_window`。
+   - **人演一次，AI 批量复跑**：遇到复杂元器件宏放置或固定网络模板，调用 `skill { action: "record_start", name: "motor_loop" }`（自动切人工控锁死防抢），人工操作 10 秒后按 `Ctrl+Alt+R`，再调 `skill { action: "record_stop" }` 即固化为带 `{{param}}` 与 `rel_xy` 本地自愈的微技能，AI 随后可零 Token 循环生成数十路回路。
+2. **已登录企业内网 / Web 系统无感取数（`cdp_attach` + `secret_env`）**：
+   - 通过 `browser { action: "open", transport: "cdp_attach", cdp_url: "http://127.0.0.1:9222" }` 附着用户当前浏览器，配合 `run_flow` 内置 `fill_form`（口令全程走 `secret_env` 零上下文暴露）+ `extract { mode: "tables" }`，单次往返直出结构化表格 JSON，关闭会话只解绑不关用户标签页。
+3. **后台多页并发调研（`extract` `mode: "batch"`）**：
+   - 一次传入最多 8 个文档/商品/工单 URL，后台独立标签并发抽取结构化文本或表格，不抢占前台焦点。
+4. **验证码 / 2FA / 支付墙安全交接（`pause_for_human`）**：
+   - 在 `run_flow` 关键认证节点前声明 `{ "op": "pause_for_human", "reason": "请完成扫码或二步验证" }`，流程安全挂起并返回 `resume_token`；用户完成后调 `human { action: "resume_chain", resume_token }` 从断点紧接续跑。
+
+---
+
+## MCP 60 工具三档全景
+
+- **`--tools super`（推荐）**：仅暴露 **8 个高密度正交超级工具**（`sense`、`run_flow`、`extract`、`browser`、`skill`、`human`、`app_fast`、`raw`），总 Schema **< 1.8k Tokens**。
+- **`--tools core`**：暴露标有 **`[core]`** 的 **18 个核心平铺工具**。
+- **`--tools all`（默认）**：暴露全部 **60 个工具**（8 个超级工具 + 52 个细粒度原子工具，支持 `then` 动作链、`stop_on_unchanged` 与 `CUA_HUB_MCP_TOKEN` 鉴权）：
 
 <details>
-<summary><strong>点击展开全部 52 个 MCP 工具按层分类清单</strong></summary>
+<summary><strong>点击展开全部 60 个 MCP 工具（8 Super + 52 原子工具）按层分类清单</strong></summary>
+
+#### 0. 高密度正交超级工具面（8 个，`--tools super`）
+- **`sense`** `[super]`：统一 Text-First 感知（`desktop`、`window`、`browser`、`screen`），超大树自动落盘 `data/snapshots/`。
+- **`run_flow`** `[super]`：单次往返执行 1–30 步桌面/浏览器确定性工作流，支持语义选择器、`secret_env`、`background_preferred` 与三级零 Token 本地自愈（`self_heal`）。
+- **`extract`** `[super]`：零截图结构化直抽（浏览器 `tables`/`fields`/`links`/`text`/`batch`，桌面 `window_text`/`clipboard`）。
+- **`browser`** `[super]`：4 模式原生 CDP 会话统一入口（`open`/`navigate`/`state`/`click`/`type`/`fill_form`/`extract`/`batch_extract`/`console`/`network`/`close`）。
+- **`skill`** `[super]`：人类演示录制（`record_start`/`record_stop`/`record_status`）与零 Token 参数化微技能管理（`list`/`inspect`/`compile`/`run`/`delete`）。
+- **`human`** `[super]`：人机控制权切换、教学平滑光标配置及 HITL 断点恢复（`status`/`acquire`/`release`/`toggle`/`configure`/`resume_chain`/`resume_task`）。
+- **`app_fast`** `[super]`：非视觉极速系统原语（窗口列表、应用启停、焦点激活、剪贴板、屏幕指标）。
+- **`raw`** `[super]`：面向画布与自绘控件的像素级逃生舱（坐标点击、拖拽、滚轮、按下/抬起、窗口截屏、次级动作）。
 
 #### 1. 任务编排、HITL 恢复与人机控制权（11 个）
 - **`run_task`** `[core]`：阻塞式多引擎自然语言任务执行，返回 `RuntimeLedger`（耗时、Token、拦截与暂停统计）。
@@ -222,22 +253,23 @@ cua-hub console --bind 127.0.0.1:8787
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | `x86_64` | `cua-hub-windows-x64-0.2.2.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
-| **Linux** | `x86_64` | `cua-hub-linux-x64-0.2.2.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
-| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.2.2.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
-| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.2.2.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
+| **Windows** | `x86_64` | `cua-hub-windows-x64-0.2.5.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
+| **Linux** | `x86_64` | `cua-hub-linux-x64-0.2.5.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
+| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.2.5.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
+| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.2.5.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
 
 ---
 
 ## 文档中心
 
 - 📘 **[完整使用手册 (`docs/USAGE.md`)](docs/USAGE.md)** —— 安装、一键更新、标准 Skill、MCP 按需配置、System 1/2、轨迹编译与排错指南。
-- 🧩 **[标准 Agent Skill (`skills/cua-hub/SKILL.md`)](skills/cua-hub/SKILL.md)** & **[Plugin 清单 (`.claude-plugin/plugin.json`)](.claude-plugin/plugin.json)** —— 跨平台 Skill/Plugin 市场标准封装。
+- 🧩 **[标准 Agent Skill (`skills/cua-hub/SKILL.md`)](skills/cua-hub/SKILL.md)** & **[Plugin 清单 (`.claude-plugin/plugin.json`)](.claude-plugin/plugin.json)** —— 跨平台 Skill/Plugin 市场标准封装与四大实战场景范例。
+- 🌐 **[生态市场发布与提交清单 (`docs/ECOSYSTEM_SUBMISSIONS.md`)](docs/ECOSYSTEM_SUBMISSIONS.md)** —— Official MCP Registry、npm、mcp.so、ModelScope MCP 广场与腾讯 SkillHub 上架指南。
 - 🏗️ **[系统核心架构设计 (`docs/DESIGN.md`)](docs/DESIGN.md)** —— 坐标体系换算、多引擎数据流、无障碍总线与底层协议设计。
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
 - 🔄 **[上游生态同步指南 (`docs/UPGRADING.md`)](docs/UPGRADING.md)** —— 依赖库与行业前沿协议跟踪准则。
-- 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD 等复杂工程软件的规则包与接入模板。
-- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.2.2` 及历史各版本详细变更记录。
+- 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD / EPLAN / PLC 等复杂工程软件的规则包与接入模板。
+- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.2.5` 及历史各版本详细变更记录。
 
 ---
 
