@@ -30,7 +30,7 @@ pub(super) async fn call_tool_single(name: &str, args: &Value) -> Value {
     result
 }
 
-async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
+pub(super) async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
     if let Some(res) = Box::pin(super_tools::handle_super_tool(name, args)).await {
         return res;
     }

@@ -45,6 +45,7 @@ pub struct Supervision {
 static HUB: Mutex<Option<Arc<Supervision>>> = Mutex::new(None);
 static GLOBAL_STATE: OnceLock<Arc<TakeoverState>> = OnceLock::new();
 static EXPLICITLY_DISABLED: AtomicBool = AtomicBool::new(false);
+static RECORDING_HOOKS_MOUNTED: AtomicBool = AtomicBool::new(false);
 static BAR_HAS_BOUNDS: AtomicBool = AtomicBool::new(false);
 static BAR_LEFT: AtomicI32 = AtomicI32::new(0);
 static BAR_TOP: AtomicI32 = AtomicI32::new(0);
@@ -219,12 +220,27 @@ pub fn toggle_teach_mode() -> ControlPreferences {
 }
 
 /// Lazily mounts the supervision hub & low-level hooks when starting a demo recording.
+/// Even under `--no-supervise` / `Unrestricted`, mounts the lightweight hook listener
+/// without spawning overlays or enabling takeover interception so demo recording works.
 pub fn ensure_for_recording() -> Option<Arc<Supervision>> {
     if let Some(existing) = current_hub() {
-        existing.enable();
+        if !EXPLICITLY_DISABLED.load(Ordering::Relaxed)
+            && control::current_policy() != ControlPolicy::Unrestricted
+        {
+            existing.enable();
+        }
         return Some(existing);
     }
-    if EXPLICITLY_DISABLED.load(Ordering::Relaxed) || !supervise_env_enabled() {
+    if EXPLICITLY_DISABLED.load(Ordering::Relaxed)
+        || !supervise_env_enabled()
+        || control::current_policy() == ControlPolicy::Unrestricted
+    {
+        #[cfg(windows)]
+        {
+            if !RECORDING_HOOKS_MOUNTED.swap(true, Ordering::AcqRel) {
+                crate::takeover::spawn_takeover_shared(global_state().clone());
+            }
+        }
         return None;
     }
     #[cfg(windows)]
@@ -244,7 +260,11 @@ pub fn ensure_for_recording() -> Option<Arc<Supervision>> {
 /// Start human demonstration recording, handing desktop control lease to the human operator.
 pub fn start_recording(name: Option<&str>) -> Result<crate::recorder::RecorderStatus> {
     let _ = ensure_for_recording();
-    let _ = set_owner(ControlOwner::Human);
+    if !EXPLICITLY_DISABLED.load(Ordering::Relaxed)
+        && control::current_policy() != ControlPolicy::Unrestricted
+    {
+        let _ = set_owner(ControlOwner::Human);
+    }
     let status = crate::recorder::start_recording(name)?;
     refresh_bar();
     Ok(status)
@@ -445,7 +465,9 @@ fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
     let action = Arc::new(AtomicBool::new(false));
     // Hooks first so the very first human keystroke is already observed when
     // the bar appears; the bar & cursor overlay threads live for the process.
-    crate::takeover::spawn_takeover_shared(state.clone());
+    if !RECORDING_HOOKS_MOUNTED.swap(true, Ordering::AcqRel) {
+        crate::takeover::spawn_takeover_shared(state.clone());
+    }
     let bar = crate::overlay::WindowsBar::start(
         task,
         max_steps,

@@ -1123,7 +1123,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             Err(e) => tool_err(e),
         },
         "list_windows" => {
-            let query = args["query"].as_str();
+            let query = args["query"].as_str().or_else(|| args["filter"].as_str());
             let include_minimized = args["include_minimized"].as_bool().unwrap_or(false);
             match cua_io::list_windows(query, include_minimized) {
                 Ok(windows) => tool_ok(json!({
@@ -1148,25 +1148,42 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             }
         }
         "list_apps" => {
-            let include_all = args["include_all"].as_bool().unwrap_or(false);
+            let filter = args["filter"]
+                .as_str()
+                .or_else(|| args["query"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            let include_all = args["include_all"]
+                .as_bool()
+                .unwrap_or_else(|| filter.is_some());
             match cua_io::list_apps(include_all) {
-                Ok(apps) => tool_ok(json!({
-                    "count": apps.len(),
-                    "include_all": include_all,
-                    "apps": apps.iter().map(|a| json!({
-                        "id": a.id,
-                        "display_name": a.display_name,
-                        "pid": a.pid,
-                        "running": a.running,
-                        "source": if a.source == cua_io::AppSource::Running { "running" } else { "start_menu" },
-                        "windows": a.windows.iter().map(|w| json!({
-                            "id": w.id,
-                            "title": w.title,
-                            "minimized": w.minimized,
-                            "focused": w.focused,
+                Ok(mut apps) => {
+                    if let Some(ref f) = filter {
+                        apps.retain(|a| {
+                            a.display_name.to_lowercase().contains(f)
+                                || a.id.to_lowercase().contains(f)
+                                || a.windows.iter().any(|w| w.title.to_lowercase().contains(f))
+                        });
+                    }
+                    tool_ok(json!({
+                        "count": apps.len(),
+                        "include_all": include_all,
+                        "apps": apps.iter().map(|a| json!({
+                            "id": a.id,
+                            "display_name": a.display_name,
+                            "pid": a.pid,
+                            "running": a.running,
+                            "source": if a.source == cua_io::AppSource::Running { "running" } else { "start_menu" },
+                            "windows": a.windows.iter().map(|w| json!({
+                                "id": w.id,
+                                "title": w.title,
+                                "minimized": w.minimized,
+                                "focused": w.focused,
+                            })).collect::<Vec<_>>(),
                         })).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
-                })),
+                    }))
+                }
                 Err(e) => tool_err(e),
             }
         }
@@ -1232,6 +1249,11 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             let include_screenshot = args["include_screenshot"].as_bool().unwrap_or(true);
             let include_text = args["include_text"].as_bool().unwrap_or(true);
             let include_related = args["include_related"].as_bool().unwrap_or(false);
+            let interactive_only = args["interactive_only"].as_bool().unwrap_or(false);
+            let container_filter = args["container"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let disable_diffing = args["disable_diffing"].as_bool().unwrap_or(false);
             let max_edge = args["max_edge"].as_u64().unwrap_or(1280) as u32;
             let quality = args["quality"].as_u64().unwrap_or(75) as u8;
@@ -1393,6 +1415,12 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                                 ) {
                                     related_snaps.push((rel.clone(), rel_snap));
                                 }
+                            }
+                        }
+                        if interactive_only || container_filter.is_some() {
+                            filter_snapshot(&mut snap, interactive_only, container_filter);
+                            for (_, rel_snap) in related_snaps.iter_mut() {
+                                filter_snapshot(rel_snap, interactive_only, container_filter);
                             }
                         }
                         let mut parts: Vec<elements::TreePart> =
@@ -2044,7 +2072,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 Ok(None) => {}
                 Err(e) => return tool_err(e),
             }
-            match cua_engine_access::find_target(&target, 400, 8) {
+            match cua_engine_access::find_target_in_window(win_id, &target, max_nodes, max_depth) {
                 Ok(node) => {
                     let Some(center) = control_center(node.rect) else {
                         return tool_err(format!(
@@ -2454,4 +2482,72 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
             "stop_task": "Ctrl+Alt+X"
         }
     }))
+}
+
+fn filter_snapshot(
+    snap: &mut cua_engine_access::UiSnapshot,
+    interactive_only: bool,
+    container_filter: Option<&str>,
+) {
+    let needle = container_filter.map(|s| s.to_lowercase());
+    let mut ancestor_match: Vec<(usize, bool)> = Vec::new();
+    let mut kept = Vec::with_capacity(snap.nodes.len());
+
+    for node in snap.nodes.drain(..) {
+        while ancestor_match
+            .last()
+            .is_some_and(|(d, _)| *d >= node.depth)
+        {
+            ancestor_match.pop();
+        }
+        let self_matches_container = needle.as_ref().is_none_or(|q| {
+            node.name.to_lowercase().contains(q)
+                || node.automation_id.to_lowercase().contains(q)
+        });
+        let in_container = needle.is_none()
+            || self_matches_container
+            || ancestor_match.iter().any(|(_, m)| *m);
+        ancestor_match.push((node.depth, self_matches_container));
+
+        if node.depth == 0 {
+            kept.push(node);
+            continue;
+        }
+        if !in_container {
+            continue;
+        }
+        if interactive_only {
+            let is_interactive = !node.actions.is_empty()
+                || node.focused
+                || node.selected
+                || node.checked.is_some()
+                || !node.value.is_empty()
+                || matches!(
+                    node.control_type.as_str(),
+                    "Button"
+                        | "Edit"
+                        | "ComboBox"
+                        | "CheckBox"
+                        | "RadioButton"
+                        | "MenuItem"
+                        | "Menu"
+                        | "TabItem"
+                        | "ListItem"
+                        | "TreeItem"
+                        | "Hyperlink"
+                        | "Spinner"
+                        | "Slider"
+                        | "Window"
+                        | "Dialog"
+                        | "Document"
+                        | "ToolBar"
+                );
+            if !is_interactive {
+                continue;
+            }
+        }
+        kept.push(node);
+    }
+
+    snap.nodes = kept;
 }

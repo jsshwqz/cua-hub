@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::call_tool_single;
+use super::call_tool_single_inner;
 use super::flow;
 use super::protocol::{tool_err, tool_ok};
 use crate::skill_compiler;
@@ -23,14 +23,19 @@ pub fn super_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "sense",
-            "description": "Unified Text-First perception (`desktop`, `window`, `browser`, `screen`). Oversized trees (>6KB) auto-spill to `data/snapshots/` with an actionable summary + file path.",
+            "description": "Text-First perception (`desktop`, `window`, `browser`, `screen`). Large trees auto-spill to `data/snapshots/`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "enum": ["desktop", "window", "browser", "screen"], "default": "window" },
-                    "window": { "description": "Window id or title/app selector (for target=window)", "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                     "session_id": { "type": "string", "default": "default" },
                     "include_screenshot": { "type": "boolean", "default": false },
+                    "include_related": { "type": "boolean", "default": false },
+                    "interactive_only": { "type": "boolean", "default": false },
+                    "container": { "type": "string" },
+                    "filter": { "type": "string" },
+                    "include_minimized": { "type": "boolean", "default": false },
                     "disable_diffing": { "type": "boolean", "default": false },
                     "max_nodes": { "type": "integer", "default": 200 },
                     "depth": { "type": "integer", "default": 12 }
@@ -39,15 +44,15 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "run_flow",
-            "description": "Execute 1-30 deterministic desktop/browser steps in ONE round-trip (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`). Supports semantic selectors (`role:Button && name:Save`, `id:...`, `ref:f0-42`, `css:...`), `secret_env`, and `background_preferred`.",
+            "description": "Run 1-30 deterministic desktop/browser steps in ONE call (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "window": { "description": "Default target window id or title/app selector", "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
-                    "session_id": { "type": "string", "description": "Default browser session id" },
+                    "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "session_id": { "type": "string" },
                     "observation_id": { "type": "string" },
-                    "background_preferred": { "type": "boolean", "default": true, "description": "Prefer non-focus-stealing UIA patterns / background CDP actions before focusing" },
-                    "self_heal": { "type": "boolean", "default": true, "description": "Zero-token local selector self-healing via element_cache, live AX anchor match, and rel_xy" },
+                    "background_preferred": { "type": "boolean", "default": true },
+                    "self_heal": { "type": "boolean", "default": true },
                     "settle_ms": { "type": "integer", "default": 60 },
                     "observe_after": { "type": "boolean", "default": false },
                     "steps": {
@@ -58,13 +63,28 @@ pub fn super_tool_defs() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "op": { "type": "string" },
+                                "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                                "observation_id": { "type": "string" },
+                                "element_index": { "type": "integer" },
                                 "selector": { "type": "string" },
                                 "ref_id": { "type": "string" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "dx": { "type": "integer" },
+                                "dy": { "type": "integer" },
+                                "right": { "type": "boolean" },
+                                "double": { "type": "boolean" },
                                 "text": { "type": "string" },
                                 "secret_env": { "type": "string" },
                                 "combo": { "type": "string" },
+                                "submit": { "type": "boolean" },
                                 "url": { "type": "string" },
                                 "fields": { "type": "array" },
+                                "rel_xy": { "type": "array" },
+                                "fallback_xy": { "type": "array" },
+                                "mode": { "type": "string" },
+                                "limit": { "type": "integer" },
+                                "reason": { "type": "string" },
                                 "ms": { "type": "integer" },
                                 "timeout_ms": { "type": "integer" },
                                 "optional": { "type": "boolean" }
@@ -126,13 +146,13 @@ pub fn super_tool_defs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status"] },
-                    "name": { "type": "string", "description": "Skill name `[A-Za-z0-9_-]+`" },
+                    "name": { "type": "string" },
                     "description": { "type": "string" },
-                    "run_dir": { "type": "string", "description": "Path to `.runs/<id>` containing `steps.jsonl`" },
-                    "steps": { "type": "array", "description": "Declarative `run_flow` steps to save as a reusable micro-skill" },
-                    "params": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Parameter bindings `{param: literal}` for `compile` / `record_stop`" },
-                    "auto_parameterize": { "type": "boolean", "default": true, "description": "Auto-extract typed values as `{{param}}` with defaults on `record_stop`" },
-                    "vars": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Runtime variable values for `run`" },
+                    "run_dir": { "type": "string" },
+                    "steps": { "type": "array" },
+                    "params": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "auto_parameterize": { "type": "boolean", "default": true },
+                    "vars": { "type": "object", "additionalProperties": { "type": "string" } },
                     "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                     "session_id": { "type": "string" },
                     "dry_run": { "type": "boolean", "default": false },
@@ -168,8 +188,11 @@ pub fn super_tool_defs() -> Vec<Value> {
                 "properties": {
                     "action": { "type": "string", "enum": ["list_windows", "list_apps", "launch_app", "focus_window", "clipboard_get", "clipboard_set", "screen_info"] },
                     "filter": { "type": "string" },
+                    "query": { "type": "string" },
+                    "include_minimized": { "type": "boolean" },
+                    "include_all": { "type": "boolean" },
                     "app": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "string" } },
+                    "timeout_ms": { "type": "integer" },
                     "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                     "text": { "type": "string" }
                 },
@@ -236,8 +259,15 @@ async fn handle_sense(args: &Value) -> Value {
 
     match target.as_str() {
         "desktop" => {
-            let wins = call_tool_single("list_windows", &json!({})).await;
-            let screen = call_tool_single("screen_info", &json!({})).await;
+            let mut win_args = json!({});
+            if let Some(q) = args["query"].as_str().or_else(|| args["filter"].as_str()) {
+                win_args["query"] = json!(q);
+            }
+            if let Some(m) = args["include_minimized"].as_bool() {
+                win_args["include_minimized"] = json!(m);
+            }
+            let wins = call_tool_single_inner("list_windows", &win_args).await;
+            let screen = call_tool_single_inner("screen_info", &json!({})).await;
             tool_ok(json!({
                 "ok": !wins["isError"].as_bool().unwrap_or(false),
                 "target": "desktop",
@@ -255,16 +285,16 @@ async fn handle_sense(args: &Value) -> Value {
                 map.entry("include_screenshot").or_insert(json!(false));
                 map.entry("include_text").or_insert(json!(true));
             }
-            call_tool_single("window_state", &forwarded).await
+            call_tool_single_inner("window_state", &forwarded).await
         }
         "browser" => {
             let mut forwarded = args.clone();
             if let Some(map) = forwarded.as_object_mut() {
                 map.entry("include_screenshot").or_insert(json!(false));
             }
-            call_tool_single("browser_state", &forwarded).await
+            call_tool_single_inner("browser_state", &forwarded).await
         }
-        "screen" => call_tool_single("capture_screen", args).await,
+        "screen" => call_tool_single_inner("capture_screen", args).await,
         other => tool_err(format!(
             "unknown sense target `{other}` (expected desktop, window, browser, or screen)"
         )),
@@ -285,7 +315,7 @@ async fn handle_extract(args: &Value) -> Value {
         .to_ascii_lowercase();
 
     match source.as_str() {
-        "clipboard" => call_tool_single("clipboard_get", &json!({})).await,
+        "clipboard" => call_tool_single_inner("clipboard_get", &json!({})).await,
         "desktop" => {
             let mut forwarded = args.clone();
             if let Some(map) = forwarded.as_object_mut() {
@@ -293,13 +323,13 @@ async fn handle_extract(args: &Value) -> Value {
                 map.insert("include_text".into(), json!(true));
                 map.entry("disable_diffing").or_insert(json!(true));
             }
-            call_tool_single("window_state", &forwarded).await
+            call_tool_single_inner("window_state", &forwarded).await
         }
         "browser" => {
             if args["mode"].as_str() == Some("batch") || args.get("urls").is_some() {
-                call_tool_single("browser_batch_extract", args).await
+                call_tool_single_inner("browser_batch_extract", args).await
             } else {
-                call_tool_single("browser_extract", args).await
+                call_tool_single_inner("browser_extract", args).await
             }
         }
         other => tool_err(format!(
@@ -329,7 +359,7 @@ async fn handle_browser(args: &Value) -> Value {
         "close" => "browser_close",
         other => return tool_err(format!("unknown browser action `{other}`")),
     };
-    call_tool_single(target_tool, args).await
+    call_tool_single_inner(target_tool, args).await
 }
 
 async fn handle_skill(args: &Value) -> Value {
@@ -573,8 +603,8 @@ async fn handle_human(args: &Value) -> Value {
             }
             super::chain::call_tool("resume_chain", args).await
         }
-        "resume_task" => call_tool_single("resume_task", args).await,
-        _ => call_tool_single("pointer_control", args).await,
+        "resume_task" => call_tool_single_inner("resume_task", args).await,
+        _ => call_tool_single_inner("pointer_control", args).await,
     }
 }
 
@@ -595,7 +625,15 @@ async fn handle_app_fast(args: &Value) -> Value {
         "screen_info" => "screen_info",
         other => return tool_err(format!("unknown app_fast action `{other}`")),
     };
-    call_tool_single(tool, args).await
+    let mut forwarded = args.clone();
+    if tool == "list_windows" && forwarded.get("query").is_none() {
+        if let Some(f) = forwarded.get("filter").cloned() {
+            if let Some(map) = forwarded.as_object_mut() {
+                map.insert("query".into(), f);
+            }
+        }
+    }
+    call_tool_single_inner(tool, &forwarded).await
 }
 
 async fn handle_raw(args: &Value) -> Value {
@@ -610,7 +648,7 @@ async fn handle_raw(args: &Value) -> Value {
         if let Some(sa) = args["secondary_action"].as_str() {
             forwarded["action"] = json!(sa);
         }
-        return call_tool_single("perform_secondary_action", &forwarded).await;
+        return call_tool_single_inner("perform_secondary_action", &forwarded).await;
     }
     let tool = match action.as_str() {
         "click" => "click",
@@ -627,7 +665,7 @@ async fn handle_raw(args: &Value) -> Value {
         "capture_window" => "capture_window",
         other => return tool_err(format!("unknown raw action `{other}`")),
     };
-    call_tool_single(tool, args).await
+    call_tool_single_inner(tool, args).await
 }
 
 #[cfg(test)]

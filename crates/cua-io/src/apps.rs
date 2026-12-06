@@ -305,6 +305,17 @@ fn resolve_app(apps: &[AppInfo], needle: &str) -> Result<AppInfo> {
     match matches.len() {
         1 => Ok(matches[0].clone()),
         0 => {
+            if let Some(found) = find_on_path(needle) {
+                let display = file_stem(&found.to_string_lossy());
+                return Ok(AppInfo {
+                    id: found.to_string_lossy().to_string(),
+                    display_name: display,
+                    pid: None,
+                    running: false,
+                    source: AppSource::StartMenu,
+                    windows: Vec::new(),
+                });
+            }
             let names: Vec<String> = apps
                 .iter()
                 .take(12)
@@ -333,12 +344,19 @@ fn file_stem(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-/// Start Menu shortcuts, keyed by display name. Folders that only contain
-/// uninstallers are skipped: launching one of those is never what a task means.
+/// Start Menu, Desktop shortcuts, and Windows Registry `App Paths`, keyed by display name.
+/// Folders that only contain uninstallers are skipped: launching one of those is never what a task means.
 fn start_menu_entries() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for root in start_menu_roots() {
         scan_dir(&root, 0, &mut out);
+    }
+    for root in desktop_roots() {
+        scan_dir_with_depth(&root, 0, 1, &mut out);
+    }
+    #[cfg(windows)]
+    {
+        collect_registry_app_paths(&mut out);
     }
     out.sort_by_key(|entry| entry.0.to_lowercase());
     out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
@@ -356,11 +374,156 @@ fn start_menu_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn desktop_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        roots.push(Path::new(&profile).join("Desktop"));
+    }
+    if let Ok(onedrive) = std::env::var("OneDrive") {
+        roots.push(Path::new(&onedrive).join("Desktop"));
+    }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        roots.push(Path::new(&public).join("Desktop"));
+    }
+    roots
+}
+
+fn find_on_path(needle: &str) -> Option<PathBuf> {
+    if needle.contains('\\') || needle.contains('/') {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let has_ext = Path::new(needle).extension().is_some();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(needle);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !has_ext {
+            let exe = dir.join(format!("{needle}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn collect_registry_app_paths(out: &mut Vec<(String, PathBuf)>) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\0"
+        .encode_utf16()
+        .collect();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let mut hkey = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey)
+        };
+        if opened.is_err() {
+            continue;
+        }
+        let mut idx = 0u32;
+        loop {
+            if out.len() >= MAX_ENTRIES {
+                break;
+            }
+            let mut name_buf = [0u16; 260];
+            let mut name_len = name_buf.len() as u32;
+            let res = unsafe {
+                RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if res.is_err() {
+                break;
+            }
+            idx += 1;
+            let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let mut child_wide: Vec<u16> = key_name.encode_utf16().collect();
+            child_wide.push(0);
+            let mut child_key = HKEY::default();
+            if unsafe {
+                RegOpenKeyExW(
+                    hkey,
+                    PCWSTR(child_wide.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut child_key,
+                )
+            }
+            .is_ok()
+            {
+                let mut val_type = REG_VALUE_TYPE::default();
+                let mut data_buf = [0u8; 1024];
+                let mut data_len = data_buf.len() as u32;
+                let q = unsafe {
+                    RegQueryValueExW(
+                        child_key,
+                        PCWSTR::null(),
+                        None,
+                        Some(&mut val_type),
+                        Some(data_buf.as_mut_ptr()),
+                        Some(&mut data_len),
+                    )
+                };
+                unsafe {
+                    let _ = RegCloseKey(child_key);
+                }
+                if q.is_ok() && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) && data_len >= 2 {
+                    let u16_slice: Vec<u16> = data_buf[..data_len as usize]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    let raw = String::from_utf16_lossy(&u16_slice)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    if !raw.is_empty() {
+                        let exe_path = PathBuf::from(&raw);
+                        if exe_path.is_file() {
+                            let stem = file_stem(&key_name);
+                            if !stem.to_lowercase().contains("uninstall") {
+                                out.push((stem, exe_path));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 const MAX_SCAN_DEPTH: usize = 4;
-const MAX_ENTRIES: usize = 512;
+const MAX_ENTRIES: usize = 2048;
 
 fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
-    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_ENTRIES {
+    scan_dir_with_depth(dir, depth, MAX_SCAN_DEPTH, out);
+}
+
+fn scan_dir_with_depth(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) {
+    if depth > max_depth || out.len() >= MAX_ENTRIES {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -376,7 +539,7 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
             if name.to_lowercase().contains("uninstall") {
                 continue;
             }
-            scan_dir(&path, depth + 1, out);
+            scan_dir_with_depth(&path, depth + 1, max_depth, out);
             continue;
         }
         if !name.to_lowercase().ends_with(".lnk") {
