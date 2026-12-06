@@ -55,8 +55,18 @@ mod imp {
         WS_POPUP,
     };
 
-    pub const BAR_WIDTH: i32 = 528;
+    pub const BAR_WIDTH: i32 = 608;
     pub const BAR_HEIGHT: i32 = 50;
+
+    /// The `[● 录制]` / `[■ 停止]` human demonstration recorder button rect, in client coordinates.
+    pub fn record_rect() -> RECT {
+        RECT {
+            left: BAR_WIDTH - 284,
+            top: 8,
+            right: BAR_WIDTH - 214,
+            bottom: 42,
+        }
+    }
 
     /// The `[AI 控]` / `[人工控]` control-lease switch rect, in client coordinates.
     pub fn control_rect() -> RECT {
@@ -105,6 +115,7 @@ mod imp {
     /// Which interactive zone a client point falls into. Pure, testable.
     #[derive(Clone, Copy, PartialEq, Debug)]
     pub enum Zone {
+        RecordToggle,
         ControlToggle,
         TeachToggle,
         Power,
@@ -114,7 +125,9 @@ mod imp {
     }
 
     pub fn zone_at(x: i32, y: i32) -> Zone {
-        if rect_contains(&control_rect(), x, y) {
+        if rect_contains(&record_rect(), x, y) {
+            Zone::RecordToggle
+        } else if rect_contains(&control_rect(), x, y) {
             Zone::ControlToggle
         } else if rect_contains(&teach_rect(), x, y) {
             Zone::TeachToggle
@@ -404,6 +417,7 @@ mod imp {
             let _ = SetTimer(Some(hwnd), 1, 70, None);
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            crate::supervise::update_bar_bounds(left, top, left + BAR_WIDTH, top + BAR_HEIGHT);
             let _ = init_tx.send(true);
 
             let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
@@ -529,6 +543,11 @@ mod imp {
                 let mut pt = point_from_lparam(lparam);
                 screen_to_client(hwnd, &mut pt);
                 match zone_at(pt.x, pt.y) {
+                    Zone::RecordToggle => {
+                        let _ = crate::supervise::toggle_recording();
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                    }
                     Zone::ControlToggle => {
                         let _ = crate::supervise::toggle_control_owner();
                         let _ =
@@ -549,6 +568,12 @@ mod imp {
                 // OS drag finished: persist the new position for next time.
                 let mut rect = RECT::default();
                 if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    crate::supervise::update_bar_bounds(
+                        rect.left,
+                        rect.top,
+                        rect.right,
+                        rect.bottom,
+                    );
                     crate::supervise::persist_position(rect.left, rect.top);
                 }
                 LRESULT(0)
@@ -659,9 +684,16 @@ mod imp {
         FillRect(mem_dc, &full_rect, black_brush);
         let _ = DeleteObject(HGDIOBJ(black_brush.0));
 
-        // 2. Dark pill body with a mode-colored border.
+        // 2. Dark pill body with a mode-colored border (ruby-red when recording).
+        let recording = crate::recorder::is_recording();
+        let rec_steps = crate::recorder::live_step_count();
+        let effective_accent = if recording {
+            COLORREF(0x005050FF) // Ruby red BGR
+        } else {
+            mode.accent()
+        };
         let bg_brush = CreateSolidBrush(COLORREF(0x001E1816)); // BGR: R=22, G=24, B=30
-        let border_pen = CreatePen(PS_SOLID, 1, mode.accent());
+        let border_pen = CreatePen(PS_SOLID, 1, effective_accent);
         let old_brush = SelectObject(mem_dc, HGDIOBJ(bg_brush.0));
         let old_pen = SelectObject(mem_dc, HGDIOBJ(border_pen.0));
 
@@ -672,11 +704,11 @@ mod imp {
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
         let _ = DeleteObject(HGDIOBJ(border_pen.0));
 
-        // 3. Status dot in the accent color; running breathes, others hold.
-        let accent = mode.accent().0; // 0x00BBGGRR
+        // 3. Status dot in the accent color; running or recording breathes, others hold.
+        let accent = effective_accent.0; // 0x00BBGGRR
         let base_g = (accent >> 8) & 0xFF;
         let base_r = accent & 0xFF;
-        let pulse = if mode == RunMode::Running && !idle {
+        let pulse = if recording || (mode == RunMode::Running && !idle) {
             breath as u32
         } else {
             0
@@ -703,28 +735,32 @@ mod imp {
         SelectObject(mem_dc, HGDIOBJ(font_title.0));
         SetTextColor(mem_dc, COLORREF(0x00FFFFFF)); // White
 
-        let title_text: Vec<u16> = match mode {
-            RunMode::Paused if manual_hold => "CUA-HUB 人工操控 · AI 已锁定".to_string(),
-            RunMode::Paused => {
-                if max_steps > 0 {
-                    format!("CUA-HUB 人工接管 · Step {step}/{max_steps}")
-                } else {
-                    "CUA-HUB 人工接管中".to_string()
+        let title_text: Vec<u16> = if recording {
+            format!("● CUA-HUB 演示录制中 · {rec_steps} 步")
+        } else {
+            match mode {
+                RunMode::Paused if manual_hold => "CUA-HUB 人工操控 · AI 已锁定".to_string(),
+                RunMode::Paused => {
+                    if max_steps > 0 {
+                        format!("CUA-HUB 人工接管 · Step {step}/{max_steps}")
+                    } else {
+                        "CUA-HUB 人工接管中".to_string()
+                    }
                 }
+                RunMode::Stopped => "CUA-HUB 已停止".to_string(),
+                RunMode::Running if idle => "CUA-HUB 待机 · AI 就绪".to_string(),
+                RunMode::Running if max_steps > 0 => {
+                    format!("CUA-HUB AI 操控中 · Step {step}/{max_steps}")
+                }
+                RunMode::Running => "CUA-HUB AI 操控中".to_string(),
             }
-            RunMode::Stopped => "CUA-HUB 已停止".to_string(),
-            RunMode::Running if idle => "CUA-HUB 待机 · AI 就绪".to_string(),
-            RunMode::Running if max_steps > 0 => {
-                format!("CUA-HUB AI 操控中 · Step {step}/{max_steps}")
-            }
-            RunMode::Running => "CUA-HUB AI 操控中".to_string(),
         }
         .encode_utf16()
         .collect();
         let mut title_rect = RECT {
             left: 38,
             top: 8,
-            right: control_rect().left - 8,
+            right: record_rect().left - 8,
             bottom: 24,
         };
         DrawTextW(
@@ -736,19 +772,25 @@ mod imp {
 
         let font_sub = create_gdi_font(10, FW_NORMAL);
         SelectObject(mem_dc, HGDIOBJ(font_sub.0));
-        SetTextColor(mem_dc, mode.accent());
+        SetTextColor(mem_dc, effective_accent);
 
-        let status_str = match mode {
-            RunMode::Paused if manual_hold => "点右侧 [人工控] 或 Ctrl+Alt+M 交还 AI · 不抢鼠标",
-            RunMode::Paused => "松手后自动恢复，或点 [人工控] / Ctrl+Alt+M 切换",
-            RunMode::Stopped => mode.status_text(),
-            RunMode::Running => {
-                if idle {
-                    "Ctrl+Alt+M 切权 · Ctrl+Alt+T 教学 · 拖动移动"
-                } else if status.is_empty() {
-                    "AI 正在执行桌面操作..."
-                } else {
-                    status
+        let status_str = if recording {
+            "点右侧 [■ 停止] 或按 Ctrl+Alt+R 生成微技能"
+        } else {
+            match mode {
+                RunMode::Paused if manual_hold => {
+                    "点 [人工控] 或 Ctrl+Alt+M 交还 AI · Ctrl+Alt+R 录制"
+                }
+                RunMode::Paused => "松手后自动恢复，或点 [人工控] / Ctrl+Alt+M 切换",
+                RunMode::Stopped => mode.status_text(),
+                RunMode::Running => {
+                    if idle {
+                        "Ctrl+Alt+R 录制 · Ctrl+Alt+M 切权 · Ctrl+Alt+T 教学"
+                    } else if status.is_empty() {
+                        "AI 正在执行桌面操作..."
+                    } else {
+                        status
+                    }
                 }
             }
         };
@@ -756,7 +798,7 @@ mod imp {
         let mut sub_rect = RECT {
             left: 38,
             top: 26,
-            right: control_rect().left - 8,
+            right: record_rect().left - 8,
             bottom: 42,
         };
         DrawTextW(
@@ -766,9 +808,26 @@ mod imp {
             DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER,
         );
 
-        // 5. Interactive buttons: Control lease switch, Teach toggle, Power, Close.
+        // 5. Interactive buttons: Record toggle, Control lease switch, Teach toggle, Power, Close.
         let font_btn = create_gdi_font(11, FW_BOLD);
         SelectObject(mem_dc, HGDIOBJ(font_btn.0));
+
+        let (rec_bg, rec_border, rec_fg, rec_label) = if recording {
+            (
+                COLORREF(0x001E1A42),
+                COLORREF(0x005050FF),
+                COLORREF(0x00A0A0FF),
+                "■ 停止",
+            )
+        } else {
+            (
+                COLORREF(0x0024222A),
+                COLORREF(0x00605A78),
+                COLORREF(0x00C8C0E8),
+                "● 录制",
+            )
+        };
+        draw_pill_button(mem_dc, record_rect(), rec_bg, rec_border, rec_fg, rec_label);
 
         let (ctrl_bg, ctrl_border, ctrl_fg, ctrl_label) = if mode == RunMode::Running {
             (
@@ -965,13 +1024,19 @@ mod imp {
 #[cfg(all(test, windows))]
 mod tests {
     use super::imp::{
-        close_rect, control_rect, point_from_lparam, power_rect, rect_contains, teach_rect,
-        zone_at, Zone, BAR_HEIGHT, BAR_WIDTH,
+        close_rect, control_rect, point_from_lparam, power_rect, record_rect, rect_contains,
+        teach_rect, zone_at, Zone, BAR_HEIGHT, BAR_WIDTH,
     };
 
     #[test]
     fn buttons_live_inside_the_bar() {
-        let rects = [control_rect(), teach_rect(), power_rect(), close_rect()];
+        let rects = [
+            record_rect(),
+            control_rect(),
+            teach_rect(),
+            power_rect(),
+            close_rect(),
+        ];
         for r in rects {
             assert!(r.left >= 0 && r.right <= BAR_WIDTH, "button x within bar");
             assert!(r.top >= 0 && r.bottom <= BAR_HEIGHT, "button y within bar");
@@ -991,10 +1056,12 @@ mod tests {
 
     #[test]
     fn zone_hit_testing_routes_clicks() {
+        let rec = record_rect();
         let ctrl = control_rect();
         let teach = teach_rect();
         let p = power_rect();
         let c = close_rect();
+        assert_eq!(zone_at(rec.left + 2, rec.top + 2), Zone::RecordToggle);
         assert_eq!(zone_at(ctrl.left + 2, ctrl.top + 2), Zone::ControlToggle);
         assert_eq!(zone_at(teach.left + 2, teach.top + 2), Zone::TeachToggle);
         assert_eq!(zone_at(p.left + 2, p.top + 2), Zone::Power);

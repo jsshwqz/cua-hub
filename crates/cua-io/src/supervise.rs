@@ -16,7 +16,7 @@
 //! 非 Windows 平台编译为 no-op。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cua_core::{Error, Result};
@@ -45,6 +45,32 @@ pub struct Supervision {
 static HUB: Mutex<Option<Arc<Supervision>>> = Mutex::new(None);
 static GLOBAL_STATE: OnceLock<Arc<TakeoverState>> = OnceLock::new();
 static EXPLICITLY_DISABLED: AtomicBool = AtomicBool::new(false);
+static BAR_HAS_BOUNDS: AtomicBool = AtomicBool::new(false);
+static BAR_LEFT: AtomicI32 = AtomicI32::new(0);
+static BAR_TOP: AtomicI32 = AtomicI32::new(0);
+static BAR_RIGHT: AtomicI32 = AtomicI32::new(0);
+static BAR_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+/// Update the screen-space rectangle of the supervision bar for hit-exclusion during recording.
+pub fn update_bar_bounds(left: i32, top: i32, right: i32, bottom: i32) {
+    BAR_LEFT.store(left, Ordering::Relaxed);
+    BAR_TOP.store(top, Ordering::Relaxed);
+    BAR_RIGHT.store(right, Ordering::Relaxed);
+    BAR_BOTTOM.store(bottom, Ordering::Relaxed);
+    BAR_HAS_BOUNDS.store(true, Ordering::Release);
+}
+
+/// Returns `true` when `(x, y)` lands inside the visible supervision control bar.
+pub fn is_point_in_bar(x: i32, y: i32) -> bool {
+    if !BAR_HAS_BOUNDS.load(Ordering::Acquire) || !is_bar_visible() {
+        return false;
+    }
+    let l = BAR_LEFT.load(Ordering::Relaxed);
+    let t = BAR_TOP.load(Ordering::Relaxed);
+    let r = BAR_RIGHT.load(Ordering::Relaxed);
+    let b = BAR_BOTTOM.load(Ordering::Relaxed);
+    x >= l && x < r && y >= t && y < b
+}
 
 fn current_hub() -> Option<Arc<Supervision>> {
     HUB.lock().ok().and_then(|hub| hub.clone())
@@ -190,6 +216,55 @@ pub fn toggle_teach_mode() -> ControlPreferences {
     }
     refresh_bar();
     prefs
+}
+
+/// Lazily mounts the supervision hub & low-level hooks when starting a demo recording.
+pub fn ensure_for_recording() -> Option<Arc<Supervision>> {
+    if let Some(existing) = current_hub() {
+        existing.enable();
+        return Some(existing);
+    }
+    if EXPLICITLY_DISABLED.load(Ordering::Relaxed) || !supervise_env_enabled() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let sup = create("", 0);
+        if let Ok(mut hub) = HUB.lock() {
+            *hub = Some(sup.clone());
+        }
+        Some(sup)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Start human demonstration recording, handing desktop control lease to the human operator.
+pub fn start_recording(name: Option<&str>) -> Result<crate::recorder::RecorderStatus> {
+    let _ = ensure_for_recording();
+    let _ = set_owner(ControlOwner::Human);
+    let status = crate::recorder::start_recording(name)?;
+    refresh_bar();
+    Ok(status)
+}
+
+/// Stop active human demonstration recording and refresh the supervision bar.
+pub fn stop_recording() -> Result<crate::recorder::RecordedSession> {
+    let res = crate::recorder::stop_recording();
+    refresh_bar();
+    res
+}
+
+/// Toggle human demonstration recording (`Ctrl+Alt+R` / `[● 录制]`/`[■ 停止]`).
+pub fn toggle_recording() -> Result<crate::recorder::RecorderStatus> {
+    if crate::recorder::is_recording() {
+        let _ = stop_recording()?;
+        Ok(crate::recorder::recorder_status())
+    } else {
+        start_recording(None)
+    }
 }
 
 pub fn sync_policy_settings() {

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.3-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.3"></a>
+  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.4-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.4"></a>
   <a href="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml"><img src="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34D399.svg?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-818CF8.svg?style=flat-square" alt="Platforms">

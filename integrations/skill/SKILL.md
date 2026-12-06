@@ -1,9 +1,9 @@
 ---
 name: cua-hub
 description: Drive Windows, Linux, and macOS desktops or browsers safely via MCP tools or CLI — screenshot, window_state (mode=diff), UIA/AT-SPI2 semantic controls, 4-mode native CDP browser, then chains, and Antigravity HITL pause/resume. Use when the user asks to inspect/operate desktop apps, automate web pages, capture windows, or replay recorded runs.
-version: "0.2.3"
+version: "0.2.4"
 license: MIT
-compatibility: Requires the `cua-hub` native binary (`v0.2.3+`) installed in PATH or configured via MCP (`cua-hub serve --tools super|core|all`). Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
+compatibility: Requires the `cua-hub` native binary (`v0.2.4+`) installed in PATH or configured via MCP (`cua-hub serve --tools super|core|all`). Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
 ---
 
 # cua-hub — Computer Use Operating System for Agents

@@ -155,6 +155,33 @@ rl.on("line", (line) => {
         tool: "pointer_control",
         args: { action: "release", policy: "manual", motion: "smooth" },
       });
+
+      const recStart = await byName.get("cua_hub_skill").execute({
+        action: "record_start",
+        name: "export_flow",
+      });
+      assert.equal(recStart.ok, true);
+      assert.deepEqual(JSON.parse(recStart.result), {
+        tool: "skill",
+        args: { action: "record_start", name: "export_flow" },
+      });
+
+      const recStop = await byName.get("cua_hub_skill").execute({
+        action: "record_stop",
+        name: "export_flow",
+        params_json: '{"report":"Q4"}',
+        auto_parameterize: true,
+      });
+      assert.equal(recStop.ok, true);
+      assert.deepEqual(JSON.parse(recStop.result), {
+        tool: "skill",
+        args: {
+          action: "record_stop",
+          name: "export_flow",
+          params: { report: "Q4" },
+          auto_parameterize: true,
+        },
+      });
     } finally {
       await bridge.close();
     }

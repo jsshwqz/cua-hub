@@ -26,6 +26,10 @@ pub struct CompiledSkill {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub params: Vec<String>,
+    /// Default parameter values captured during human demonstration recording (`v0.2.4+`).
+    /// Callers may omit parameters that have defaults or override them via `vars`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub defaults: HashMap<String, String>,
     #[serde(default)]
     pub steps: Vec<CompiledStep>,
     /// Optional declarative `run_flow` step sequence (v0.2.3+ MCP skills).
@@ -34,6 +38,9 @@ pub struct CompiledSkill {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_steps: Vec<Value>,
 }
+
+#[cfg(test)]
+pub(crate) static TEST_SKILL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Default directory for compiled deterministic skills (`data/skills` or `CUA_HUB_SKILLS_DIR`).
 pub fn skills_dir() -> PathBuf {
@@ -164,6 +171,7 @@ pub fn compile_from_steps_jsonl(
         source_run: run_dir.display().to_string(),
         description: String::new(),
         params: used_params.into_iter().collect(),
+        defaults: HashMap::new(),
         steps: compiled,
         flow_steps: Vec::new(),
     })
@@ -198,6 +206,7 @@ pub fn compile_from_flow_steps(
         source_run: "run_flow".to_string(),
         description: description.trim().to_string(),
         params: used_params.into_iter().collect(),
+        defaults: HashMap::new(),
         steps: Vec::new(),
         flow_steps: compiled_flow,
     })
@@ -253,16 +262,20 @@ pub fn render_skill_flow_steps(
     skill: &CompiledSkill,
     vars: &HashMap<String, String>,
 ) -> Result<Vec<Value>> {
+    let mut effective = skill.defaults.clone();
+    for (k, v) in vars {
+        effective.insert(k.clone(), v.clone());
+    }
     for p in &skill.params {
-        if !vars.contains_key(p) {
+        if !effective.contains_key(p) {
             bail!("missing required skill parameter `{p}`");
         }
     }
     let mut rendered = Vec::with_capacity(skill.flow_steps.len());
     for step in &skill.flow_steps {
         let mut val = step.clone();
-        if !vars.is_empty() {
-            substitute_vars_in_value(&mut val, vars);
+        if !effective.is_empty() {
+            substitute_vars_in_value(&mut val, &effective);
         }
         rendered.push(val);
     }
@@ -337,6 +350,38 @@ pub async fn run_compiled_skill(
 ) -> Result<()> {
     let dir = skills_dir();
     let skill = load_skill(&dir, name)?;
+    if !skill.flow_steps.is_empty() {
+        let rendered = render_skill_flow_steps(&skill, vars)?;
+        println!(
+            "skill `{}`: {} semantic flow steps (0 LLM tokens)",
+            skill.name,
+            rendered.len()
+        );
+        for (idx, st) in rendered.iter().enumerate() {
+            println!("[{:02}] {}", idx, st);
+        }
+        if dry_run {
+            return Ok(());
+        }
+        let res = crate::mcp::call_tool_direct(
+            "run_flow",
+            &serde_json::json!({
+                "steps": rendered,
+                "background_preferred": true,
+            }),
+        )
+        .await;
+        let text = res["content"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or("{}");
+        println!("{text}");
+        if res["isError"].as_bool().unwrap_or(false) {
+            bail!("flow skill `{}` failed: {text}", skill.name);
+        }
+        return Ok(());
+    }
     let actions = render_skill_actions(&skill, vars)?;
 
     println!(

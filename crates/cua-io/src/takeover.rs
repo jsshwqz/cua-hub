@@ -186,6 +186,7 @@ impl TakeoverState {
     pub fn auto_resume_if_idle(&self) -> bool {
         if self.status() != PAUSED
             || self.manual_hold.load(Ordering::Relaxed)
+            || crate::recorder::is_recording()
             || crate::control::current_policy() != ControlPolicy::AutoYield
         {
             return false;
@@ -224,8 +225,9 @@ mod imp {
 
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, RegisterHotKey, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_CONTROL, VK_MENU,
+        GetAsyncKeyState, GetKeyState, RegisterHotKey, SendInput, INPUT, INPUT_KEYBOARD,
+        KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_CAPITAL,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT,
@@ -243,9 +245,28 @@ mod imp {
             // keystrokes never do. Only the latter mean "a human is typing".
             // `flags`/`LLKHF_INJECTED` are `KBDLLHOOKSTRUCT_FLAGS` newtypes
             // over u32, so compare the raw bits.
-            if kb.flags.0 & LLKHF_INJECTED.0 == 0 && crate::supervise::supervision_enabled() {
-                if let Some(st) = super::shared_state() {
-                    st.note_human_input(now_ms());
+            if kb.flags.0 & LLKHF_INJECTED.0 == 0 {
+                let ts = now_ms();
+                if crate::supervise::supervision_enabled() {
+                    if let Some(st) = super::shared_state() {
+                        st.note_human_input(ts);
+                    }
+                }
+                if crate::recorder::is_recording() {
+                    let down =
+                        |vk: VIRTUAL_KEY| (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0;
+                    let modifiers = crate::recorder::Modifiers {
+                        ctrl: down(VK_CONTROL),
+                        alt: down(VK_MENU),
+                        shift: down(VK_SHIFT),
+                        win: down(VK_LWIN) || down(VK_RWIN),
+                        caps_lock: (GetKeyState(VK_CAPITAL.0 as i32) as u16) & 0x0001 != 0,
+                    };
+                    crate::recorder::push_hook_event(crate::recorder::RawInputEvent::KeyDown {
+                        vk: kb.vkCode as u16,
+                        modifiers,
+                        ts_ms: ts,
+                    });
                 }
             }
         }
@@ -263,9 +284,47 @@ mod imp {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             // MSLLHOOKSTRUCT.flags uses LLMHF_INJECTED (0x01) / LLMHF_LOWER_IL_INJECTED (0x02),
             // NOT LLKHF_INJECTED (0x10).
-            if !is_injected_mouse_event(ms.flags) && crate::supervise::supervision_enabled() {
-                if let Some(st) = super::shared_state() {
-                    st.note_human_input(now_ms());
+            if !is_injected_mouse_event(ms.flags) {
+                let ts = now_ms();
+                if crate::supervise::supervision_enabled() {
+                    if let Some(st) = super::shared_state() {
+                        st.note_human_input(ts);
+                    }
+                }
+                if crate::recorder::is_recording() {
+                    let ev = match msg {
+                        WM_LBUTTONDOWN => Some(crate::recorder::RawInputEvent::MouseClick {
+                            x: ms.pt.x,
+                            y: ms.pt.y,
+                            button: cua_core::MouseButton::Left,
+                            ts_ms: ts,
+                        }),
+                        WM_RBUTTONDOWN => Some(crate::recorder::RawInputEvent::MouseClick {
+                            x: ms.pt.x,
+                            y: ms.pt.y,
+                            button: cua_core::MouseButton::Right,
+                            ts_ms: ts,
+                        }),
+                        WM_MBUTTONDOWN => Some(crate::recorder::RawInputEvent::MouseClick {
+                            x: ms.pt.x,
+                            y: ms.pt.y,
+                            button: cua_core::MouseButton::Middle,
+                            ts_ms: ts,
+                        }),
+                        WM_MOUSEWHEEL => {
+                            let delta = ((ms.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32;
+                            Some(crate::recorder::RawInputEvent::MouseWheel {
+                                x: ms.pt.x,
+                                y: ms.pt.y,
+                                delta_y: delta,
+                                ts_ms: ts,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(raw) = ev {
+                        crate::recorder::push_hook_event(raw);
+                    }
                 }
             }
         }
@@ -277,6 +336,7 @@ mod imp {
     const HK_BAR: i32 = 3;
     const HK_CONTROL_SWITCH: i32 = 4;
     const HK_TEACH_TOGGLE: i32 = 5;
+    const HK_RECORD_TOGGLE: i32 = 6;
 
     /// Drives the hook + hotkey message loop for the process lifetime. The
     /// hooks and hotkeys die with the process — the supervision hub that owns
@@ -326,6 +386,12 @@ mod imp {
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('T' as u16),
             );
+            let _ = RegisterHotKey(
+                None,
+                HK_RECORD_TOGGLE,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                u32::from('R' as u16),
+            );
 
             let mut msg = MSG::default();
             loop {
@@ -358,6 +424,9 @@ mod imp {
                             }
                             HK_TEACH_TOGGLE => {
                                 let _ = crate::supervise::toggle_teach_mode();
+                            }
+                            HK_RECORD_TOGGLE => {
+                                let _ = crate::supervise::toggle_recording();
                             }
                             _ => {}
                         }

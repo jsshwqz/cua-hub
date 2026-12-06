@@ -455,6 +455,116 @@ pub fn focused_element() -> Result<Option<UiNode>> {
     }
 }
 
+/// Semantic accessibility hit resolved at a screen coordinate or keyboard focus.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointHit {
+    pub node: UiNode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    pub is_password: bool,
+}
+
+/// Pure hit-tester over an accessibility snapshot: selects the smallest-area
+/// visible node containing `(x, y)` (preferring leaf/interactive controls over
+/// large window/pane wrappers) and extracts its nearest named ancestor container.
+pub fn best_node_at_point(nodes: &[UiNode], x: i32, y: i32) -> Option<PointHit> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_rank: (u8, i64, usize) = (u8::MAX, i64::MAX, 0);
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let (nx, ny, nw, nh) = node.rect;
+        if nw <= 0 || nh <= 0 {
+            continue;
+        }
+        if x < nx || x >= nx.saturating_add(nw) || y < ny || y >= ny.saturating_add(nh) {
+            continue;
+        }
+        let area = (nw as i64).saturating_mul(nh as i64);
+        let wrapper_penalty = if matches!(
+            node.control_type.as_str(),
+            "Window" | "Pane" | "Group" | "Custom" | "Document" | "Frame" | "Application"
+        ) && node.automation_id.is_empty()
+        {
+            1u8
+        } else {
+            0u8
+        };
+        let candidate_rank = (wrapper_penalty, area, usize::MAX - node.depth);
+        if candidate_rank < best_rank {
+            best_rank = candidate_rank;
+            best_idx = Some(idx);
+        }
+    }
+
+    let hit_idx = best_idx?;
+    let hit = nodes[hit_idx].clone();
+    let mut container = None;
+    let mut target_depth = hit.depth;
+    for prev in nodes[..hit_idx].iter().rev() {
+        if prev.depth < target_depth {
+            target_depth = prev.depth;
+            if !prev.name.trim().is_empty()
+                && matches!(
+                    prev.control_type.as_str(),
+                    "Dialog"
+                        | "Group"
+                        | "ToolBar"
+                        | "Menu"
+                        | "MenuBar"
+                        | "TabItem"
+                        | "Panel"
+                        | "Pane"
+                )
+            {
+                container = Some(prev.name.clone());
+                break;
+            }
+        }
+    }
+    let is_password = hit.control_type.eq_ignore_ascii_case("PasswordText")
+        || hit.name.to_ascii_lowercase().contains("password")
+        || hit.name.contains("密码");
+    Some(PointHit {
+        node: hit,
+        container,
+        is_password,
+    })
+}
+
+/// Resolve the semantic accessibility control under screen coordinates `(x, y)`.
+pub fn node_at_point(
+    x: i32,
+    y: i32,
+    window: Option<(u32, &str, &str, u32)>,
+) -> Result<Option<PointHit>> {
+    #[cfg(windows)]
+    {
+        let _ = window;
+        imp::point_hit(x, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let snap = match window {
+            Some((id, app, title, pid)) => snapshot_window(id, app, title, pid, 400, 10)?,
+            None => snapshot(400, 10)?,
+        };
+        Ok(best_node_at_point(&snap.nodes, x, y))
+    }
+}
+
+/// Resolve the semantic accessibility control currently holding keyboard focus,
+/// including `is_password` and parent container context.
+pub fn focused_point_hit() -> Result<Option<PointHit>> {
+    #[cfg(windows)]
+    {
+        imp::focused_hit()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
 /// What happened when a secondary action was performed. `state` is read back
 /// from the control afterwards so the caller can verify instead of assuming.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1223,6 +1333,66 @@ mod imp {
         Ok(unsafe { automation.GetFocusedElement() }
             .ok()
             .map(|el| element_to_node(&el)))
+    }
+
+    pub fn focused_hit() -> Result<Option<super::PointHit>> {
+        let automation = create_automation(800)?;
+        let Ok(el) = (unsafe { automation.GetFocusedElement() }) else {
+            return Ok(None);
+        };
+        Ok(Some(build_point_hit(&automation, &el)))
+    }
+
+    pub fn point_hit(x: i32, y: i32) -> Result<Option<super::PointHit>> {
+        use windows::Win32::Foundation::POINT;
+        let automation = create_automation(800)?;
+        let Ok(el) = (unsafe { automation.ElementFromPoint(POINT { x, y }) }) else {
+            return Ok(None);
+        };
+        Ok(Some(build_point_hit(&automation, &el)))
+    }
+
+    fn build_point_hit(
+        automation: &windows::Win32::UI::Accessibility::IUIAutomation,
+        el: &IUIAutomationElement,
+    ) -> super::PointHit {
+        let node = element_to_node(el);
+        let is_password = unsafe { el.CurrentIsPassword() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let mut container = None;
+        if let Ok(walker) = unsafe { automation.RawViewWalker() } {
+            let mut cur = el.clone();
+            for _ in 0..4 {
+                let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+                    break;
+                };
+                let ctype = unsafe { parent.CurrentControlType() }
+                    .map(|id| control_type_name(id.0 as u32))
+                    .unwrap_or("Unknown");
+                if ctype == "Window" {
+                    break;
+                }
+                let pname = unsafe { parent.CurrentName() }
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if !pname.trim().is_empty()
+                    && matches!(
+                        ctype,
+                        "Dialog" | "Group" | "ToolBar" | "Menu" | "MenuBar" | "TabItem" | "Pane"
+                    )
+                {
+                    container = Some(pname);
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        super::PointHit {
+            node,
+            container,
+            is_password,
+        }
     }
 
     /// Selection and document text via the Text pattern.
@@ -2508,5 +2678,29 @@ mod tests {
         };
         assert_eq!(report.witness(false).disposition, RetryDisposition::Done);
         assert_eq!(report.witness(true).disposition, RetryDisposition::Done);
+    }
+
+    #[test]
+    fn best_node_at_point_prefers_smallest_interactive_control_and_finds_container() {
+        let mut win = sample_node(0, "Window", "App");
+        win.depth = 0;
+        win.rect = (0, 0, 800, 600);
+
+        let mut toolbar = sample_node(1, "ToolBar", "Main Toolbar");
+        toolbar.depth = 1;
+        toolbar.rect = (0, 0, 800, 48);
+
+        let mut save_btn = sample_node(2, "Button", "Save");
+        save_btn.depth = 2;
+        save_btn.automation_id = "BtnSave".into();
+        save_btn.rect = (20, 8, 64, 32);
+
+        let nodes = vec![win, toolbar, save_btn];
+        let hit = super::best_node_at_point(&nodes, 40, 20).expect("hit save button");
+        assert_eq!(hit.node.control_type, "Button");
+        assert_eq!(hit.node.name, "Save");
+        assert_eq!(hit.container.as_deref(), Some("Main Toolbar"));
+        assert!(!hit.is_password);
+        assert!(super::best_node_at_point(&nodes, 900, 900).is_none());
     }
 }

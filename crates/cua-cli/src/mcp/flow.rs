@@ -313,6 +313,7 @@ pub async fn run_flow(args: &Value) -> Value {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let background_preferred = args["background_preferred"].as_bool().unwrap_or(true);
+    let self_heal = args["self_heal"].as_bool().unwrap_or(true);
     let settle_ms = args["settle_ms"]
         .as_u64()
         .unwrap_or(DEFAULT_FLOW_SETTLE_MS)
@@ -326,7 +327,7 @@ pub async fn run_flow(args: &Value) -> Value {
         };
         if !is_supported_op(&op) {
             return tool_err(format!(
-                "step {i} has unsupported op `{op}`; supported: focus, click, invoke, type, set_value, fill_form, key, secondary, navigate, wait_for, assert, extract, clipboard_set, clipboard_get, pause_for_human"
+                "step {i} has unsupported op `{op}`; supported: focus, click, invoke, type, set_value, fill_form, key, scroll, secondary, navigate, wait_for, assert, extract, clipboard_set, clipboard_get, pause_for_human"
             ));
         }
         if let Some(sel) = step["selector"].as_str() {
@@ -340,6 +341,7 @@ pub async fn run_flow(args: &Value) -> Value {
     let mut ledger_steps: Vec<Value> = Vec::with_capacity(steps_arr.len());
     let mut extracted: HashMap<String, Value> = HashMap::new();
     let mut verified_effects: usize = 0;
+    let mut healed_steps: usize = 0;
     let mut failed: Option<(usize, String)> = None;
     let mut active_window = default_window.clone();
     let mut active_session = default_session_id.clone();
@@ -402,6 +404,7 @@ pub async fn run_flow(args: &Value) -> Value {
         let step_bg = step["background_preferred"]
             .as_bool()
             .unwrap_or(background_preferred);
+        let step_heal = step["self_heal"].as_bool().unwrap_or(self_heal);
 
         if op == "pause_for_human" {
             let reason = step["reason"]
@@ -451,6 +454,7 @@ pub async fn run_flow(args: &Value) -> Value {
             step_sid.as_deref(),
             step_obs.as_deref(),
             step_bg,
+            step_heal,
             &mut extracted,
             &mut active_window,
             &mut active_session,
@@ -459,16 +463,24 @@ pub async fn run_flow(args: &Value) -> Value {
 
         let ok = !is_err(&res);
         let detail = result_text(&res);
+        let healed = ok && detail.contains("[healed_via=");
+        if healed {
+            healed_steps += 1;
+        }
         if ok && (detail.contains("effect=changed") || detail.contains("\"ok\":true")) {
             verified_effects += 1;
         }
         let compact_detail: String = detail.chars().take(280).collect();
-        ledger_steps.push(json!({
+        let mut step_entry = json!({
             "step": idx,
             "op": op,
             "ok": ok,
             "detail": compact_detail,
-        }));
+        });
+        if healed {
+            step_entry["healed"] = json!(true);
+        }
+        ledger_steps.push(step_entry);
 
         if !ok {
             let optional = step["optional"].as_bool().unwrap_or(false);
@@ -485,6 +497,7 @@ pub async fn run_flow(args: &Value) -> Value {
         "planned": steps_arr.len(),
         "elapsed_ms": started.elapsed().as_millis() as u64,
         "verified_effects": verified_effects,
+        "healed_steps": healed_steps,
         "background_preferred": background_preferred,
         "steps": ledger_steps,
     });
@@ -549,6 +562,7 @@ fn is_supported_op(op: &str) -> bool {
             | "set_value"
             | "fill_form"
             | "key"
+            | "scroll"
             | "secondary"
             | "navigate"
             | "wait_for"
@@ -560,6 +574,433 @@ fn is_supported_op(op: &str) -> bool {
     )
 }
 
+const DESTRUCTIVE_KEYWORDS: &[&str] = &[
+    "delete",
+    "remove",
+    "uninstall",
+    "format",
+    "erase",
+    "wipe",
+    "drop",
+    "destroy",
+    "purge",
+    "删除",
+    "彻底删除",
+    "卸载",
+    "格式化",
+    "清空",
+    "销毁",
+];
+
+/// Returns `true` when `label` contains a destructive action keyword.
+pub fn is_destructive_label(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    DESTRUCTIVE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Pure, zero-LLM local self-healing scorer over a live desktop accessibility snapshot.
+///
+/// Safety invariants:
+/// - Never fuzzy-matches onto a destructive control (`Delete`, `格式化`, etc.) unless the
+///   original selector/anchor explicitly requested that destructive keyword.
+/// - Requires a strong score (`>= 75`) AND an unambiguous margin (`>= 15`) over any runner-up.
+pub fn rank_desktop_heal_candidate(
+    target: &Target,
+    anchor: Option<&Value>,
+    nodes: &[cua_engine_access::UiNode],
+) -> Option<(cua_engine_access::UiNode, Target)> {
+    let raw_id_from_target = target.name.strip_prefix("id:").map(str::trim);
+    let anchor_id = anchor
+        .and_then(|a| a["automation_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desired_id = raw_id_from_target.or(anchor_id);
+
+    let desired_name = if raw_id_from_target.is_some() {
+        anchor
+            .and_then(|a| a["name"].as_str())
+            .map(str::trim)
+            .unwrap_or("")
+    } else {
+        target.name.trim()
+    };
+    let desired_role = target
+        .role
+        .as_deref()
+        .or_else(|| anchor.and_then(|a| a["role"].as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let allow_destructive =
+        is_destructive_label(desired_name) || desired_id.is_some_and(is_destructive_label);
+
+    let norm_desired = desired_name.to_lowercase();
+    let mut scored: Vec<(i32, usize)> = Vec::new();
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let (_, _, nw, nh) = node.rect;
+        if nw <= 0 && nh <= 0 && node.automation_id.is_empty() && node.name.is_empty() {
+            continue;
+        }
+        if !allow_destructive
+            && (is_destructive_label(&node.name) || is_destructive_label(&node.automation_id))
+        {
+            continue;
+        }
+
+        let mut score: i32 = 0;
+        if let Some(did) = desired_id.filter(|s| !s.is_empty()) {
+            if node.automation_id.eq_ignore_ascii_case(did) {
+                score += 100;
+            }
+        }
+        if !norm_desired.is_empty() && !node.name.trim().is_empty() {
+            let norm_node = node.name.trim().to_lowercase();
+            if norm_node == norm_desired {
+                score += 85;
+            } else if norm_node.starts_with(&norm_desired) || norm_desired.starts_with(&norm_node) {
+                score += 60;
+            } else if norm_node.contains(&norm_desired) {
+                score += 48;
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        if let Some(drole) = desired_role {
+            if node.control_type.eq_ignore_ascii_case(drole) {
+                score += 30;
+            } else if matches!(node.control_type.as_str(), "Window" | "Pane" | "Group") {
+                score -= 35;
+            } else {
+                score -= 20;
+            }
+        }
+        if score >= 75 {
+            scored.push((score, idx));
+        }
+    }
+
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let &(best_score, best_idx) = scored.first()?;
+    if let Some(&(second_score, _)) = scored.get(1) {
+        if best_score - second_score < 15 {
+            return None;
+        }
+    }
+
+    let winner = nodes[best_idx].clone();
+    let healed_name = if !winner.automation_id.trim().is_empty() {
+        format!("id:{}", winner.automation_id.trim())
+    } else {
+        winner.name.trim().to_string()
+    };
+    if healed_name.is_empty() {
+        return None;
+    }
+    let healed_target = Target {
+        name: healed_name,
+        role: if winner.control_type.is_empty() || winner.control_type == "Unknown" {
+            None
+        } else {
+            Some(winner.control_type.clone())
+        },
+        nth: None,
+        container: None,
+    };
+    Some((winner, healed_target))
+}
+
+/// Resolve window-relative `rel_xy` or absolute `fallback_xy` inside window bounds.
+pub fn resolve_healed_xy(
+    step: &Value,
+    win_info: Option<&cua_io::WindowInfo>,
+) -> Option<((i32, i32), &'static str)> {
+    if let (Some(win), Some(rel)) = (win_info, step["rel_xy"].as_array()) {
+        if rel.len() == 2 {
+            if let (Some(rx), Some(ry)) = (rel[0].as_i64(), rel[1].as_i64()) {
+                if rx >= 0 && ry >= 0 && rx < win.width as i64 && ry < win.height as i64 {
+                    let ax = (win.x as i64).saturating_add(rx);
+                    let ay = (win.y as i64).saturating_add(ry);
+                    if let (Ok(x), Ok(y)) = (i32::try_from(ax), i32::try_from(ay)) {
+                        return Some(((x, y), "window_rel_xy"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(fb) = step["fallback_xy"].as_array() {
+        if fb.len() == 2 {
+            if let (Some(fx), Some(fy)) = (fb[0].as_i64(), fb[1].as_i64()) {
+                if let (Ok(x), Ok(y)) = (i32::try_from(fx), i32::try_from(fy)) {
+                    if let Some(win) = win_info {
+                        let right = win.x.saturating_add(win.width as i32);
+                        let bottom = win.y.saturating_add(win.height as i32);
+                        if x < win.x || x >= right || y < win.y || y >= bottom {
+                            return None;
+                        }
+                    }
+                    return Some(((x, y), "fallback_xy"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pure zero-LLM Browser AX candidate self-healing matcher (`ref_id` recovery on DOM re-render).
+pub fn rank_browser_heal_candidate(
+    raw_selector: Option<&str>,
+    anchor: Option<&Value>,
+    candidates: &[Value],
+) -> Option<String> {
+    let sel_hint = raw_selector
+        .and_then(|s| s.strip_prefix("text="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desired_name = anchor
+        .and_then(|a| a["name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(sel_hint)?;
+    let desired_role = anchor
+        .and_then(|a| a["role"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let allow_destructive = is_destructive_label(desired_name);
+    let norm_desired = desired_name.to_lowercase();
+
+    let mut scored: Vec<(i32, String)> = Vec::new();
+    for cand in candidates {
+        let Some(ref_id) = cand["ref_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let cname = cand["name"].as_str().unwrap_or("").trim();
+        let crole = cand["role"].as_str().unwrap_or("").trim();
+        if cname.is_empty() || (!allow_destructive && is_destructive_label(cname)) {
+            continue;
+        }
+        let norm_c = cname.to_lowercase();
+        let mut score = if norm_c == norm_desired {
+            90
+        } else if norm_c.starts_with(&norm_desired) || norm_desired.starts_with(&norm_c) {
+            65
+        } else if norm_c.contains(&norm_desired) {
+            50
+        } else {
+            0
+        };
+        if score == 0 {
+            continue;
+        }
+        if let Some(drole) = desired_role {
+            if crole.eq_ignore_ascii_case(drole) {
+                score += 25;
+            }
+        }
+        if score >= 75 {
+            scored.push((score, ref_id.to_string()));
+        }
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let (best_score, ref best_ref) = *scored.first()?;
+    if let Some((second_score, _)) = scored.get(1) {
+        if best_score - *second_score < 15 {
+            return None;
+        }
+    }
+    Some(best_ref.clone())
+}
+
+async fn try_heal_browser_ref(
+    sid: &str,
+    raw_selector: Option<&str>,
+    step: &Value,
+) -> Option<String> {
+    let st = call_tool_single(
+        "browser_state",
+        &json!({ "session_id": sid, "include_screenshot": false, "max_ax": 80 }),
+    )
+    .await;
+    if is_err(&st) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(&result_text(&st)).ok()?;
+    let cands = parsed["candidates"].as_array()?;
+    rank_browser_heal_candidate(raw_selector, step.get("anchor"), cands)
+}
+
+fn tag_healed_result(mut res: Value, via: &str) -> Value {
+    if !is_err(&res) {
+        if let Some(arr) = res["content"].as_array_mut() {
+            if let Some(first) = arr.first_mut() {
+                if let Some(txt) = first["text"].as_str() {
+                    first["text"] = json!(format!("{txt} [healed_via={via}]"));
+                }
+            }
+        }
+    }
+    res
+}
+
+fn flow_cache_scope(win_info: Option<&cua_io::WindowInfo>) -> String {
+    match win_info {
+        Some(w) if !w.app.is_empty() => format!("flow:desktop:{}", w.app.to_ascii_lowercase()),
+        Some(w) => format!("flow:desktop:win={}", w.id),
+        None => "flow:desktop:global".to_string(),
+    }
+}
+
+async fn try_heal_desktop_click(
+    orig_sel: &str,
+    target: &Target,
+    step: &Value,
+    window: Option<&Value>,
+    background_preferred: bool,
+) -> Option<Value> {
+    let win_info = window.and_then(|w| resolve_window_arg(w).ok());
+    let scope = flow_cache_scope(win_info.as_ref());
+
+    // Stage 1: StateDb::element_cache lookup
+    if let Some(db) = cua_core::state::global_db() {
+        if let Ok(Some(cached_json)) = db.element_cache_get(&scope, orig_sel) {
+            if let Ok(cached_target) = serde_json::from_str::<Target>(&cached_json) {
+                let mut a = json!({
+                    "target": target_to_json(&cached_target),
+                    "background_preferred": background_preferred,
+                });
+                if let Some(w) = window {
+                    a["window"] = w.clone();
+                }
+                let r = call_tool_single("invoke_control", &a).await;
+                if !is_err(&r) {
+                    return Some(tag_healed_result(r, "element_cache"));
+                }
+            }
+        }
+    }
+
+    // Stage 2: Live Accessibility Tree local fuzzy anchor matching (0 LLM tokens)
+    let snap = match win_info.as_ref() {
+        Some(w) => cua_engine_access::snapshot_window(w.id, &w.app, &w.title, w.pid, 500, 12).ok(),
+        None => cua_engine_access::snapshot(500, 10).ok(),
+    };
+    if let Some(snapshot) = snap {
+        if let Some((_, healed_target)) =
+            rank_desktop_heal_candidate(target, step.get("anchor"), &snapshot.nodes)
+        {
+            let mut a = json!({
+                "target": target_to_json(&healed_target),
+                "background_preferred": background_preferred,
+            });
+            if let Some(w) = window {
+                a["window"] = w.clone();
+            }
+            let r = call_tool_single("invoke_control", &a).await;
+            if !is_err(&r) {
+                if let Some(db) = cua_core::state::global_db() {
+                    let ser = target_to_json(&healed_target).to_string();
+                    let _ = db.element_cache_upsert(&scope, orig_sel, &ser);
+                }
+                return Some(tag_healed_result(r, "ax_fuzzy"));
+            }
+        }
+    }
+
+    // Stage 3: Window-relative / fallback_xy coordinate recovery (0 LLM tokens)
+    if let Some(((x, y), via)) = resolve_healed_xy(step, win_info.as_ref()) {
+        if let Some(ref w) = win_info {
+            let _ = cua_engine_access::focus_window(w.id);
+        }
+        let r = call_tool_single(
+            "click",
+            &json!({
+                "x": x,
+                "y": y,
+                "right": step["right"].as_bool().unwrap_or(false),
+                "double": step["double"].as_bool().unwrap_or(false),
+            }),
+        )
+        .await;
+        if !is_err(&r) {
+            return Some(tag_healed_result(r, via));
+        }
+    }
+    None
+}
+
+async fn try_heal_desktop_type(
+    orig_sel: &str,
+    target: &Target,
+    payload: &str,
+    step: &Value,
+    window: Option<&Value>,
+) -> Option<Value> {
+    let win_info = window.and_then(|w| resolve_window_arg(w).ok());
+    let scope = flow_cache_scope(win_info.as_ref());
+
+    // Stage 1: StateDb::element_cache lookup
+    if let Some(db) = cua_core::state::global_db() {
+        if let Ok(Some(cached_json)) = db.element_cache_get(&scope, orig_sel) {
+            if let Ok(cached_target) = serde_json::from_str::<Target>(&cached_json) {
+                let mut a = json!({
+                    "target": target_to_json(&cached_target),
+                    "text": payload,
+                });
+                if let Some(w) = window {
+                    a["window"] = w.clone();
+                }
+                let r = call_tool_single("set_control_text", &a).await;
+                if !is_err(&r) {
+                    return Some(tag_healed_result(r, "element_cache"));
+                }
+            }
+        }
+    }
+
+    // Stage 2: Live Accessibility Tree local fuzzy anchor matching
+    let snap = match win_info.as_ref() {
+        Some(w) => cua_engine_access::snapshot_window(w.id, &w.app, &w.title, w.pid, 500, 12).ok(),
+        None => cua_engine_access::snapshot(500, 10).ok(),
+    };
+    if let Some(snapshot) = snap {
+        if let Some((_, healed_target)) =
+            rank_desktop_heal_candidate(target, step.get("anchor"), &snapshot.nodes)
+        {
+            let mut a = json!({
+                "target": target_to_json(&healed_target),
+                "text": payload,
+            });
+            if let Some(w) = window {
+                a["window"] = w.clone();
+            }
+            let r = call_tool_single("set_control_text", &a).await;
+            if !is_err(&r) {
+                if let Some(db) = cua_core::state::global_db() {
+                    let ser = target_to_json(&healed_target).to_string();
+                    let _ = db.element_cache_upsert(&scope, orig_sel, &ser);
+                }
+                return Some(tag_healed_result(r, "ax_fuzzy"));
+            }
+        }
+    }
+
+    // Stage 3: Window-relative coordinate click + type_text recovery
+    if let Some(((x, y), via)) = resolve_healed_xy(step, win_info.as_ref()) {
+        if let Some(ref w) = win_info {
+            let _ = cua_engine_access::focus_window(w.id);
+        }
+        let click_r = call_tool_single("click", &json!({ "x": x, "y": y })).await;
+        if !is_err(&click_r) {
+            let type_r = call_tool_single("type_text", &json!({ "text": payload })).await;
+            if !is_err(&type_r) {
+                return Some(tag_healed_result(type_r, via));
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_flow_step(
     op: &str,
@@ -568,6 +1009,7 @@ async fn execute_flow_step(
     session_id: Option<&str>,
     obs_id: Option<&str>,
     background_preferred: bool,
+    self_heal: bool,
     extracted: &mut HashMap<String, Value>,
     active_window: &mut Option<Value>,
     active_session: &mut Option<String>,
@@ -599,37 +1041,95 @@ async fn execute_flow_step(
         "click" | "invoke" => {
             if let Some(ref_id) = step["ref_id"].as_str() {
                 let sid = session_id.unwrap_or("default");
-                return call_tool_single(
+                let res = call_tool_single(
                     "browser_click",
                     &json!({ "session_id": sid, "ref_id": ref_id }),
                 )
                 .await;
+                if is_err(&res) && self_heal {
+                    if let Some(new_ref) = try_heal_browser_ref(sid, None, step).await {
+                        let r2 = call_tool_single(
+                            "browser_click",
+                            &json!({ "session_id": sid, "ref_id": new_ref }),
+                        )
+                        .await;
+                        if !is_err(&r2) {
+                            return tag_healed_result(r2, "browser_ax");
+                        }
+                    }
+                }
+                return res;
             }
             if let Some(sel_str) = step["selector"].as_str() {
                 match parse_semantic_selector(sel_str) {
                     Ok(SemanticSelector::BrowserRef(r)) => {
                         let sid = session_id.unwrap_or("default");
-                        return call_tool_single(
+                        let res = call_tool_single(
                             "browser_click",
                             &json!({ "session_id": sid, "ref_id": r }),
                         )
                         .await;
+                        if is_err(&res) && self_heal {
+                            if let Some(new_ref) =
+                                try_heal_browser_ref(sid, Some(sel_str), step).await
+                            {
+                                let r2 = call_tool_single(
+                                    "browser_click",
+                                    &json!({ "session_id": sid, "ref_id": new_ref }),
+                                )
+                                .await;
+                                if !is_err(&r2) {
+                                    return tag_healed_result(r2, "browser_ax");
+                                }
+                            }
+                        }
+                        return res;
                     }
                     Ok(SemanticSelector::BrowserCss(css)) => {
                         let sid = session_id.unwrap_or("default");
-                        return call_tool_single(
+                        let res = call_tool_single(
                             "browser_click",
                             &json!({ "session_id": sid, "selector": css }),
                         )
                         .await;
+                        if is_err(&res) && self_heal {
+                            if let Some(new_ref) =
+                                try_heal_browser_ref(sid, Some(sel_str), step).await
+                            {
+                                let r2 = call_tool_single(
+                                    "browser_click",
+                                    &json!({ "session_id": sid, "ref_id": new_ref }),
+                                )
+                                .await;
+                                if !is_err(&r2) {
+                                    return tag_healed_result(r2, "browser_ax");
+                                }
+                            }
+                        }
+                        return res;
                     }
                     Ok(SemanticSelector::BrowserText(txt)) => {
                         let sid = session_id.unwrap_or("default");
-                        return call_tool_single(
+                        let res = call_tool_single(
                             "browser_click",
                             &json!({ "session_id": sid, "selector": txt }),
                         )
                         .await;
+                        if is_err(&res) && self_heal {
+                            if let Some(new_ref) =
+                                try_heal_browser_ref(sid, Some(sel_str), step).await
+                            {
+                                let r2 = call_tool_single(
+                                    "browser_click",
+                                    &json!({ "session_id": sid, "ref_id": new_ref }),
+                                )
+                                .await;
+                                if !is_err(&r2) {
+                                    return tag_healed_result(r2, "browser_ax");
+                                }
+                            }
+                        }
+                        return res;
                     }
                     Ok(SemanticSelector::ElementIndex(idx)) => {
                         let mut a = json!({
@@ -664,7 +1164,21 @@ async fn execute_flow_step(
                         if let Some(w) = window {
                             a["window"] = w.clone();
                         }
-                        return call_tool_single("invoke_control", &a).await;
+                        let res = call_tool_single("invoke_control", &a).await;
+                        if is_err(&res) && self_heal {
+                            if let Some(healed) = try_heal_desktop_click(
+                                sel_str,
+                                &target,
+                                step,
+                                window,
+                                background_preferred,
+                            )
+                            .await
+                            {
+                                return healed;
+                            }
+                        }
+                        return res;
                     }
                     Err(e) => return tool_err(e),
                 }
@@ -785,7 +1299,15 @@ async fn execute_flow_step(
                         if let Some(w) = window {
                             a["window"] = w.clone();
                         }
-                        let res = call_tool_single("set_control_text", &a).await;
+                        let mut res = call_tool_single("set_control_text", &a).await;
+                        if is_err(&res) && self_heal {
+                            if let Some(healed) =
+                                try_heal_desktop_type(sel_str, &target, &payload, step, window)
+                                    .await
+                            {
+                                res = healed;
+                            }
+                        }
                         return redact_if_secret(step, res, &safe_label);
                     }
                     Err(e) => return tool_err(e),
@@ -870,6 +1392,7 @@ async fn execute_flow_step(
                     session_id,
                     obs_id,
                     background_preferred,
+                    self_heal,
                     extracted,
                     active_window,
                     active_session,
@@ -907,6 +1430,17 @@ async fn execute_flow_step(
                 return tool_err("`key` step requires `combo`");
             };
             call_tool_single("key", &json!({ "combo": combo })).await
+        }
+        "scroll" => {
+            let mut a = json!({
+                "dx": step["dx"].as_i64().unwrap_or(0),
+                "dy": step["dy"].as_i64().unwrap_or(-3),
+            });
+            if let (Some(x), Some(y)) = (step["x"].as_i64(), step["y"].as_i64()) {
+                a["x"] = json!(x);
+                a["y"] = json!(y);
+            }
+            call_tool_single("scroll", &a).await
         }
         "secondary" => {
             let mut a = step.clone();
@@ -1261,5 +1795,96 @@ mod tests {
         let res = run_flow(&json!({ "steps": steps })).await;
         assert_eq!(res["isError"], true);
         assert!(result_text(&res).contains("at most"));
+    }
+
+    #[test]
+    fn local_self_heal_heals_stale_id_via_anchor_and_blocks_destructive_controls() {
+        let mk_node = |role: &str, name: &str, id: &str| cua_engine_access::UiNode {
+            index: 0,
+            depth: 1,
+            control_type: role.into(),
+            name: name.into(),
+            automation_id: id.into(),
+            rect: (20, 20, 80, 30),
+            signature: String::new(),
+            value: String::new(),
+            actions: Vec::new(),
+            focused: false,
+            selected: false,
+            checked: None,
+        };
+
+        // Case 1: AutomationId changed from `btn_save_v1` to `btn_save_v2`, label changed `"Save"` -> `"Save (Ctrl+S)"`.
+        let stale_target = Target {
+            name: "id:btn_save_v1".into(),
+            role: Some("Button".into()),
+            nth: None,
+            container: Some("OldToolbar".into()),
+        };
+        let anchor = json!({
+            "role": "Button",
+            "name": "Save",
+            "automation_id": "btn_save_v1"
+        });
+        let live_nodes = vec![
+            mk_node("Button", "Cancel", "btn_cancel"),
+            mk_node("Button", "Save (Ctrl+S)", "btn_save_v2"),
+            mk_node("Button", "Delete File", "btn_delete"),
+        ];
+        let (_, healed) = rank_desktop_heal_candidate(&stale_target, Some(&anchor), &live_nodes)
+            .expect("should heal onto Save (Ctrl+S)");
+        assert_eq!(healed.name, "id:btn_save_v2");
+        assert_eq!(healed.role.as_deref(), Some("Button"));
+
+        // Case 2: Destructive safety guard — searching for `"File"` must NEVER heal onto `"Delete File"`.
+        let file_target = Target::by_name("File");
+        let dangerous_only = vec![mk_node("Button", "Delete File", "btn_delete")];
+        assert!(
+            rank_desktop_heal_candidate(&file_target, None, &dangerous_only).is_none(),
+            "must refuse fuzzy-healing onto a destructive Delete button"
+        );
+
+        // Case 3: Window-relative coordinate recovery shifts cleanly when window moves.
+        let moved_win = cua_io::WindowInfo {
+            id: 7,
+            pid: 99,
+            app: "notepad".into(),
+            title: "Notepad".into(),
+            x: 500,
+            y: 300,
+            width: 800,
+            height: 600,
+            minimized: false,
+            focused: true,
+        };
+        let step = json!({
+            "op": "click",
+            "rel_xy": [120, 45],
+            "fallback_xy": [220, 145]
+        });
+        assert_eq!(
+            resolve_healed_xy(&step, Some(&moved_win)),
+            Some(((620, 345), "window_rel_xy"))
+        );
+
+        // Case 4: Browser AX candidate healing recovers shifted ref_id while blocking destructive buttons.
+        let cands = vec![
+            json!({ "ref_id": "f0-88", "role": "button", "name": "Export Report" }),
+            json!({ "ref_id": "f0-99", "role": "button", "name": "Delete Account" }),
+        ];
+        assert_eq!(
+            rank_browser_heal_candidate(
+                Some("ref:f0-12"),
+                Some(&json!({ "role": "button", "name": "Export" })),
+                &cands
+            ),
+            Some("f0-88".to_string())
+        );
+        assert!(rank_browser_heal_candidate(
+            Some("ref:f0-12"),
+            Some(&json!({ "role": "button", "name": "Account" })),
+            &cands
+        )
+        .is_none());
     }
 }

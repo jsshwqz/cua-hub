@@ -472,21 +472,44 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
     {
       name: "cua_hub_skill",
       description:
-        "Manage and replay zero-LLM parameterized micro-skills (list, inspect, compile, run, delete) stored under data/skills/.",
+        "Manage, record from human desktop demos, and replay zero-LLM parameterized micro-skills (list, inspect, compile, run, delete, record_start, record_stop, record_status) stored under data/skills/.",
       parameters: {
         action: {
           type: "string",
           required: true,
-          enum: ["list", "inspect", "compile", "run", "delete"],
-          description: "Skill operation.",
+          enum: [
+            "list",
+            "inspect",
+            "compile",
+            "run",
+            "delete",
+            "record_start",
+            "record_stop",
+            "record_status",
+          ],
+          description: "Skill or demo-recorder operation.",
         },
         name: {
           type: "string",
           description: "Skill name ([A-Za-z0-9_-]+).",
         },
+        description: {
+          type: "string",
+          description: "Optional skill description for compile / record_stop.",
+        },
         vars_json: {
           type: "string",
           description: "Optional JSON object of runtime variables for action=run.",
+        },
+        params_json: {
+          type: "string",
+          description:
+            "Optional JSON object of parameter bindings {param: literal} for action=compile or record_stop.",
+        },
+        auto_parameterize: {
+          type: "boolean",
+          description:
+            "Auto-extract typed values into {{param}} placeholders with defaults on record_stop (default: true).",
         },
         steps_json: {
           type: "string",
@@ -502,6 +525,8 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
         const payload = {
           action: args.action,
           name: args.name,
+          description: args.description,
+          auto_parameterize: args.auto_parameterize,
           dry_run: args.dry_run,
         };
         if (args.vars_json && args.vars_json.trim() !== "") {
@@ -509,6 +534,13 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
             payload.vars = JSON.parse(args.vars_json);
           } catch (err) {
             return { ok: false, result: `Invalid vars_json: ${err.message}` };
+          }
+        }
+        if (args.params_json && args.params_json.trim() !== "") {
+          try {
+            payload.params = JSON.parse(args.params_json);
+          } catch (err) {
+            return { ok: false, result: `Invalid params_json: ${err.message}` };
           }
         }
         if (args.steps_json && args.steps_json.trim() !== "") {

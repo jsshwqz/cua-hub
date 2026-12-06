@@ -9,6 +9,7 @@ pub mod exec;
 pub mod hold;
 pub mod input;
 pub mod overlay;
+pub mod recorder;
 pub mod supervise;
 pub mod takeover;
 #[cfg(windows)]

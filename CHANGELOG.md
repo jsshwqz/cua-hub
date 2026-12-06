@@ -4,6 +4,21 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.4 — 2026-12-06
+
+### 人类演示录制微技能编译器（`demo_recorder`）与 `run_flow` 零 Token 本地自愈
+
+- **人类演示录制 → 语义化参数化 `run_flow` 微技能（`cua_io::recorder` + `demo_recorder.rs`）**：
+  - 新增 `cua_io::recorder` 低开销物理输入录制引擎：`WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子以 `O(1)` 非阻塞 `try_send` 采集真实键鼠事件（严格过滤注入输入、监督控制条自身点击及 `Ctrl+Alt+*` 快捷键），独立后台采集线程在弹窗/菜单尚未关闭的毫秒级窗口内实时调用 UIA `ElementFromPoint` / `GetFocusedElement` 解析窗口与无障碍语义身份。
+  - 自动合并连续输入（含 `Backspace` 退格修正、IME/UIA `ValuePattern` 实时值回读、`Enter` 提交、左键双击合并与滚轮聚合），自动拦截丢弃 `FORBIDDEN_APPS`（密码管理器等）与宿主终端事件，并将密码框（`is_password`）自动隔离为 `secret_env` 占位符，绝不落盘明文口令。
+  - 复用桌面监督控制条（扩宽至 `608×50`，新增 **`[● 录制]` / `[■ 停止]`** 交互按钮与录制态红宝石呼吸灯）及全局快捷键 **`Ctrl+Alt+R`**；录制期间自动将桌面控制权锁定归人（防 AI 抢焦点自动续跑）。
+  - `demo_recorder.rs` 将人类操作序列一键编译为带语义选择器（`role:... && id:...` / `role:... && name:...`）、`anchor` 锚点及窗口相对坐标 `rel_xy` 的 `run_flow` 微技能，自动提取输入字面量为 `{{param}}` 模板参数并保存默认值（`defaults`），支持零参数原样回放或传 `vars` 泛化复跑。
+- **`run_flow` 三级零 Token 本地自愈（`flow.rs`）**：
+  - 默认开启 `self_heal: true`：当桌面或浏览器步骤选择器因应用微改版失配时，纯本地 0 Token 依次尝试 ① `StateDb::element_cache` 历史自愈缓存 → ② 实时 UIA/AT-SPI 树或 Browser AX 候选集模糊锚点匹配（内置高危词熔断守卫：绝不模糊漂移至 `Delete`/`Remove`/`删除`/`卸载`/`格式化` 等破坏性控件）→ ③ 窗口相对坐标 `rel_xy` / `fallback_xy` 边界内兜底，并在 `RuntimeLedger` 记录 `healed_steps` 与 `[healed_via=...]`。
+- **MCP / CLI / DSH 全栈对齐与发布加固**：
+  - MCP `skill` 工具扩展 `record_start`、`record_stop`、`record_status` 三大动作（保持 Super Profile 8 工具 < 1.8k Tokens、全量 60 工具契约不变）；CLI `cua-hub skill` 新增 `inspect`、`delete`、`record`、`record-start`、`record-status`、`record-stop` 并支持直接运行 `flow_steps` 微技能；`dsh-plugin-cua-hub` 同步支持演示录制与 `toolset: "super"`。
+  - 加固 `publish-npm.yml`：新增 npmjs.org 版本传播轮询等待与 `mcp-publisher` 重试机制，消除发版瞬间注册表同步竞态。
+
 ## 0.2.3 — 2026-12-06
 
 ### 8 工具高密度 MCP（`--tools super`）、声明式多步工作流引擎与真机底层加固

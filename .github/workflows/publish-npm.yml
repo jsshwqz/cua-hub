@@ -80,7 +80,26 @@ jobs:
           chmod +x ./mcp-publisher
           ./mcp-publisher --version
 
+      - name: Wait for npmjs.org version propagation
+        run: |
+          VER=$(node -p 'require("./server.json").version')
+          echo "Waiting for cua-hub@${VER} to become visible on registry.npmjs.org..."
+          for i in $(seq 1 12); do
+            if curl -fsSL "https://registry.npmjs.org/cua-hub/${VER}" >/dev/null 2>&1; then
+              echo "cua-hub@${VER} is live on npm!"
+              break
+            fi
+            sleep 5
+          done
+
       - name: Publish to Official MCP Registry (GitHub OIDC)
         run: |
           ./mcp-publisher login github-oidc
+          for attempt in 1 2 3; do
+            if ./mcp-publisher publish server.json; then
+              exit 0
+            fi
+            echo "mcp-publisher attempt ${attempt} failed; retrying in 10s..."
+            sleep 10
+          done
           ./mcp-publisher publish server.json

@@ -47,6 +47,7 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "session_id": { "type": "string", "description": "Default browser session id" },
                     "observation_id": { "type": "string" },
                     "background_preferred": { "type": "boolean", "default": true, "description": "Prefer non-focus-stealing UIA patterns / background CDP actions before focusing" },
+                    "self_heal": { "type": "boolean", "default": true, "description": "Zero-token local selector self-healing via element_cache, live AX anchor match, and rel_xy" },
                     "settle_ms": { "type": "integer", "default": 60 },
                     "observe_after": { "type": "boolean", "default": false },
                     "steps": {
@@ -120,16 +121,17 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Zero-LLM parameterized micro-skills stored in `data/skills/`: `list`, `inspect`, `compile` (from `steps` flow or `run_dir` trajectory), `run` (deterministic replay with `vars`), `delete`.",
+            "description": "Zero-LLM parameterized micro-skills & human demo recorder (`data/skills/`): `list`, `inspect`, `compile`, `run`, `delete`, `record_start`, `record_stop`, `record_status`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "inspect", "compile", "run", "delete"] },
+                    "action": { "type": "string", "enum": ["list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status"] },
                     "name": { "type": "string", "description": "Skill name `[A-Za-z0-9_-]+`" },
                     "description": { "type": "string" },
                     "run_dir": { "type": "string", "description": "Path to `.runs/<id>` containing `steps.jsonl`" },
                     "steps": { "type": "array", "description": "Declarative `run_flow` steps to save as a reusable micro-skill" },
-                    "params": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Parameter bindings `{param: literal}` to generalize during compile" },
+                    "params": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Parameter bindings `{param: literal}` for `compile` / `record_stop`" },
+                    "auto_parameterize": { "type": "boolean", "default": true, "description": "Auto-extract typed values as `{{param}}` with defaults on `record_stop`" },
                     "vars": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Runtime variable values for `run`" },
                     "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                     "session_id": { "type": "string" },
@@ -336,12 +338,78 @@ async fn handle_skill(args: &Value) -> Value {
         .map(|s| s.trim().to_ascii_lowercase())
     else {
         return tool_err(
-            "`skill` requires `action` (`list`, `inspect`, `compile`, `run`, `delete`)",
+            "`skill` requires `action` (`list`, `inspect`, `compile`, `run`, `delete`, `record_start`, `record_stop`, `record_status`)",
         );
     };
     let dir = skill_compiler::skills_dir();
 
     match action.as_str() {
+        "record_start" => {
+            crate::demo_recorder::ensure_resolver_registered();
+            let name = args["name"].as_str();
+            match cua_io::supervise::start_recording(name) {
+                Ok(status) => tool_ok(json!({
+                    "ok": true,
+                    "action": "record_start",
+                    "status": status,
+                    "hotkey": "Ctrl+Alt+R",
+                    "note": "Desktop control handed to Human. Perform your demonstration, then press Ctrl+Alt+R, click [■ 停止] on the bar, or call skill(action=\"record_stop\", name=\"...\")."
+                })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "record_status" => {
+            crate::demo_recorder::ensure_resolver_registered();
+            let status = cua_io::recorder::recorder_status();
+            tool_ok(json!({
+                "ok": true,
+                "action": "record_status",
+                "status": status,
+            }))
+        }
+        "record_stop" => {
+            crate::demo_recorder::ensure_resolver_registered();
+            let session = if cua_io::recorder::is_recording() {
+                match cua_io::supervise::stop_recording() {
+                    Ok(s) => s,
+                    Err(e) => return tool_err(e),
+                }
+            } else if let Some(s) = cua_io::recorder::take_last_session() {
+                s
+            } else {
+                return tool_err("not_recording: no active or recently stopped demonstration session found");
+            };
+
+            let bindings: Vec<(String, String)> = args["params"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let auto_param = args["auto_parameterize"].as_bool().unwrap_or(true);
+            let skill_name = args["name"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| session.name.clone());
+            let desc = args["description"].as_str().unwrap_or("");
+
+            match crate::demo_recorder::compile_recorded_session(
+                &session,
+                skill_name.as_deref(),
+                desc,
+                &bindings,
+                auto_param,
+            ) {
+                Ok(report) => tool_ok(json!({
+                    "ok": true,
+                    "action": "record_stop",
+                    "report": report,
+                })),
+                Err(e) => tool_err(e),
+            }
+        }
         "list" => match skill_compiler::list_skills(&dir) {
             Ok(names) => {
                 let mut items = Vec::with_capacity(names.len());
@@ -352,6 +420,7 @@ async fn handle_skill(args: &Value) -> Value {
                             "version": sk.version,
                             "description": sk.description,
                             "params": sk.params,
+                            "defaults": sk.defaults,
                             "kind": if !sk.flow_steps.is_empty() { "flow" } else { "trajectory" },
                             "steps": if !sk.flow_steps.is_empty() { sk.flow_steps.len() } else { sk.steps.len() },
                             "created_at": sk.created_at,
@@ -484,7 +553,7 @@ async fn handle_skill(args: &Value) -> Value {
             }
         }
         other => tool_err(format!(
-            "unknown skill action `{other}` (expected list, inspect, compile, run, or delete)"
+            "unknown skill action `{other}` (expected list, inspect, compile, run, delete, record_start, record_stop, or record_status)"
         )),
     }
 }
@@ -582,9 +651,16 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_skill_compile_list_inspect_dry_run_and_delete() {
-        let dir = std::env::temp_dir().join(format!("cua_super_skill_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_var("CUA_HUB_SKILLS_DIR", &dir);
+        let _global_guard = super::super::chain::TEST_GLOBAL_LOCK.lock().await;
+        let dir = {
+            let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let d = std::env::temp_dir().join(format!("cua_super_skill_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::env::set_var("CUA_HUB_SKILLS_DIR", &d);
+            d
+        };
 
         let compiled = handle_skill(&json!({
             "action": "compile",
@@ -621,7 +697,68 @@ mod tests {
         let deleted = handle_skill(&json!({ "action": "delete", "name": "demo_wait" })).await;
         assert_eq!(deleted["isError"], false);
 
-        std::env::remove_var("CUA_HUB_SKILLS_DIR");
-        let _ = std::fs::remove_dir_all(&dir);
+        // Verify MCP skill(record_start -> record_status -> record_stop -> run dry_run) roundtrip!
+        cua_io::recorder::reset_for_tests();
+        let started = handle_skill(&json!({
+            "action": "record_start",
+            "name": "recorded_macro"
+        }))
+        .await;
+        assert_eq!(started["isError"], false);
+
+        cua_io::recorder::feed_enriched_event(cua_io::recorder::EnrichedInputEvent {
+            raw: cua_io::recorder::RawInputEvent::KeyDown {
+                vk: 0x41, // 'a'
+                modifiers: cua_io::recorder::Modifiers::default(),
+                ts_ms: 50,
+            },
+            target: Some(cua_io::recorder::RecordedTargetHint {
+                app: "notepad".into(),
+                control_type: "Edit".into(),
+                name: "Query".into(),
+                automation_id: "QueryInput".into(),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+        let status = handle_skill(&json!({ "action": "record_status" })).await;
+        assert_eq!(status["isError"], false);
+        assert!(status["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"recording\":true"));
+
+        let stopped = handle_skill(&json!({
+            "action": "record_stop",
+            "name": "recorded_macro"
+        }))
+        .await;
+        assert_eq!(stopped["isError"], false);
+        let stopped_txt = stopped["content"][0]["text"].as_str().unwrap();
+        assert!(stopped_txt.contains("QueryInput"), "{stopped_txt}");
+
+        let dry_rec = handle_skill(&json!({
+            "action": "run",
+            "name": "recorded_macro",
+            "vars": { "query_input": "hello_world" },
+            "dry_run": true
+        }))
+        .await;
+        assert_eq!(dry_rec["isError"], false);
+        assert!(dry_rec["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello_world"));
+        cua_io::recorder::reset_for_tests();
+        cua_io::supervise::global_state().reset_running();
+
+        {
+            let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::env::remove_var("CUA_HUB_SKILLS_DIR");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

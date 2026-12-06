@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 mod console;
+mod demo_recorder;
 mod elements;
 mod jobs;
 mod mcp;
@@ -334,6 +335,45 @@ enum SkillCmd {
     },
     /// List compiled micro-skills.
     List,
+    /// Inspect a compiled micro-skill JSON definition.
+    Inspect { name: String },
+    /// Delete a compiled micro-skill from `data/skills/`.
+    Delete { name: String },
+    /// Record a live human desktop demonstration (`Ctrl+Alt+R` or Enter to finish) and compile it into a parameterized `run_flow` micro-skill.
+    Record {
+        /// Output skill name (`[A-Za-z0-9_-]+`).
+        name: String,
+        /// Optional description saved into the skill manifest.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Optional fixed recording duration in seconds (if omitted, press Enter or `Ctrl+Alt+R` to stop).
+        #[arg(long)]
+        duration_secs: Option<u64>,
+        /// Explicit parameter bindings (`key=literal_value`).
+        #[arg(long = "param")]
+        params: Vec<String>,
+        /// Disable automatic template extraction of typed text inputs.
+        #[arg(long)]
+        no_auto_param: bool,
+    },
+    /// Start background demonstration recording (for HTTP / daemon control).
+    RecordStart {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Query current demonstration recorder status.
+    RecordStatus,
+    /// Stop active demonstration recording and compile into a `run_flow` micro-skill.
+    RecordStop {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long = "param")]
+        params: Vec<String>,
+        #[arg(long)]
+        no_auto_param: bool,
+    },
     /// Run a compiled micro-skill deterministically with zero LLM calls.
     Run {
         name: String,
@@ -655,6 +695,7 @@ fn main() -> Result<()> {
             pointer_motion,
             browser_headed,
         } => {
+            demo_recorder::ensure_resolver_registered();
             apply_cli_control_flags(
                 control_policy.as_deref(),
                 pointer_motion.as_deref(),
@@ -825,6 +866,7 @@ fn main() -> Result<()> {
             pointer_motion,
             tools,
         } => {
+            demo_recorder::ensure_resolver_registered();
             apply_cli_control_flags(
                 control_policy.as_deref(),
                 pointer_motion.as_deref(),
@@ -1077,6 +1119,103 @@ fn run_skill_cmd(action: SkillCmd) -> Result<()> {
                 }))?
             );
             Ok(())
+        }
+        SkillCmd::Inspect { name } => {
+            let dir = skill_compiler::skills_dir();
+            let sk = skill_compiler::load_skill(&dir, &name)?;
+            println!("{}", serde_json::to_string_pretty(&sk)?);
+            Ok(())
+        }
+        SkillCmd::Delete { name } => {
+            let dir = skill_compiler::skills_dir();
+            let deleted = skill_compiler::delete_skill(&dir, &name)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "name": name,
+                    "deleted": deleted,
+                }))?
+            );
+            Ok(())
+        }
+        SkillCmd::Record {
+            name,
+            description,
+            duration_secs,
+            params,
+            no_auto_param,
+        } => {
+            demo_recorder::ensure_resolver_registered();
+            let bindings = parse_kv_pairs(&params, "--param")?;
+            let status = cua_io::supervise::start_recording(Some(&name))?;
+            eprintln!(
+                "recording `{name}` (session={}) — perform your desktop actions now...",
+                status.session_id.as_deref().unwrap_or("active")
+            );
+            if let Some(secs) = duration_secs {
+                let start = std::time::Instant::now();
+                while start.elapsed().as_secs() < secs && cua_io::recorder::is_recording() {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            } else {
+                eprintln!(
+                    "press Enter in this terminal (or Ctrl+Alt+R / [■ 停止] on bar) when done."
+                );
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            }
+            let session = if cua_io::recorder::is_recording() {
+                cua_io::supervise::stop_recording()?
+            } else {
+                cua_io::recorder::take_last_session()
+                    .ok_or_else(|| anyhow::anyhow!("recording stopped with no session data"))?
+            };
+            let report = demo_recorder::compile_recorded_session(
+                &session,
+                Some(&name),
+                &description,
+                &bindings,
+                !no_auto_param,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        SkillCmd::RecordStart { name } => {
+            demo_recorder::ensure_resolver_registered();
+            invoke_mcp_cli(
+                "skill",
+                serde_json::json!({
+                    "action": "record_start",
+                    "name": name,
+                }),
+            )
+        }
+        SkillCmd::RecordStatus => {
+            demo_recorder::ensure_resolver_registered();
+            invoke_mcp_cli("skill", serde_json::json!({ "action": "record_status" }))
+        }
+        SkillCmd::RecordStop {
+            name,
+            description,
+            params,
+            no_auto_param,
+        } => {
+            demo_recorder::ensure_resolver_registered();
+            let bindings: serde_json::Map<String, serde_json::Value> =
+                parse_kv_pairs(&params, "--param")?
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect();
+            invoke_mcp_cli(
+                "skill",
+                serde_json::json!({
+                    "action": "record_stop",
+                    "name": name,
+                    "description": description,
+                    "params": bindings,
+                    "auto_parameterize": !no_auto_param,
+                }),
+            )
         }
         SkillCmd::Run {
             name,

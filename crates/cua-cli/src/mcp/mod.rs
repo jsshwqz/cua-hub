@@ -471,6 +471,8 @@ mod tests {
 
     #[tokio::test]
     async fn chain_stops_at_the_first_failing_action() {
+        let _guard = TEST_GLOBAL_LOCK.lock().await;
+        reset_concurrency_state();
         // `type_text` without text fails before touching the keyboard, so this
         // asserts the stop behaviour without driving the machine.
         let result = call_tool(

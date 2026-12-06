@@ -17,7 +17,7 @@ export const inject = ["tools"];
 
 export const Config = z.object({
   binaryPath: z.string().default(""),
-  toolset: z.union(["core", "all"]).default("all"),
+  toolset: z.union(["super", "core", "all"]).default("all"),
   timeoutMs: z.number().default(60000),
   cacheDir: z.string().default(""),
 });
