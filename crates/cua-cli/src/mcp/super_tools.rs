@@ -1,0 +1,627 @@
+//! High-density 8-tool MCP facade (`--tools super`, `CUA_HUB_TOOLS=super`).
+//!
+//! Collapses 50+ fine-grained desktop/browser/control tools into 8 orthogonal
+//! tools (<1.8k tokens total schema) while keeping `--tools core` and
+//! `--tools all` 100% backward-compatible.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+use super::call_tool_single;
+use super::flow;
+use super::protocol::{tool_err, tool_ok};
+use crate::skill_compiler;
+
+pub const SUPER_TOOL_NAMES: &[&str] = &[
+    "sense", "run_flow", "extract", "browser", "skill", "human", "app_fast", "raw",
+];
+
+/// Compact schemas for the 8 orthogonal `--tools super` tools.
+pub fn super_tool_defs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "sense",
+            "description": "Unified Text-First perception (`desktop`, `window`, `browser`, `screen`). Oversized trees (>6KB) auto-spill to `data/snapshots/` with an actionable summary + file path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "enum": ["desktop", "window", "browser", "screen"], "default": "window" },
+                    "window": { "description": "Window id or title/app selector (for target=window)", "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "session_id": { "type": "string", "default": "default" },
+                    "include_screenshot": { "type": "boolean", "default": false },
+                    "disable_diffing": { "type": "boolean", "default": false },
+                    "max_nodes": { "type": "integer", "default": 200 },
+                    "depth": { "type": "integer", "default": 12 }
+                }
+            }
+        }),
+        json!({
+            "name": "run_flow",
+            "description": "Execute 1-30 deterministic desktop/browser steps in ONE round-trip (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`). Supports semantic selectors (`role:Button && name:Save`, `id:...`, `ref:f0-42`, `css:...`), `secret_env`, and `background_preferred`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window": { "description": "Default target window id or title/app selector", "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "session_id": { "type": "string", "description": "Default browser session id" },
+                    "observation_id": { "type": "string" },
+                    "background_preferred": { "type": "boolean", "default": true, "description": "Prefer non-focus-stealing UIA patterns / background CDP actions before focusing" },
+                    "settle_ms": { "type": "integer", "default": 60 },
+                    "observe_after": { "type": "boolean", "default": false },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 30,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string" },
+                                "selector": { "type": "string" },
+                                "ref_id": { "type": "string" },
+                                "text": { "type": "string" },
+                                "secret_env": { "type": "string" },
+                                "combo": { "type": "string" },
+                                "url": { "type": "string" },
+                                "fields": { "type": "array" },
+                                "ms": { "type": "integer" },
+                                "timeout_ms": { "type": "integer" },
+                                "optional": { "type": "boolean" }
+                            },
+                            "required": ["op"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        }),
+        json!({
+            "name": "extract",
+            "description": "Read structured data with zero screenshots: browser `tables`/`fields`/`links`/`text`/`batch` (up to 8 background tabs), or desktop `window_text`/`clipboard`/`controls`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "enum": ["browser", "desktop", "clipboard"], "default": "browser" },
+                    "session_id": { "type": "string", "default": "default" },
+                    "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "mode": { "type": "string", "enum": ["tables", "fields", "links", "text", "batch"], "default": "tables" },
+                    "urls": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+                    "selectors": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "limit": { "type": "integer", "default": 20 }
+                }
+            }
+        }),
+        json!({
+            "name": "browser",
+            "description": "Manage persistent 4-mode CDP browser sessions (`open`, `navigate`, `state`, `click`, `type`, `fill_form`, `extract`, `batch_extract`, `console`, `network`, `close`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["open", "navigate", "state", "click", "type", "fill_form", "extract", "batch_extract", "console", "network", "close"] },
+                    "session_id": { "type": "string", "default": "default" },
+                    "transport": { "type": "string", "enum": ["ephemeral", "persistent", "cdp_attach", "steel_api"] },
+                    "headed": { "type": "boolean", "default": false },
+                    "url": { "type": "string" },
+                    "start_url": { "type": "string" },
+                    "profile_dir": { "type": "string" },
+                    "cdp_url": { "type": "string" },
+                    "ref_id": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "secret_env": { "type": "string" },
+                    "fields": { "type": "array" },
+                    "mode": { "type": "string" },
+                    "urls": { "type": "array", "items": { "type": "string" } },
+                    "include_screenshot": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "default": 50 }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "skill",
+            "description": "Zero-LLM parameterized micro-skills stored in `data/skills/`: `list`, `inspect`, `compile` (from `steps` flow or `run_dir` trajectory), `run` (deterministic replay with `vars`), `delete`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "inspect", "compile", "run", "delete"] },
+                    "name": { "type": "string", "description": "Skill name `[A-Za-z0-9_-]+`" },
+                    "description": { "type": "string" },
+                    "run_dir": { "type": "string", "description": "Path to `.runs/<id>` containing `steps.jsonl`" },
+                    "steps": { "type": "array", "description": "Declarative `run_flow` steps to save as a reusable micro-skill" },
+                    "params": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Parameter bindings `{param: literal}` to generalize during compile" },
+                    "vars": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Runtime variable values for `run`" },
+                    "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "session_id": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "yes": { "type": "boolean", "default": false },
+                    "allow_high": { "type": "boolean", "default": false }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "human",
+            "description": "Human/AI control switch, teach-mode visible cursor, and HITL resume (`status`, `acquire`, `release`, `toggle`, `configure`, `resume_chain`, `resume_task`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume_chain", "resume_task"], "default": "status" },
+                    "policy": { "type": "string", "enum": ["manual", "auto_yield", "unrestricted"] },
+                    "motion": { "type": "string", "enum": ["smooth", "instant"] },
+                    "visual_cursor": { "type": "boolean" },
+                    "auto_resume_ms": { "type": "integer" },
+                    "auto_release_after_action": { "type": "boolean" },
+                    "show_bar": { "type": "boolean" },
+                    "resume_token": { "type": "string" },
+                    "run_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "app_fast",
+            "description": "Fast non-visual OS operations: `list_windows`, `list_apps`, `launch_app`, `focus_window`, `clipboard_get`, `clipboard_set`, `screen_info`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list_windows", "list_apps", "launch_app", "focus_window", "clipboard_get", "clipboard_set", "screen_info"] },
+                    "filter": { "type": "string" },
+                    "app": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "text": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "raw",
+            "description": "Low-level precision escape hatch for canvas/custom widgets (`click`, `type_text`, `key`, `move`, `drag`, `scroll`, `mouse_down`, `mouse_up`, `key_down`, `key_up`, `capture_screen`, `capture_window`, `secondary_action`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["click", "type_text", "key", "move", "drag", "scroll", "mouse_down", "mouse_up", "key_down", "key_up", "capture_screen", "capture_window", "secondary_action"] },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "dx": { "type": "integer" },
+                    "dy": { "type": "integer" },
+                    "right": { "type": "boolean" },
+                    "double": { "type": "boolean" },
+                    "button": { "type": "string" },
+                    "text": { "type": "string" },
+                    "combo": { "type": "string" },
+                    "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "observation_id": { "type": "string" },
+                    "element_index": { "type": "integer" },
+                    "secondary_action": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        }),
+    ]
+}
+
+pub async fn handle_super_tool(name: &str, args: &Value) -> Option<Value> {
+    match name {
+        "sense" => Some(handle_sense(args).await),
+        "run_flow" => Some(flow::run_flow(args).await),
+        "extract" => Some(handle_extract(args).await),
+        "browser" => Some(handle_browser(args).await),
+        "skill" => Some(handle_skill(args).await),
+        "human" => Some(handle_human(args).await),
+        "app_fast" => Some(handle_app_fast(args).await),
+        "raw" => Some(handle_raw(args).await),
+        _ => None,
+    }
+}
+
+async fn handle_sense(args: &Value) -> Value {
+    let target = args["target"]
+        .as_str()
+        .unwrap_or_else(|| {
+            if args.get("window").is_some() {
+                "window"
+            } else if args.get("session_id").is_some() {
+                "browser"
+            } else {
+                "desktop"
+            }
+        })
+        .trim()
+        .to_ascii_lowercase();
+
+    match target.as_str() {
+        "desktop" => {
+            let wins = call_tool_single("list_windows", &json!({})).await;
+            let screen = call_tool_single("screen_info", &json!({})).await;
+            tool_ok(json!({
+                "ok": !wins["isError"].as_bool().unwrap_or(false),
+                "target": "desktop",
+                "screen": serde_json::from_str::<Value>(
+                    screen["content"][0]["text"].as_str().unwrap_or("{}")
+                ).unwrap_or(Value::Null),
+                "windows": serde_json::from_str::<Value>(
+                    wins["content"][0]["text"].as_str().unwrap_or("[]")
+                ).unwrap_or(Value::Null),
+            }))
+        }
+        "window" => {
+            let mut forwarded = args.clone();
+            if let Some(map) = forwarded.as_object_mut() {
+                map.entry("include_screenshot").or_insert(json!(false));
+                map.entry("include_text").or_insert(json!(true));
+            }
+            call_tool_single("window_state", &forwarded).await
+        }
+        "browser" => {
+            let mut forwarded = args.clone();
+            if let Some(map) = forwarded.as_object_mut() {
+                map.entry("include_screenshot").or_insert(json!(false));
+            }
+            call_tool_single("browser_state", &forwarded).await
+        }
+        "screen" => call_tool_single("capture_screen", args).await,
+        other => tool_err(format!(
+            "unknown sense target `{other}` (expected desktop, window, browser, or screen)"
+        )),
+    }
+}
+
+async fn handle_extract(args: &Value) -> Value {
+    let source = args["source"]
+        .as_str()
+        .unwrap_or_else(|| {
+            if args.get("window").is_some() {
+                "desktop"
+            } else {
+                "browser"
+            }
+        })
+        .trim()
+        .to_ascii_lowercase();
+
+    match source.as_str() {
+        "clipboard" => call_tool_single("clipboard_get", &json!({})).await,
+        "desktop" => {
+            let mut forwarded = args.clone();
+            if let Some(map) = forwarded.as_object_mut() {
+                map.insert("include_screenshot".into(), json!(false));
+                map.insert("include_text".into(), json!(true));
+                map.entry("disable_diffing").or_insert(json!(true));
+            }
+            call_tool_single("window_state", &forwarded).await
+        }
+        "browser" => {
+            if args["mode"].as_str() == Some("batch") || args.get("urls").is_some() {
+                call_tool_single("browser_batch_extract", args).await
+            } else {
+                call_tool_single("browser_extract", args).await
+            }
+        }
+        other => tool_err(format!(
+            "unknown extract source `{other}` (expected browser, desktop, or clipboard)"
+        )),
+    }
+}
+
+async fn handle_browser(args: &Value) -> Value {
+    let Some(action) = args["action"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return tool_err("`browser` requires `action`");
+    };
+    let target_tool = match action.as_str() {
+        "open" => "browser_open",
+        "navigate" => "browser_navigate",
+        "state" => "browser_state",
+        "click" => "browser_click",
+        "type" => "browser_type",
+        "fill_form" => "browser_fill_form",
+        "extract" => "browser_extract",
+        "batch_extract" => "browser_batch_extract",
+        "console" => "browser_console",
+        "network" => "browser_network",
+        "close" => "browser_close",
+        other => return tool_err(format!("unknown browser action `{other}`")),
+    };
+    call_tool_single(target_tool, args).await
+}
+
+async fn handle_skill(args: &Value) -> Value {
+    let Some(action) = args["action"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return tool_err(
+            "`skill` requires `action` (`list`, `inspect`, `compile`, `run`, `delete`)",
+        );
+    };
+    let dir = skill_compiler::skills_dir();
+
+    match action.as_str() {
+        "list" => match skill_compiler::list_skills(&dir) {
+            Ok(names) => {
+                let mut items = Vec::with_capacity(names.len());
+                for name in names {
+                    if let Ok(sk) = skill_compiler::load_skill(&dir, &name) {
+                        items.push(json!({
+                            "name": sk.name,
+                            "version": sk.version,
+                            "description": sk.description,
+                            "params": sk.params,
+                            "kind": if !sk.flow_steps.is_empty() { "flow" } else { "trajectory" },
+                            "steps": if !sk.flow_steps.is_empty() { sk.flow_steps.len() } else { sk.steps.len() },
+                            "created_at": sk.created_at,
+                        }));
+                    }
+                }
+                tool_ok(json!({
+                    "ok": true,
+                    "dir": dir.display().to_string(),
+                    "count": items.len(),
+                    "skills": items,
+                }))
+            }
+            Err(e) => tool_err(e),
+        },
+        "inspect" => {
+            let Some(name) = args["name"].as_str() else {
+                return tool_err("`skill(inspect)` requires `name`");
+            };
+            match skill_compiler::load_skill(&dir, name) {
+                Ok(sk) => tool_ok(json!({ "ok": true, "skill": sk })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "delete" => {
+            let Some(name) = args["name"].as_str() else {
+                return tool_err("`skill(delete)` requires `name`");
+            };
+            match skill_compiler::delete_skill(&dir, name) {
+                Ok(deleted) => tool_ok(json!({ "ok": true, "name": name, "deleted": deleted })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "compile" => {
+            let Some(name) = args["name"].as_str() else {
+                return tool_err("`skill(compile)` requires `name`");
+            };
+            let bindings: Vec<(String, String)> = args["params"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let compiled = if let Some(steps) = args["steps"].as_array() {
+                let desc = args["description"].as_str().unwrap_or("");
+                skill_compiler::compile_from_flow_steps(name, desc, steps, &bindings)
+            } else if let Some(run_dir) = args["run_dir"].as_str() {
+                skill_compiler::compile_from_steps_jsonl(name, &PathBuf::from(run_dir), &bindings)
+            } else {
+                return tool_err(
+                    "`skill(compile)` requires either `steps` (flow array) or `run_dir`",
+                );
+            };
+
+            match compiled {
+                Ok(sk) => match skill_compiler::save_skill(&dir, &sk) {
+                    Ok(path) => tool_ok(json!({
+                        "ok": true,
+                        "name": sk.name,
+                        "path": path.display().to_string(),
+                        "params": sk.params,
+                        "steps": if !sk.flow_steps.is_empty() { sk.flow_steps.len() } else { sk.steps.len() },
+                        "kind": if !sk.flow_steps.is_empty() { "flow" } else { "trajectory" },
+                    })),
+                    Err(e) => tool_err(e),
+                },
+                Err(e) => tool_err(e),
+            }
+        }
+        "run" => {
+            let Some(name) = args["name"].as_str() else {
+                return tool_err("`skill(run)` requires `name`");
+            };
+            let vars: HashMap<String, String> = args["vars"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| {
+                            v.as_str()
+                                .map(|s| (k.clone(), s.to_string()))
+                                .or_else(|| Some((k.clone(), v.to_string())))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+            let skill = match skill_compiler::load_skill(&dir, name) {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            if !skill.flow_steps.is_empty() {
+                let rendered = match skill_compiler::render_skill_flow_steps(&skill, &vars) {
+                    Ok(steps) => steps,
+                    Err(e) => return tool_err(e),
+                };
+                if dry_run {
+                    return tool_ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "skill": skill.name,
+                        "steps": rendered,
+                    }));
+                }
+                let mut flow_args = json!({
+                    "steps": rendered,
+                    "background_preferred": args["background_preferred"].as_bool().unwrap_or(true),
+                });
+                if let Some(w) = args.get("window").filter(|v| !v.is_null()) {
+                    flow_args["window"] = w.clone();
+                }
+                if let Some(sid) = args["session_id"].as_str() {
+                    flow_args["session_id"] = json!(sid);
+                }
+                return flow::run_flow(&flow_args).await;
+            }
+            let yes = args["yes"].as_bool().unwrap_or(false);
+            let allow_high = args["allow_high"].as_bool().unwrap_or(false);
+            match skill_compiler::run_compiled_skill(name, &vars, dry_run, yes, allow_high).await {
+                Ok(()) => tool_ok(json!({
+                    "ok": true,
+                    "skill": skill.name,
+                    "dry_run": dry_run,
+                    "steps": skill.steps.len(),
+                    "llm_tokens": 0,
+                })),
+                Err(e) => tool_err(e),
+            }
+        }
+        other => tool_err(format!(
+            "unknown skill action `{other}` (expected list, inspect, compile, run, or delete)"
+        )),
+    }
+}
+
+async fn handle_human(args: &Value) -> Value {
+    let action = args["action"]
+        .as_str()
+        .unwrap_or("status")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "resume_chain" => {
+            if let Some(tok) = args["resume_token"].as_str() {
+                if flow::has_paused_flow(tok) {
+                    return flow::resume_flow(args).await;
+                }
+            }
+            super::chain::call_tool("resume_chain", args).await
+        }
+        "resume_task" => call_tool_single("resume_task", args).await,
+        _ => call_tool_single("pointer_control", args).await,
+    }
+}
+
+async fn handle_app_fast(args: &Value) -> Value {
+    let Some(action) = args["action"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return tool_err("`app_fast` requires `action`");
+    };
+    let tool = match action.as_str() {
+        "list_windows" => "list_windows",
+        "list_apps" => "list_apps",
+        "launch_app" => "launch_app",
+        "focus_window" => "focus_window",
+        "clipboard_get" => "clipboard_get",
+        "clipboard_set" => "clipboard_set",
+        "screen_info" => "screen_info",
+        other => return tool_err(format!("unknown app_fast action `{other}`")),
+    };
+    call_tool_single(tool, args).await
+}
+
+async fn handle_raw(args: &Value) -> Value {
+    let Some(action) = args["action"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return tool_err("`raw` requires `action`");
+    };
+    if action == "secondary_action" {
+        let mut forwarded = args.clone();
+        if let Some(sa) = args["secondary_action"].as_str() {
+            forwarded["action"] = json!(sa);
+        }
+        return call_tool_single("perform_secondary_action", &forwarded).await;
+    }
+    let tool = match action.as_str() {
+        "click" => "click",
+        "type_text" => "type_text",
+        "key" => "key",
+        "move" => "move",
+        "drag" => "drag",
+        "scroll" => "scroll",
+        "mouse_down" => "mouse_down",
+        "mouse_up" => "mouse_up",
+        "key_down" => "key_down",
+        "key_up" => "key_up",
+        "capture_screen" => "capture_screen",
+        "capture_window" => "capture_window",
+        other => return tool_err(format!("unknown raw action `{other}`")),
+    };
+    call_tool_single(tool, args).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn super_profile_exposes_exactly_eight_compact_tools() {
+        let defs = super_tool_defs();
+        assert_eq!(defs.len(), 8);
+        let names: Vec<&str> = defs.iter().filter_map(|d| d["name"].as_str()).collect();
+        assert_eq!(names, SUPER_TOOL_NAMES);
+        let serialized = serde_json::to_string(&defs).unwrap();
+        // ~1.8k tokens ~= 7,200 chars; keep super schema well within budget.
+        assert!(
+            serialized.len() < 8_000,
+            "super schema too large: {} bytes",
+            serialized.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_skill_compile_list_inspect_dry_run_and_delete() {
+        let dir = std::env::temp_dir().join(format!("cua_super_skill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("CUA_HUB_SKILLS_DIR", &dir);
+
+        let compiled = handle_skill(&json!({
+            "action": "compile",
+            "name": "demo_wait",
+            "description": "Parameterized wait skill",
+            "steps": [
+                { "op": "wait_for", "ms": 2 },
+                { "op": "pause_for_human", "reason": "Check {{env_name}}" }
+            ]
+        }))
+        .await;
+        assert_eq!(compiled["isError"], false);
+
+        let listed = handle_skill(&json!({ "action": "list" })).await;
+        assert_eq!(listed["isError"], false);
+        assert!(listed["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("demo_wait"));
+
+        let dry = handle_skill(&json!({
+            "action": "run",
+            "name": "demo_wait",
+            "vars": { "env_name": "staging" },
+            "dry_run": true
+        }))
+        .await;
+        assert_eq!(dry["isError"], false);
+        assert!(dry["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Check staging"));
+
+        let deleted = handle_skill(&json!({ "action": "delete", "name": "demo_wait" })).await;
+        assert_eq!(deleted["isError"], false);
+
+        std::env::remove_var("CUA_HUB_SKILLS_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

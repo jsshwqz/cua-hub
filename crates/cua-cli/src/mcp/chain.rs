@@ -15,7 +15,7 @@ use crate::{elements, observations};
 /// minutes, and are what a chain is meant to replace: letting one of them be a
 /// step would hide a whole agent loop inside a single call, with no intermediate
 /// state left for the caller to see or stop.
-pub(super) const NON_CHAINABLE: [&str; 12] = [
+pub(super) const NON_CHAINABLE: [&str; 20] = [
     "run_task",
     "orchestrate",
     "browser_task",
@@ -28,6 +28,14 @@ pub(super) const NON_CHAINABLE: [&str; 12] = [
     "list_runs",
     "resume_chain",
     "pointer_control",
+    "sense",
+    "run_flow",
+    "extract",
+    "browser",
+    "skill",
+    "human",
+    "app_fast",
+    "raw",
 ];
 
 /// A longer sequence belongs in a planned task. Past this many actions the
@@ -46,7 +54,7 @@ pub(super) const MAX_SETTLE_MS: u64 = 5_000;
 pub(super) const INHERITED_KEYS: [&str; 2] = ["observation_id", "window"];
 
 pub(super) fn chainable(tool: &str) -> bool {
-    !NON_CHAINABLE.contains(&tool)
+    !NON_CHAINABLE.contains(&tool) && !super::super_tools::SUPER_TOOL_NAMES.contains(&tool)
 }
 
 /// A validated `then` sequence. Validation happens before anything runs, so a
@@ -257,12 +265,25 @@ pub(super) fn reset_concurrency_state() {
     }
 }
 
+/// Whether a chain step uses the physical mouse pointer (and therefore cursor
+/// drift checks between steps are meaningful instead of false positives on
+/// pure UIA/CDP/clipboard steps).
+fn step_uses_physical_pointer(tool: &str) -> bool {
+    matches!(
+        tool,
+        "click" | "window_input" | "move" | "drag" | "scroll" | "mouse_down" | "mouse_up"
+    )
+}
+
 /// Check whether non-agent mouse or keyboard input occurred before `step_index`.
 pub(super) fn check_external_user_activity(
     step_index: usize,
     step_args: &Value,
     baseline_cursor: Option<(i32, i32)>,
 ) -> Option<String> {
+    if cua_io::supervise::is_manual_hold() {
+        return Some("human holds control (manual_hold active)".to_string());
+    }
     if let Some(reason) = step_args["external_input_detected"].as_str() {
         return Some(reason.to_string());
     }
@@ -491,6 +512,13 @@ where
     Fut: std::future::Future<Output = Value>,
 {
     if name == "resume_chain" {
+        if let Some(tok) = args["resume_token"].as_str() {
+            if super::flow::has_paused_flow(tok) {
+                let res = super::flow::resume_flow(args).await;
+                record_mcp_audit(name, args, &res);
+                return res;
+            }
+        }
         let res = resume_paused_chain_with(args, exec).await;
         record_mcp_audit(name, args, &res);
         return res;
@@ -623,15 +651,24 @@ where
 
     for (idx, (tool, raw_step_args)) in all_steps.iter().enumerate().skip(start_index) {
         if idx > start_index && settle_ms > 0 {
-            baseline_cursor = LAST_AGENT_CURSOR
-                .lock()
-                .ok()
-                .and_then(|g| *g)
-                .or_else(|| cua_io::cursor_position().ok());
+            if step_uses_physical_pointer(tool) {
+                baseline_cursor = LAST_AGENT_CURSOR
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .or_else(|| cua_io::cursor_position().ok());
+            } else {
+                baseline_cursor = None;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
         }
 
-        if let Some(activity) = check_external_user_activity(idx, raw_step_args, baseline_cursor) {
+        let effective_cursor = if step_uses_physical_pointer(tool) {
+            baseline_cursor
+        } else {
+            None
+        };
+        if let Some(activity) = check_external_user_activity(idx, raw_step_args, effective_cursor) {
             let token = format!("pause-{}", NEXT_PAUSE_ID.fetch_add(1, Ordering::Relaxed));
             store_paused_chain(PausedChain {
                 token: token.clone(),

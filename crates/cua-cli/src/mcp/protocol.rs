@@ -159,12 +159,14 @@ pub(crate) fn orchestrate_options_from_args(
 
 pub(super) const PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Tool exposure profile for `cua-hub serve --tools <core|all>` (or `CUA_HUB_TOOLS`).
+/// Tool exposure profile for `cua-hub serve --tools <super|core|all>` (or `CUA_HUB_TOOLS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ToolProfile {
-    /// Curated core automation & browser tools (~15 essential tools).
+    /// Ultra-compact 8-tool orthogonal facade (<1.8k tokens): sense, run_flow, extract, browser, skill, human, app_fast, raw.
+    Super,
+    /// Curated core automation & browser tools (~18 essential tools).
     Core,
-    /// Full MCP tool catalog (all desktop, browser, task, and replay tools).
+    /// Full MCP tool catalog (all desktop, browser, task, replay, and super tools).
     #[default]
     All,
 }
@@ -177,6 +179,7 @@ impl ToolProfile {
             .to_ascii_lowercase()
             .as_str()
         {
+            "super" => Self::Super,
             "core" => Self::Core,
             _ => Self::All,
         }
@@ -1178,12 +1181,18 @@ pub(super) fn tool_defs() -> Value {
             }
         }
     ]);
+    if let Some(arr) = defs.as_array_mut() {
+        arr.extend(super::super_tools::super_tool_defs());
+    }
     add_chain_controls(&mut defs);
     defs
 }
 
 /// Filter tool definitions according to the requested [`ToolProfile`].
 pub(super) fn tool_defs_for_profile(profile: ToolProfile) -> Value {
+    if profile == ToolProfile::Super {
+        return Value::Array(super::super_tools::super_tool_defs());
+    }
     let defs = tool_defs();
     if profile == ToolProfile::All {
         return defs;

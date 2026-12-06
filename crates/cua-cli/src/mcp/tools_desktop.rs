@@ -61,9 +61,11 @@ pub(super) fn effect_note(report: &cua_engine_access::ActionReport, text_write: 
             "no readable state on this control".to_string()
         });
     }
+    let witness = report.witness(false);
     format!(
-        "; effect={} ({})",
+        "; effect={} disposition={:?} ({})",
         report.effect.as_str(),
+        witness.disposition,
         readback.join(" ")
     )
 }
@@ -1002,6 +1004,7 @@ pub(super) fn resolve_indexed_node(
             )));
         };
         let focus_window = (node_window == obs.window_id).then_some(obs.window_id);
+        let background_preferred = args["background_preferred"].as_bool().unwrap_or(false);
         if let Some(win_id) = focus_window {
             if let Ok(wins) = cua_io::list_windows(None, false) {
                 if let Some(w) = wins.iter().find(|w| w.id == win_id) {
@@ -1011,6 +1014,14 @@ pub(super) fn resolve_indexed_node(
                         return Err(tool_err(e));
                     }
                 }
+            }
+            if background_preferred {
+                return Ok(ResolvedNode {
+                    node,
+                    node_window: Some(node_window),
+                    focus_window,
+                    already_focused: false,
+                });
             }
             let verified = ensure_foreground_and_reresolve(win_id, &node)?;
             return Ok(ResolvedNode {
@@ -1406,6 +1417,10 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                         } else {
                             view.text
                         };
+                        let spill = super::snapshot_spill::maybe_spill_snapshot(
+                            &format!("win_{}", window.id),
+                            &tree_text,
+                        );
                         nodes = snap.nodes.clone();
                         node_windows = vec![window.id; snap.nodes.len()];
                         let mut truncated = snap.truncated;
@@ -1418,7 +1433,11 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                         }
                         let mut acc = json!({
                             "mode": view.mode.as_str(),
-                            "tree": tree_text,
+                            "tree": spill.text,
+                            "spilled": spill.spilled,
+                            "snapshot_path": spill.path.as_ref().map(|p| p.display().to_string()),
+                            "total_bytes": spill.total_bytes,
+                            "omitted_lines": spill.omitted_lines,
                             "node_count": view.node_count,
                             "changed_lines": view.changed_lines,
                             "truncated": truncated,
@@ -1687,12 +1706,21 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 Ok(target) => target,
                 Err(e) => return e,
             };
-            let text = match required_str(args, "text") {
-                Ok(t) => t,
-                Err(e) => return e,
+            let text = match args["text"]
+                .as_str()
+                .or_else(|| args["value"].as_str())
+                .map(str::to_string)
+            {
+                Some(t) => t,
+                None => return tool_err("missing string argument `text`"),
             };
             let (max_nodes, max_depth) = action_limits(args);
-            match cua_engine_access::set_value_target(&target, &text, max_nodes, max_depth) {
+            let win_id = args.get("window").filter(|v| !v.is_null()).and_then(|v| {
+                window_arg_id(v).or_else(|| resolve_window_arg(v).ok().map(|w| w.id))
+            });
+            match cua_engine_access::set_value_target_in_window(
+                win_id, &target, &text, max_nodes, max_depth,
+            ) {
                 Ok(Some(report)) => action_outcome_with_verification_crop(
                     format!(
                         "set text of {} \"{}\" ({} chars){}",
@@ -1722,12 +1750,16 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             }
         }
         "invoke_element" => {
-            let index = args["index"].as_u64().unwrap_or(u64::MAX) as usize;
+            let index = args["index"]
+                .as_u64()
+                .or_else(|| args["element_index"].as_u64())
+                .unwrap_or(u64::MAX) as usize;
+            let background_preferred = args["background_preferred"].as_bool().unwrap_or(false);
             let resolved = match resolve_indexed_node(args, index, "invoke_element") {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            if !resolved.already_focused {
+            if !background_preferred && !resolved.already_focused {
                 if let Some(id) = resolved.focus_window {
                     if let Err(e) = cua_engine_access::focus_window(id) {
                         return tool_err(e);
@@ -1782,6 +1814,14 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     )
                 }
                 Ok(None) => {
+                    if background_preferred && !resolved.already_focused {
+                        if let Some(id) = resolved.focus_window {
+                            if let Err(e) = cua_engine_access::focus_window(id) {
+                                return tool_err(e);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                        }
+                    }
                     let Some(center) = control_center(resolved.node.rect) else {
                         return tool_err(format!(
                             "control at index {index} has no usable rectangle"
@@ -1807,17 +1847,25 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             }
         }
         "set_element_value" => {
-            let index = args["index"].as_u64().unwrap_or(u64::MAX) as usize;
-            let text = match required_str(args, "text") {
-                Ok(v) => v,
-                Err(e) => return e,
+            let index = args["index"]
+                .as_u64()
+                .or_else(|| args["element_index"].as_u64())
+                .unwrap_or(u64::MAX) as usize;
+            let text = match args["text"]
+                .as_str()
+                .or_else(|| args["value"].as_str())
+                .map(str::to_string)
+            {
+                Some(v) => v,
+                None => return tool_err("missing string argument `text`"),
             };
+            let background_preferred = args["background_preferred"].as_bool().unwrap_or(false);
             let resolved = match resolve_indexed_node(args, index, "set_element_value") {
                 Ok(r) => r,
                 Err(e) => return e,
             };
             let node = resolved.node;
-            if !resolved.already_focused {
+            if !background_preferred && !resolved.already_focused {
                 if let Some(id) = resolved.focus_window {
                     if let Err(e) = cua_engine_access::focus_window(id) {
                         return tool_err(e);
@@ -1974,10 +2022,14 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 Ok(target) => target,
                 Err(e) => return e,
             };
+            let win_id = args.get("window").filter(|v| !v.is_null()).and_then(|v| {
+                window_arg_id(v).or_else(|| resolve_window_arg(v).ok().map(|w| w.id))
+            });
             // Prefer the accessibility action: no pointer movement and immune to
             // overlapping windows.
             let (max_nodes, max_depth) = action_limits(args);
-            match cua_engine_access::invoke_target(&target, max_nodes, max_depth) {
+            match cua_engine_access::invoke_target_in_window(win_id, &target, max_nodes, max_depth)
+            {
                 Ok(Some(report)) => {
                     return action_outcome_with_verification_crop(
                         format!(

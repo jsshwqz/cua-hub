@@ -184,6 +184,42 @@ pub struct ActionReport {
     pub state: Option<ControlState>,
 }
 
+impl ActionReport {
+    /// Produce a deterministic [`EffectWitness`] with recommended next recovery strategy.
+    pub fn witness(&self, tree_stale: bool) -> EffectWitness {
+        EffectWitness::from_action(self.effect, true, tree_stale)
+    }
+}
+
+/// Advance logical depth only for semantically meaningful nodes so anonymous
+/// Electron/WebView wrapper containers (`Group`/`Pane`/`Custom` with empty name
+/// and automation id) do not burn through the logical `max_depth` budget.
+///
+/// A hard raw-depth ceiling (`max_raw_depth`) still guards against pathological
+/// or cyclic provider trees.
+pub fn next_walk_depths(
+    logical_depth: usize,
+    raw_depth: usize,
+    control_type: &str,
+    name: &str,
+    automation_id: &str,
+) -> (usize, usize) {
+    let is_anonymous_wrapper = name.is_empty()
+        && automation_id.is_empty()
+        && matches!(control_type, "Pane" | "Group" | "Custom" | "Unknown");
+    let next_logical = if is_anonymous_wrapper {
+        logical_depth
+    } else {
+        logical_depth + 1
+    };
+    (next_logical, raw_depth + 1)
+}
+
+/// Hard raw-depth ceiling derived from a caller's logical `max_depth`.
+pub fn max_raw_depth_for(max_depth: usize) -> usize {
+    max_depth.saturating_mul(3).clamp(16, 48)
+}
+
 /// UIA property-caching scope chosen for a target application root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2101,17 +2137,18 @@ mod imp {
         }
         .map_err(|e| Error::Capture(format!("UIA root: {e}")))?;
 
+        let max_raw_depth = super::max_raw_depth_for(max_depth);
         let mut visited = 0usize;
         let mut truncated = false;
-        let mut stack: Vec<(IUIAutomationElement, usize, String, usize)> =
-            vec![(root, 0, String::new(), 0)];
+        let mut stack: Vec<(IUIAutomationElement, usize, usize, String, usize)> =
+            vec![(root, 0, 0, String::new(), 0)];
 
-        while let Some((element, depth, parent_signature, ordinal)) = stack.pop() {
+        while let Some((element, depth, raw_depth, parent_signature, ordinal)) = stack.pop() {
             if visited >= max_nodes {
                 truncated = true;
                 break;
             }
-            if depth > max_depth {
+            if depth > max_depth || raw_depth > max_raw_depth {
                 truncated = true;
                 continue;
             }
@@ -2120,7 +2157,7 @@ mod imp {
             // cached properties — TreeScope_Children populates descendants only —
             // so read the root live. Hosted apps answer with a hollow placeholder
             // either way and are filtered out below.
-            let facts = if depth == 0 {
+            let facts = if raw_depth == 0 {
                 live_facts(&element)
             } else {
                 let offscreen = unsafe { element.CachedIsOffscreen() }
@@ -2135,6 +2172,13 @@ mod imp {
                 &parent_signature,
                 ordinal,
                 &facts.control_type,
+                &facts.automation_id,
+            );
+            let (child_logical_depth, child_raw_depth) = super::next_walk_depths(
+                depth,
+                raw_depth,
+                &facts.control_type,
+                &facts.name,
                 &facts.automation_id,
             );
 
@@ -2178,7 +2222,13 @@ mod imp {
                     }
                 }
                 for (child, child_ordinal) in children.into_iter().rev() {
-                    stack.push((child, depth + 1, signature.clone(), child_ordinal));
+                    stack.push((
+                        child,
+                        child_logical_depth,
+                        child_raw_depth,
+                        signature.clone(),
+                        child_ordinal,
+                    ));
                 }
             }
         }
@@ -2207,7 +2257,29 @@ mod imp {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::Accessibility::UIA_IsControlElementPropertyId;
 
-        let automation = create_automation(1500)?;
+        let policy = match window_id {
+            Some(id) => {
+                let hwnd = HWND(id as *mut _);
+                let (class, title) = hwnd_labels(hwnd);
+                let policy = super::CachePolicy::policy_for_root(&class, &title);
+                if !window_is_responsive(hwnd, policy.timeout_ms) {
+                    return Err(Error::Capture(format!(
+                        "window {id} ({class}) did not respond to SendMessageTimeoutW within {}ms (SMTO_ABORTIFHUNG)",
+                        policy.timeout_ms
+                    )));
+                }
+                policy
+            }
+            None => super::CachePolicy {
+                scope: super::CacheScope::Element,
+                max_depth: 12,
+                timeout_ms: 1500,
+            },
+        };
+        let effective_max_depth = max_depth.min(policy.max_depth.max(max_depth.min(16)));
+        let max_raw_depth = super::max_raw_depth_for(effective_max_depth);
+
+        let automation = create_automation(policy.timeout_ms)?;
         let cache = cache_request(&automation)?;
         let walker = unsafe { automation.RawViewWalker() }
             .map_err(|e| Error::Capture(format!("UIA raw view walker: {e}")))?;
@@ -2221,22 +2293,22 @@ mod imp {
 
         let mut visited = 0usize;
         let mut truncated = false;
-        let mut stack: Vec<(IUIAutomationElement, usize, Vec<String>)> =
-            vec![(root, 0, Vec::new())];
+        let mut stack: Vec<(IUIAutomationElement, usize, usize, Vec<String>)> =
+            vec![(root, 0, 0, Vec::new())];
 
-        while let Some((element, depth, ancestors)) = stack.pop() {
+        while let Some((element, depth, raw_depth, ancestors)) = stack.pop() {
             if visited >= max_nodes {
                 truncated = true;
                 break;
             }
-            if depth > max_depth {
+            if depth > effective_max_depth || raw_depth > max_raw_depth {
                 truncated = true;
                 continue;
             }
 
             // The root of a BuildCache walk comes back with empty cached
             // properties, so it is read live, as in `walk`.
-            let facts = if depth == 0 {
+            let facts = if raw_depth == 0 {
                 live_facts(&element)
             } else {
                 let offscreen = unsafe { element.CachedIsOffscreen() }
@@ -2250,8 +2322,15 @@ mod imp {
 
             // A provider that does not cache the flag leaves it unknown; treat
             // that as "could be a control" rather than silently hiding the tree.
-            let is_control =
-                depth == 0 || cached_bool(&element, UIA_IsControlElementPropertyId).unwrap_or(true);
+            let is_control = raw_depth == 0
+                || cached_bool(&element, UIA_IsControlElementPropertyId).unwrap_or(true);
+            let (child_logical_depth, child_raw_depth) = super::next_walk_depths(
+                depth,
+                raw_depth,
+                &facts.control_type,
+                &facts.name,
+                &facts.automation_id,
+            );
 
             let mut child_ancestors = Vec::with_capacity(ancestors.len() + 1);
             if is_control && !facts.name.is_empty() {
@@ -2294,7 +2373,12 @@ mod imp {
                 children.push(child);
             }
             for child in children.into_iter().rev() {
-                stack.push((child, depth + 1, child_ancestors.clone()));
+                stack.push((
+                    child,
+                    child_logical_depth,
+                    child_raw_depth,
+                    child_ancestors.clone(),
+                ));
             }
         }
 
@@ -2408,5 +2492,21 @@ mod tests {
 
         let w_retry = EffectWitness::from_action(Effect::Unchanged, true, false);
         assert_eq!(w_retry.disposition, RetryDisposition::RetrySameTarget);
+
+        // Anonymous Electron wrapper containers should not consume logical depth.
+        assert_eq!(super::next_walk_depths(3, 5, "Group", "", ""), (3, 6));
+        assert_eq!(super::next_walk_depths(3, 5, "Pane", "", ""), (3, 6));
+        assert_eq!(super::next_walk_depths(3, 5, "Button", "Save", ""), (4, 6));
+        assert_eq!(super::next_walk_depths(3, 5, "Group", "", "panel1"), (4, 6));
+        assert_eq!(super::max_raw_depth_for(10), 30);
+        assert_eq!(super::max_raw_depth_for(20), 48);
+
+        let report = super::ActionReport {
+            node: sample_node(1, "Button", "Save"),
+            effect: Effect::Changed,
+            state: None,
+        };
+        assert_eq!(report.witness(false).disposition, RetryDisposition::Done);
+        assert_eq!(report.witness(true).disposition, RetryDisposition::Done);
     }
 }

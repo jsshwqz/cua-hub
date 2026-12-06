@@ -270,7 +270,7 @@ enum Command {
         /// Pointer movement style: `smooth` (teach glide) or `instant`.
         #[arg(long, env = "CUA_HUB_POINTER_MOTION")]
         pointer_motion: Option<String>,
-        /// Tool exposure profile: `core` (~18 essential tools) or `all` (default).
+        /// Tool exposure profile: `super` (8 ultra-compact tools), `core` (~18 essential tools), or `all` (default).
         #[arg(long, value_enum, env = "CUA_HUB_TOOLS", default_value_t = mcp::ToolProfile::All)]
         tools: mcp::ToolProfile,
     },
@@ -1213,6 +1213,7 @@ fn systemd_unit_path() -> PathBuf {
 
 fn tool_profile_str(profile: mcp::ToolProfile) -> &'static str {
     match profile {
+        mcp::ToolProfile::Super => "super",
         mcp::ToolProfile::Core => "core",
         mcp::ToolProfile::All => "all",
     }

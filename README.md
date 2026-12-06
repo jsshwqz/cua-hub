@@ -3,12 +3,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.2-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.2"></a>
+  <a href="https://github.com/jsshwqz/cua-hub/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.3-38BDF8.svg?style=flat-square" alt="Latest Release v0.2.3"></a>
   <a href="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml"><img src="https://github.com/jsshwqz/cua-hub/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-34D399.svg?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-818CF8.svg?style=flat-square" alt="Platforms">
   <img src="https://img.shields.io/badge/Rust-1.85%2B-F59E0B.svg?style=flat-square" alt="Rust 1.85+">
-  <img src="https://img.shields.io/badge/MCP-52%20Tools%20(core%20%7C%20all)-A78BFA.svg?style=flat-square" alt="MCP 52 Tools">
+  <img src="https://img.shields.io/badge/MCP-8%20Super%20%7C%2018%20Core%20%7C%2060%20All-A78BFA.svg?style=flat-square" alt="MCP Tools">
   <a href="https://glama.ai/mcp/servers/jsshwqz/cua-hub"><img src="https://glama.ai/mcp/servers/jsshwqz/cua-hub/badges/score.svg" alt="Glama MCP Server"></a>
 </p>
 
@@ -36,7 +36,8 @@
 | :--- | :--- | :--- |
 | **极速底层热路径** | 零像素显示指标、去重截屏（`3→1`）、线程局部 UIA 复用 & 窗口直达、单次 `SendInput` 批量注入 | 桌面控件与高频键鼠操作提速 **3×～20×**，Console/MCP 后台 CPU 降 **70%+**。 |
 | **System 1/2 & 多动作浏览器** | Text-First 按需截图、`f0-N` `ref_id` 直连、单轮 4 步预测执行、可选 System 1 快慢脑 + PromptCache | 浏览器任务提速 **3×～5×**，Token 成本直降 **60%～80%**；支持 `browser_fill_form` / `browser_extract` / 8-URL 并发提取。 |
-| **零模型轨迹微技能** | `cua-hub skill compile / run` 将跑通的 `steps.jsonl` 编译为参数化宏 | 重复流程纯 Rust 毫秒级复跑，**0 LLM 调用、趋近 0 Token**，全程保留确认门禁。 |
+| **8 工具极速面 & `run_flow`** | `--tools super`（8 正交超级工具，Schema < 1.8k Tokens）+ `run_flow` 单次 1–30 步桌面/浏览器混合工作流 + `data/snapshots/` 大树自动落盘 | 往返次数直降 **5×～10×**，Prompt 成本省 **80%+**；默认 `background_preferred` 非抢焦 UIA/CDP 优先执行。 |
+| **零模型微技能 MCP 闭环** | MCP `skill` 工具 + `cua-hub skill compile / run` 将跑通的 `run_flow` 或 `steps.jsonl` 编译为参数化微技能 | 重复流程纯 Rust 毫秒级复跑，**0 LLM 调用、趋近 0 Token**，全程保留确认门禁。 |
 | **标准 Skill 与一键更新** | 原生提供 `skills/cua-hub/SKILL.md` + `.claude-plugin/plugin.json` + `cua-hub update`（`SHA256SUMS.txt` 校验） | 一套仓库兼容各大 Skill/Plugin 市场；支持 Windows `.old` 安全热替换并同步更新本机 Skill。 |
 | **可视教学光标与人机切权** | 平滑弧线轨迹（Teach Mode）+ `WDA_EXCLUDEFROMCAPTURE` AI 专属光环/波纹 + `Ctrl+Alt+M` / 控制条 `[AI 控]/[人工控]` + `pointer_control` | 人类可清晰观摩 AI 鼠标操作轨迹，且一键锁权给人类后 AI 彻底停手、绝不抢鼠标。 |
 | **Antigravity 式 HITL** | `CallUser` 原语 + CAPTCHA / 登录 / 2FA / 支付拦截自动进入 `paused_human` | 绝不尝试暴力绕过验证墙；保留截图现场并在 Console / MCP `resume_task` 一键续跑。 |

@@ -1,6 +1,6 @@
 {
   "name": "cua-hub",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "mcpName": "io.github.jsshwqz/cua-hub",
   "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",
   "license": "MIT",

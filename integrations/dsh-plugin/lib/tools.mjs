@@ -36,7 +36,7 @@ async function runBridgeCall(bridge, toolName, args, timeoutMs) {
 }
 
 /**
- * Build the 12 DSH tool specifications backed by `bridge`.
+ * Build the 14 DSH tool specifications backed by `bridge`.
  */
 export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
   return [
@@ -423,9 +423,108 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
       },
     },
     {
+      name: "cua_hub_run_flow",
+      description:
+        "Execute 1-30 deterministic desktop/browser steps in a single round-trip (focus, click, fill_form with secret_env, wait_for, assert, extract, pause_for_human) with background_preferred UIA/CDP priority.",
+      parameters: {
+        window: {
+          type: "string",
+          description: "Optional default desktop window id or title/app selector.",
+        },
+        session_id: {
+          type: "string",
+          description: "Optional default browser session id.",
+        },
+        background_preferred: {
+          type: "boolean",
+          description: "Prefer non-focus-stealing UIA patterns / background CDP tabs (default: true).",
+        },
+        steps_json: {
+          type: "string",
+          required: true,
+          description: "JSON array of flow steps, e.g. [{\"op\":\"click\",\"selector\":\"role:Button && name:Save\"}].",
+        },
+      },
+      output: OUTPUT_SCHEMA,
+      async execute(args) {
+        let steps;
+        try {
+          steps = JSON.parse(args.steps_json || "[]");
+        } catch (err) {
+          return { ok: false, result: `Invalid steps_json: ${err.message}` };
+        }
+        if (!Array.isArray(steps) || steps.length === 0) {
+          return { ok: false, result: "Invalid steps_json: expected a non-empty JSON array" };
+        }
+        return runBridgeCall(
+          bridge,
+          "run_flow",
+          {
+            window: args.window,
+            session_id: args.session_id,
+            background_preferred: args.background_preferred ?? true,
+            steps,
+          },
+          timeoutMs,
+        );
+      },
+    },
+    {
+      name: "cua_hub_skill",
+      description:
+        "Manage and replay zero-LLM parameterized micro-skills (list, inspect, compile, run, delete) stored under data/skills/.",
+      parameters: {
+        action: {
+          type: "string",
+          required: true,
+          enum: ["list", "inspect", "compile", "run", "delete"],
+          description: "Skill operation.",
+        },
+        name: {
+          type: "string",
+          description: "Skill name ([A-Za-z0-9_-]+).",
+        },
+        vars_json: {
+          type: "string",
+          description: "Optional JSON object of runtime variables for action=run.",
+        },
+        steps_json: {
+          type: "string",
+          description: "Optional JSON array of run_flow steps for action=compile.",
+        },
+        dry_run: {
+          type: "boolean",
+          description: "Preview steps without executing when action=run.",
+        },
+      },
+      output: OUTPUT_SCHEMA,
+      async execute(args) {
+        const payload = {
+          action: args.action,
+          name: args.name,
+          dry_run: args.dry_run,
+        };
+        if (args.vars_json && args.vars_json.trim() !== "") {
+          try {
+            payload.vars = JSON.parse(args.vars_json);
+          } catch (err) {
+            return { ok: false, result: `Invalid vars_json: ${err.message}` };
+          }
+        }
+        if (args.steps_json && args.steps_json.trim() !== "") {
+          try {
+            payload.steps = JSON.parse(args.steps_json);
+          } catch (err) {
+            return { ok: false, result: `Invalid steps_json: ${err.message}` };
+          }
+        }
+        return runBridgeCall(bridge, "skill", payload, timeoutMs);
+      },
+    },
+    {
       name: "cua_hub_call",
       description:
-        "Invoke any cua-hub MCP tool by name with JSON arguments (e.g. browser_fill_form, browser_extract, browser_batch_extract, capture_window, run_task, resume_task, orchestrate, click, key, scroll).",
+        "Invoke any cua-hub MCP tool by name with JSON arguments (e.g. sense, run_flow, extract, browser, skill, human, app_fast, raw, browser_fill_form, browser_extract, capture_window, run_task).",
       parameters: {
         tool: {
           type: "string",

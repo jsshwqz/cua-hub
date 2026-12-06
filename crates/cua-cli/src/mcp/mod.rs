@@ -4,7 +4,10 @@
 
 mod audit;
 mod chain;
+mod flow;
 mod protocol;
+mod snapshot_spill;
+mod super_tools;
 mod tools_browser;
 mod tools_desktop;
 mod tools_task;
@@ -28,6 +31,9 @@ pub(super) async fn call_tool_single(name: &str, args: &Value) -> Value {
 }
 
 async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
+    if let Some(res) = Box::pin(super_tools::handle_super_tool(name, args)).await {
+        return res;
+    }
     if let Some(res) = tools_task::handle_task_tool(name, args).await {
         return res;
     }
@@ -1445,11 +1451,32 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(all_names.len(), 52);
+        assert_eq!(all_names.len(), 60);
         assert!(all_names.contains(&"browser_fill_form"));
         assert!(all_names.contains(&"browser_extract"));
         assert!(all_names.contains(&"browser_batch_extract"));
         assert!(all_names.contains(&"pointer_control"));
+        assert!(all_names.contains(&"sense"));
+        assert!(all_names.contains(&"run_flow"));
+        assert!(all_names.contains(&"skill"));
+
+        let super_resp = handle_request_with_profile(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+            ToolProfile::Super,
+        )
+        .await
+        .unwrap();
+        let super_names: Vec<&str> = super_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(super_names.len(), 8);
+        assert!(super_names.contains(&"run_flow"));
+        assert!(super_names.contains(&"sense"));
+        assert!(super_names.contains(&"skill"));
+        assert!(super_names.contains(&"human"));
 
         let core_resp = handle_request_with_profile(
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),

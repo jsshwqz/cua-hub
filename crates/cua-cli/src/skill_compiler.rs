@@ -23,8 +23,16 @@ pub struct CompiledSkill {
     pub version: u32,
     pub created_at: String,
     pub source_run: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     pub params: Vec<String>,
+    #[serde(default)]
     pub steps: Vec<CompiledStep>,
+    /// Optional declarative `run_flow` step sequence (v0.2.3+ MCP skills).
+    /// When present, executing the skill replays these semantic flow steps
+    /// directly with zero LLM calls and parameter substitution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_steps: Vec<Value>,
 }
 
 /// Default directory for compiled deterministic skills (`data/skills` or `CUA_HUB_SKILLS_DIR`).
@@ -154,9 +162,111 @@ pub fn compile_from_steps_jsonl(
         version: 1,
         created_at: chrono::Utc::now().to_rfc3339(),
         source_run: run_dir.display().to_string(),
+        description: String::new(),
         params: used_params.into_iter().collect(),
         steps: compiled,
+        flow_steps: Vec::new(),
     })
+}
+
+/// Compile a declarative `run_flow` JSON step sequence directly into a reusable
+/// zero-LLM micro-skill under `data/skills/<name>.json`.
+pub fn compile_from_flow_steps(
+    name: &str,
+    description: &str,
+    steps: &[Value],
+    param_bindings: &[(String, String)],
+) -> Result<CompiledSkill> {
+    let name = validate_skill_name(name)?.to_string();
+    if steps.is_empty() {
+        bail!("flow skill requires at least one step");
+    }
+    let mut used_params = BTreeSet::new();
+    let mut compiled_flow = Vec::with_capacity(steps.len());
+    for step in steps {
+        let mut val = step.clone();
+        if !param_bindings.is_empty() {
+            replace_literals_in_value(&mut val, param_bindings, &mut used_params);
+        }
+        collect_template_params(&val, &mut used_params);
+        compiled_flow.push(val);
+    }
+    Ok(CompiledSkill {
+        name,
+        version: 2,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        source_run: "run_flow".to_string(),
+        description: description.trim().to_string(),
+        params: used_params.into_iter().collect(),
+        steps: Vec::new(),
+        flow_steps: compiled_flow,
+    })
+}
+
+fn collect_template_params(value: &Value, used_params: &mut BTreeSet<String>) {
+    match value {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(start) = rest.find("{{") {
+                rest = &rest[start + 2..];
+                if let Some(end) = rest.find("}}") {
+                    let key = rest[..end].trim();
+                    if !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    {
+                        used_params.insert(key.to_string());
+                    }
+                    rest = &rest[end + 2..];
+                } else {
+                    break;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_template_params(item, used_params);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map {
+                collect_template_params(v, used_params);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn delete_skill(dir: &Path, name: &str) -> Result<bool> {
+    let name = validate_skill_name(name)?;
+    let path = dir.join(format!("{name}.json"));
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path)?;
+    Ok(true)
+}
+
+/// Render concrete `run_flow` JSON steps after validating required skill variables.
+pub fn render_skill_flow_steps(
+    skill: &CompiledSkill,
+    vars: &HashMap<String, String>,
+) -> Result<Vec<Value>> {
+    for p in &skill.params {
+        if !vars.contains_key(p) {
+            bail!("missing required skill parameter `{p}`");
+        }
+    }
+    let mut rendered = Vec::with_capacity(skill.flow_steps.len());
+    for step in &skill.flow_steps {
+        let mut val = step.clone();
+        if !vars.is_empty() {
+            substitute_vars_in_value(&mut val, vars);
+        }
+        rendered.push(val);
+    }
+    Ok(rendered)
 }
 
 pub fn save_skill(dir: &Path, skill: &CompiledSkill) -> Result<PathBuf> {

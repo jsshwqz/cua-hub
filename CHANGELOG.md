@@ -4,6 +4,22 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.3 — 2026-12-06
+
+### 8 工具高密度 MCP（`--tools super`）、声明式多步工作流引擎与真机底层加固
+
+- **8 工具高密度正交 MCP Profile（`--tools super` / `CUA_HUB_TOOLS=super`）**：
+  - 将 50+ 细粒度桌面/浏览器/控制工具收敛为 **8 个正交超级工具**（`sense`、`run_flow`、`extract`、`browser`、`skill`、`human`、`app_fast`、`raw`），总 Schema 体积压至 **< 1.8k Tokens**（较完整目录降低 ~82%），同时 100% 保持 `--tools core`（18 工具）与 `--tools all`（60 工具）向后兼容。
+  - 新增 `snapshot_spill` 自动快照落盘机制：当 `window_state`、`browser_state` 或 `sense` 返回树超过 6KB（可配 `CUA_HUB_SNAPSHOT_INLINE_BYTES`）时自动原子落盘至 `data/snapshots/<id>.txt`，内联仅返回高价值交互控件摘要 + 文件路径，避免大页面撑爆宿主上下文。
+- **声明式多步工作流引擎（`run_flow`）**：
+  - 单次 MCP 往返即可执行 1–30 步桌面/浏览器混合确定性工作流（`focus`、`click`、`invoke`、`type`、`set_value`、`fill_form`、`key`、`secondary`、`navigate`、`wait_for`、`assert`、`extract`、`clipboard_set`、`clipboard_get`、`pause_for_human`），返回紧凑结构化 `RuntimeLedger`。
+  - 支持统一语义选择器（`role:Button && name:保存 && container:设置 && nth:0`、`id:...`、`ref:f0-42`、`css:...`、`text=...`、`index:12`）、桌面+浏览器统一 `fill_form`（含 `secret_env` 零泄漏）、`background_preferred` 非抢焦 UIA Pattern 优先执行，以及与人工接管（`manual_hold`）和 `pause_for_human` 打通的可恢复 `resume_token`。
+  - 首次将零 Token 微技能（`skill_compiler`）暴露至 MCP `skill` 工具（支持 `list` / `inspect` / `compile` / `run` / `delete` 及 `run_flow` 流式技能保存与参数化复跑）。
+- **真机高频痛点修复**：
+  - `cua_io::clipboard::set_text` 升级为带退避重试（最多 4 次）+ 写入回读校验，彻底根治 Windows 剪贴板短暂被占用导致的写入失败或粘出旧内容问题。
+  - `cua-engine-access` Windows UIA 热路径 `walk_raw_root` 接入 `CachePolicy` + `SendMessageTimeoutW(SMTO_ABORTIFHUNG)` 卡死窗口保护；`walk` 与 `walk_raw_root` 启用逻辑深度 / 原始深度双轨遍历，避免 Electron/WebView 多层无名容器消耗深度预算；`ActionReport::witness()` 接入 MCP `effect_note` 输出 `disposition`。
+  - 修复 `then` 动作链对非物理鼠标步骤的 cursor drift 误报，并与 `manual_hold` 联动；`invoke_element` / `set_element_value` 兼容 `element_index` / `value` 别名；DSH 插件扩展至 **14 个工具**（新增 `cua_hub_run_flow`、`cua_hub_skill`）。
+
 ## 0.2.2 — 2026-12-03
 
 ### 人机控制权开关、可视平滑 AI 光标与捕获隐形操作光环

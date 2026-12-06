@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-cua-hub",
-  "version": "0.2.2",
-  "description": "Native Rust computer use and 4-mode CDP browser plugin for DeepSeek Harness (cua-hub MCP stdio bridge with 12 tools).",
+  "version": "0.2.3",
+  "description": "Native Rust computer use and 4-mode CDP browser plugin for DeepSeek Harness (cua-hub MCP stdio bridge with 14 tools).",
   "type": "module",
   "main": "index.js",
   "exports": {

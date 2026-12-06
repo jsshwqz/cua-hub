@@ -27,17 +27,19 @@ const EXPECTED_TOOL_NAMES = [
   "cua_hub_browser_type",
   "cua_hub_browser_close",
   "cua_hub_pointer_control",
+  "cua_hub_run_flow",
+  "cua_hub_skill",
   "cua_hub_call",
 ];
 
-test("buildToolSpecs defines exact 12 tools with valid schemas and renderers", () => {
+test("buildToolSpecs defines exact 14 tools with valid schemas and renderers", () => {
   const fakeBridge = {
     async callTool() {
       return { ok: true, text: "ok" };
     },
   };
   const specs = buildToolSpecs(fakeBridge, { timeoutMs: 5000 });
-  assert.equal(specs.length, 12);
+  assert.equal(specs.length, 14);
   assert.deepEqual(
     specs.map((s) => s.name),
     EXPECTED_TOOL_NAMES,

@@ -179,13 +179,19 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                 Err(e) => return tool_err(e),
             };
             let candidates = session.ax_candidates(max_ax).await.unwrap_or_default();
+            let spill =
+                super::snapshot_spill::maybe_spill_snapshot(&format!("browser_{sid}"), &summary.ax);
             let mut parts = vec![json!({
                 "type": "text",
                 "text": json!({
                     "session_id": sid,
                     "url": summary.url,
                     "title": summary.title,
-                    "ax_tree": summary.ax,
+                    "ax_tree": spill.text,
+                    "spilled": spill.spilled,
+                    "snapshot_path": spill.path.as_ref().map(|p| p.display().to_string()),
+                    "total_bytes": spill.total_bytes,
+                    "omitted_lines": spill.omitted_lines,
                     "candidates": candidates,
                 })
                 .to_string()
