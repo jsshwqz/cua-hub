@@ -482,9 +482,9 @@ fn collect_registry_app_paths(out: &mut Vec<(String, PathBuf)>) {
                     let _ = RegCloseKey(child_key);
                 }
                 if q.is_ok() && (val_type == REG_SZ || val_type == REG_EXPAND_SZ) && data_len >= 2 {
-                    let u16_slice: Vec<u16> = data_buf[..data_len as usize]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    let pair_count = (data_len as usize) / 2;
+                    let u16_slice: Vec<u16> = (0..pair_count)
+                        .map(|i| u16::from_le_bytes([data_buf[i * 2], data_buf[i * 2 + 1]]))
                         .collect();
                     let raw = String::from_utf16_lossy(&u16_slice)
                         .trim_end_matches('\0')
