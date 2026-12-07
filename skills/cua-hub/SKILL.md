@@ -40,7 +40,7 @@ cua-hub update
    - Oversized trees (>6KB) automatically spill to `data/snapshots/<id>.txt` with an inline interactive summary so wide reads never blow up context. Issue independent reads (`sense`, `extract { mode: "batch" }`, `clipboard_get`) **in parallel in the same turn**.
    - Element indexes (`index:12`) belong strictly to their `observation_id`. Request screenshots (`include_screenshot: true` or `raw { action: "capture_window" }`) only for `<canvas>` / schematic viewports / visual layout verification.
 2. **Anticipatory `run_flow` Chaining + Zero-Token Self-Healing (Predict Dialogs, Never Click-and-Wait)**:
-   - **Predict the UI state machine**: when triggering actions known to open dialogs or confirmation prompts (New, Open, Save, Overwrite, Properties, Import, Compile), chain the **entire cross-dialog sequence** inside **one** 2–30 step `run_flow` (`trigger -> wait_for { ..., optional: true } -> fill_form / key Return -> ...`) and set `observe_after: true` when you need the post-flow state — **never click once and burn another round-trip taking screenshots or re-sensing predictable popups**.
+   - **Predict the UI state machine**: when triggering actions known to open dialogs or confirmation prompts (New, Open, Save, Overwrite, Properties, Import, Compile), chain the **entire cross-dialog sequence** inside **one** 2–30 step `run_flow`: use `wait_for -> fill_form / key Return` for guaranteed dialogs, and use **`{ "op": "if_dialog", "combo": "Return", "timeout_ms": 900 }`** (optional `title_contains`/`text_contains`/`selector`) for conditional popups so `Return` is ONLY sent when a popup actually appears (zero stray keys into CAD/PLC editors!). Set `observe_after: true` when you need the post-flow state — **never click once and burn another round-trip taking screenshots or re-sensing predictable popups**.
    - Prefer semantic selectors (`role:Button && id:SaveBtn`, `role:MenuItem && name:Export && container:File`, `ref:f0-42`, `css:#submit`, `text=Confirm`) with `background_preferred: true` (non-focus-stealing UIA patterns / background CDP first).
    - `self_heal: true` (default) recovers locally with **0 LLM tokens** when controls shift: `StateDb::element_cache` -> live UIA/AT-SPI or Browser AX anchor match (strictly guarded against fuzzy-matching destructive `Delete`/`Remove`/`删除`/`格式化` buttons) -> window-relative `rel_xy` fallback.
 3. **Keyboard-First & Focus Discipline (Milliseconds vs. Mouse Coordinate Hunting)**:
@@ -90,8 +90,7 @@ Engineering tools combine standard Win32/UIA ribbons & property dialogs with cus
        "steps": [
          { "op": "focus", "window": "SMART" },
          { "op": "key", "combo": "ctrl+s" },
-         { "op": "wait_for", "text_contains": "Save", "timeout_ms": 1200, "optional": true },
-         { "op": "key", "combo": "Return" },
+         { "op": "if_dialog", "title_contains": "Save", "combo": "Return", "timeout_ms": 1000 },
          { "op": "key", "combo": "ctrl+f" },
          { "op": "wait_for", "control": "role:Edit && name:Find what", "timeout_ms": 2500 },
          { "op": "set_value", "selector": "role:Edit && name:Find what", "text": "Q0.0" },

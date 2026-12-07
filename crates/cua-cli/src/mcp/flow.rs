@@ -327,7 +327,7 @@ pub async fn run_flow(args: &Value) -> Value {
         };
         if !is_supported_op(&op) {
             return tool_err(format!(
-                "step {i} has unsupported op `{op}`; supported: focus, click, invoke, type, set_value, fill_form, key, scroll, secondary, navigate, wait_for, assert, extract, clipboard_set, clipboard_get, pause_for_human"
+                "step {i} has unsupported op `{op}`; supported: focus, click, invoke, type, set_value, fill_form, key, if_dialog, scroll, secondary, navigate, wait_for, assert, extract, clipboard_set, clipboard_get, pause_for_human"
             ));
         }
         if let Some(sel) = step["selector"].as_str() {
@@ -563,6 +563,8 @@ fn is_supported_op(op: &str) -> bool {
             | "set_value"
             | "fill_form"
             | "key"
+            | "if_dialog"
+            | "confirm_dialog"
             | "scroll"
             | "secondary"
             | "navigate"
@@ -1509,6 +1511,9 @@ async fn execute_flow_step(
             res
         }
         "wait_for" => execute_wait_for(step, window, session_id).await,
+        "if_dialog" | "confirm_dialog" => {
+            execute_if_dialog(step, window, background_preferred).await
+        }
         "assert" => execute_assert(step, window, session_id).await,
         other => tool_err(format!("unsupported flow op `{other}`")),
     }
@@ -1562,6 +1567,152 @@ async fn execute_wait_for(step: &Value, window: Option<&Value>, session_id: Opti
                     "message": format!("wait_for timed out after {timeout_ms}ms: {}", check.1),
                     "retry": true
                 }
+            }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+    }
+}
+
+/// Choose the highest-priority owned modal/child dialog from candidate windows.
+/// Prefers a focused non-minimized popup matching `title_contains` (if specified).
+fn pick_matching_dialog<'a>(
+    candidates: &'a [cua_io::WindowInfo],
+    title_contains: Option<&str>,
+) -> Option<&'a cua_io::WindowInfo> {
+    let needle = title_contains
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut matching: Vec<&cua_io::WindowInfo> = candidates
+        .iter()
+        .filter(|w| !w.minimized && w.width > 1 && w.height > 1)
+        .filter(|w| match &needle {
+            Some(q) => w.title.to_lowercase().contains(q) || w.app.to_lowercase().contains(q),
+            None => true,
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    matching.sort_by_key(|w| std::cmp::Reverse(w.focused));
+    matching.into_iter().next()
+}
+
+/// Anticipatory conditional dialog handler (`if_dialog` / `confirm_dialog`):
+/// Polls briefly for an owned modal/confirmation popup. If present, confirms or
+/// dismisses it via keyboard (`combo`, default `Return`) or semantic `selector`.
+/// If no popup appears within `timeout_ms`, safely skips without leaking stray keys!
+async fn execute_if_dialog(
+    step: &Value,
+    window: Option<&Value>,
+    background_preferred: bool,
+) -> Value {
+    let timeout_ms = step["timeout_ms"].as_u64().unwrap_or(900).clamp(50, 15_000);
+    let poll_ms = step["poll_ms"].as_u64().unwrap_or(90).clamp(40, 500);
+    let title_contains = step["title_contains"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text_contains = step["text_contains"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let combo = step["combo"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Return");
+    let selector = step["selector"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let main_win = window.and_then(|w| resolve_window_arg(w).ok());
+    let started = Instant::now();
+
+    loop {
+        let candidates = match &main_win {
+            Some(w) => cua_io::related_windows(w.pid, w.id, 8).unwrap_or_default(),
+            None => match title_contains {
+                Some(q) => cua_io::list_windows(Some(q), false).unwrap_or_default(),
+                None => Vec::new(),
+            },
+        };
+
+        if let Some(popup) = pick_matching_dialog(&candidates, title_contains) {
+            let text_ok = match &text_contains {
+                Some(needle) => cua_engine_access::snapshot_window(
+                    popup.id,
+                    &popup.app,
+                    &popup.title,
+                    popup.pid,
+                    120,
+                    8,
+                )
+                .map(|snap| snap.to_text().to_lowercase().contains(needle))
+                .unwrap_or(false),
+                None => true,
+            };
+
+            if text_ok {
+                if let Some(sel_str) = selector {
+                    let parsed = match parse_semantic_selector(sel_str) {
+                        Ok(SemanticSelector::DesktopTarget(t)) => t,
+                        Ok(_) => {
+                            return tool_err(format!(
+                                "`if_dialog` selector `{sel_str}` must be a desktop target"
+                            ))
+                        }
+                        Err(e) => return tool_err(e),
+                    };
+                    let res = call_tool_single(
+                        "invoke_control",
+                        &json!({
+                            "window": popup.id,
+                            "target": target_to_json(&parsed),
+                            "background_preferred": background_preferred,
+                        }),
+                    )
+                    .await;
+                    if is_err(&res) {
+                        return res;
+                    }
+                    return tool_ok(json!({
+                        "ok": true,
+                        "dialog_found": true,
+                        "dialog_id": popup.id,
+                        "dialog_title": popup.title,
+                        "action": format!("invoke:{sel_str}"),
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
+                }
+
+                if !popup.focused {
+                    let _ = cua_engine_access::focus_window(popup.id);
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                let res = call_tool_single("key", &json!({ "combo": combo })).await;
+                if is_err(&res) {
+                    return res;
+                }
+                return tool_ok(json!({
+                    "ok": true,
+                    "dialog_found": true,
+                    "dialog_id": popup.id,
+                    "dialog_title": popup.title,
+                    "action": format!("key:{combo}"),
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+        }
+
+        if started.elapsed().as_millis() as u64 >= timeout_ms {
+            return tool_ok(json!({
+                "ok": true,
+                "dialog_found": false,
+                "skipped": true,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
             }));
         }
         tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
@@ -1887,5 +2038,50 @@ mod tests {
             &cands
         )
         .is_none());
+    }
+
+    #[test]
+    fn if_dialog_supported_and_picks_focused_matching_popup() {
+        assert!(is_supported_op("if_dialog"));
+        assert!(is_supported_op("confirm_dialog"));
+
+        let unfocused = cua_io::WindowInfo {
+            id: 101,
+            pid: 50,
+            app: "eplan".into(),
+            title: "Save Changes".into(),
+            x: 200,
+            y: 200,
+            width: 360,
+            height: 180,
+            minimized: false,
+            focused: false,
+        };
+        let focused = cua_io::WindowInfo {
+            id: 102,
+            pid: 50,
+            app: "eplan".into(),
+            title: "Confirm Overwrite".into(),
+            x: 240,
+            y: 240,
+            width: 320,
+            height: 160,
+            minimized: false,
+            focused: true,
+        };
+
+        let dialogs = [unfocused, focused];
+
+        // Focused dialog wins when no title filter is provided.
+        let picked = pick_matching_dialog(&dialogs, None).unwrap();
+        assert_eq!(picked.id, 102);
+
+        // Title filter narrows strictly to matching popup.
+        let filtered = pick_matching_dialog(&dialogs, Some("save")).unwrap();
+        assert_eq!(filtered.id, 101);
+
+        // Non-matching filter returns None so no stray Return key is leaked.
+        assert!(pick_matching_dialog(&dialogs, Some("Print")).is_none());
+        assert!(pick_matching_dialog(&[], None).is_none());
     }
 }

@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -184,10 +185,24 @@ pub struct PointerPath {
     pub step_delay_ms: u64,
 }
 
-static PREFS_STORE: OnceLock<Mutex<Option<ControlPreferences>>> = OnceLock::new();
+struct PrefsCache {
+    prefs: ControlPreferences,
+    last_checked: Instant,
+    last_mtime: Option<SystemTime>,
+}
 
-fn prefs_mutex() -> &'static Mutex<Option<ControlPreferences>> {
+const PREFS_RELOAD_INTERVAL: Duration = Duration::from_millis(400);
+
+static PREFS_STORE: OnceLock<Mutex<Option<PrefsCache>>> = OnceLock::new();
+
+fn prefs_mutex() -> &'static Mutex<Option<PrefsCache>> {
     PREFS_STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_prefs_mtime() -> Option<SystemTime> {
+    prefs_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
 }
 
 /// Path where user control preferences are persisted across restarts.
@@ -321,10 +336,26 @@ fn save_persisted_prefs(prefs: &ControlPreferences) {
 }
 
 /// Returns effective preferences (persisted or updated in-memory + live env overrides).
+/// Automatically reloads `control_prefs.json` across `cua-hub` processes when modified on disk
+/// (throttled to once every 400ms), so clicking the single Windows System Tray switch updates
+/// all running `cua-hub` servers (HTTP, SSE, stdio) seamlessly.
 pub fn current_prefs() -> ControlPreferences {
     let mut base = {
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        guard.get_or_insert_with(load_persisted_prefs).clone()
+        let cache = guard.get_or_insert_with(|| PrefsCache {
+            prefs: load_persisted_prefs(),
+            last_checked: Instant::now(),
+            last_mtime: read_prefs_mtime(),
+        });
+        if cache.last_checked.elapsed() >= PREFS_RELOAD_INTERVAL {
+            cache.last_checked = Instant::now();
+            let disk_mtime = read_prefs_mtime();
+            if disk_mtime.is_some() && disk_mtime != cache.last_mtime {
+                cache.prefs = load_persisted_prefs();
+                cache.last_mtime = disk_mtime;
+            }
+        }
+        cache.prefs.clone()
     };
     apply_env_overrides(&mut base, |k| std::env::var(k).ok());
     base
@@ -334,14 +365,20 @@ pub fn current_prefs() -> ControlPreferences {
 pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> ControlPreferences {
     let updated = {
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let slot = guard.get_or_insert_with(load_persisted_prefs);
-        f(slot);
-        slot.auto_resume_ms = slot.auto_resume_ms.clamp(200, 60_000);
-        slot.clone()
+        let cache = guard.get_or_insert_with(|| PrefsCache {
+            prefs: load_persisted_prefs(),
+            last_checked: Instant::now(),
+            last_mtime: read_prefs_mtime(),
+        });
+        f(&mut cache.prefs);
+        cache.prefs.auto_resume_ms = cache.prefs.auto_resume_ms.clamp(200, 60_000);
+        if persist {
+            save_persisted_prefs(&cache.prefs);
+            cache.last_mtime = read_prefs_mtime();
+        }
+        cache.last_checked = Instant::now();
+        cache.prefs.clone()
     };
-    if persist {
-        save_persisted_prefs(&updated);
-    }
     let mut effective = updated;
     apply_env_overrides(&mut effective, |k| std::env::var(k).ok());
     effective
@@ -411,7 +448,11 @@ pub fn toggle_teach_mode() -> ControlPreferences {
 #[cfg(test)]
 pub fn reset_for_tests() {
     let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    *guard = Some(ControlPreferences::default());
+    *guard = Some(PrefsCache {
+        prefs: ControlPreferences::default(),
+        last_checked: Instant::now(),
+        last_mtime: None,
+    });
 }
 
 /// Plan a smooth cubic ease-out trajectory with a subtle perpendicular arc.
@@ -635,6 +676,34 @@ pub(crate) mod tests {
         let p2 = toggle_teach_mode();
         assert_eq!(p2.motion, PointerMotion::Smooth);
         assert!(p2.visual_cursor);
+
+        reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cross_process_disk_update_reloads_visual_mode_cleanly() {
+        let _guard = TEST_CONTROL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join("cua-hub-test-cross-proc-prefs.json");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        std::env::remove_var("CUA_HUB_VISUAL_MODE");
+        reset_for_tests();
+
+        let p0 = set_visual_mode(VisualMode::Ambient);
+        assert_eq!(p0.visual_mode, VisualMode::Ambient);
+
+        // Simulate another cua-hub process (the Tray owner) writing visual_mode = off.
+        std::thread::sleep(Duration::from_millis(450));
+        let mut external = p0;
+        external.visual_mode = VisualMode::Off;
+        external.visual_cursor = false;
+        std::fs::write(&tmp, serde_json::to_string_pretty(&external).unwrap()).unwrap();
+
+        let reloaded = current_prefs();
+        assert_eq!(reloaded.visual_mode, VisualMode::Off);
+        assert!(!reloaded.visual_cursor);
 
         reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");

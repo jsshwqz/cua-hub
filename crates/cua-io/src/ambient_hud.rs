@@ -82,11 +82,15 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, HGDIOBJ,
         PAINTSTRUCT,
     };
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     };
@@ -250,15 +254,33 @@ mod imp {
                 }
             };
 
-            // Mount zero-obstruction Windows System Tray switch + Ctrl+Alt+V global hotkey.
-            let nid = make_nid(host_hwnd);
-            let tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
-            let _ = RegisterHotKey(
-                Some(host_hwnd),
-                HK_VISUAL_CYCLE,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                u32::from('V' as u16),
-            );
+            // Global singleton mutex so multiple `cua-hub.exe serve` instances (HTTP,
+            // SSE, stdio) mount at most ONE shared Windows System Tray switch & Ctrl+Alt+V
+            // hotkey while all processes still render their own click-through visual HUD.
+            let mutex_name: Vec<u16> = "Local\\CUA_Hub_Tray_Singleton_v1\0"
+                .encode_utf16()
+                .collect();
+            let mut tray_mutex: Option<HANDLE> = None;
+            let mut tray_added = false;
+            let mut hotkey_registered = false;
+            if let Ok(h_mutex) = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    tray_mutex = Some(h_mutex);
+                    let nid = make_nid(host_hwnd);
+                    tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                    hotkey_registered = RegisterHotKey(
+                        Some(host_hwnd),
+                        HK_VISUAL_CYCLE,
+                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                        u32::from('V' as u16),
+                    )
+                    .is_ok();
+                } else {
+                    // Close non-owner handle immediately so another process can take over
+                    // tray ownership cleanly if the current owner exits later.
+                    let _ = CloseHandle(h_mutex);
+                }
+            }
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
@@ -402,11 +424,16 @@ mod imp {
                 std::thread::sleep(Duration::from_millis(28));
             }
 
-            let _ = UnregisterHotKey(Some(host_hwnd), HK_VISUAL_CYCLE);
+            if hotkey_registered {
+                let _ = UnregisterHotKey(Some(host_hwnd), HK_VISUAL_CYCLE);
+            }
             let _ = KillTimer(Some(host_hwnd), 1);
             if tray_added {
                 let nid_del = make_nid(host_hwnd);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid_del);
+            }
+            if let Some(h_mutex) = tray_mutex {
+                let _ = CloseHandle(h_mutex);
             }
             for eh in edges {
                 let _ = DestroyWindow(eh);

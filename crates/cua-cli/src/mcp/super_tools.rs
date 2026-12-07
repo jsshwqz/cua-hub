@@ -44,7 +44,7 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "run_flow",
-            "description": "Run 1-30 deterministic desktop/browser steps in ONE call (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`).",
+            "description": "Run 1-30 deterministic desktop/browser steps in ONE call (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `if_dialog`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -85,6 +85,8 @@ pub fn super_tool_defs() -> Vec<Value> {
                                 "mode": { "type": "string" },
                                 "limit": { "type": "integer" },
                                 "reason": { "type": "string" },
+                                "title_contains": { "type": "string" },
+                                "text_contains": { "type": "string" },
                                 "ms": { "type": "integer" },
                                 "timeout_ms": { "type": "integer" },
                                 "optional": { "type": "boolean" }
