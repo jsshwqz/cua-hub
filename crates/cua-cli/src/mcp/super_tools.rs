@@ -171,6 +171,7 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume_chain", "resume_task"], "default": "status" },
                     "policy": { "type": "string", "enum": ["manual", "auto_yield", "unrestricted"] },
                     "motion": { "type": "string", "enum": ["smooth", "instant"] },
+                    "visual_mode": { "type": "string", "enum": ["ambient", "cursor_only", "border_only", "off", "cycle"] },
                     "visual_cursor": { "type": "boolean" },
                     "auto_resume_ms": { "type": "integer" },
                     "auto_release_after_action": { "type": "boolean" },

@@ -137,6 +137,9 @@ enum Command {
         /// Pointer movement style: `smooth` (teach glide) or `instant`.
         #[arg(long, env = "CUA_HUB_POINTER_MOTION")]
         pointer_motion: Option<String>,
+        /// Non-obstructive visual indicator mode: `ambient`, `cursor_only`, `border_only`, or `off`.
+        #[arg(long, env = "CUA_HUB_VISUAL_MODE")]
+        visual_mode: Option<String>,
         /// Show the browser window for browser-routed tasks.
         #[arg(long)]
         browser_headed: bool,
@@ -271,6 +274,9 @@ enum Command {
         /// Pointer movement style: `smooth` (teach glide) or `instant`.
         #[arg(long, env = "CUA_HUB_POINTER_MOTION")]
         pointer_motion: Option<String>,
+        /// Non-obstructive visual indicator mode: `ambient`, `cursor_only`, `border_only`, or `off`.
+        #[arg(long, env = "CUA_HUB_VISUAL_MODE")]
+        visual_mode: Option<String>,
         /// Tool exposure profile: `super` (8 ultra-compact tools), `core` (~18 essential tools), or `all` (default).
         #[arg(long, value_enum, env = "CUA_HUB_TOOLS", default_value_t = mcp::ToolProfile::All)]
         tools: mcp::ToolProfile,
@@ -516,6 +522,9 @@ enum DesktopCtlCmd {
         /// Enable or disable capture-immune AI cursor halo overlay
         #[arg(long)]
         visual_cursor: Option<bool>,
+        /// Visual indicator mode: ambient, cursor_only, border_only, off, or cycle
+        #[arg(long)]
+        visual_mode: Option<String>,
         /// Auto-resume delay (ms) under auto_yield policy
         #[arg(long)]
         auto_resume_ms: Option<u64>,
@@ -693,12 +702,14 @@ fn main() -> Result<()> {
             no_supervise,
             control_policy,
             pointer_motion,
+            visual_mode,
             browser_headed,
         } => {
             demo_recorder::ensure_resolver_registered();
             apply_cli_control_flags(
                 control_policy.as_deref(),
                 pointer_motion.as_deref(),
+                visual_mode.as_deref(),
                 no_supervise,
             )?;
             let runtime = tokio::runtime::Runtime::new()?;
@@ -864,14 +875,17 @@ fn main() -> Result<()> {
             no_supervise,
             control_policy,
             pointer_motion,
+            visual_mode,
             tools,
         } => {
             demo_recorder::ensure_resolver_registered();
             apply_cli_control_flags(
                 control_policy.as_deref(),
                 pointer_motion.as_deref(),
+                visual_mode.as_deref(),
                 no_supervise,
             )?;
+            cua_io::supervise::init_passive_visual_hud();
             // Mount the control bar for the whole server lifetime when asked:
             // standby between tasks, every supervised task attaches to it.
             if supervise && !no_supervise {
@@ -1286,6 +1300,7 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
             policy,
             motion,
             visual_cursor,
+            visual_mode,
             auto_resume_ms,
             auto_release_after_action,
             show_bar,
@@ -1296,6 +1311,7 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
                 "policy": policy,
                 "motion": motion,
                 "visual_cursor": visual_cursor,
+                "visual_mode": visual_mode,
                 "auto_resume_ms": auto_resume_ms,
                 "auto_release_after_action": auto_release_after_action,
                 "show_bar": show_bar,
@@ -1307,6 +1323,7 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
 fn apply_cli_control_flags(
     control_policy: Option<&str>,
     pointer_motion: Option<&str>,
+    visual_mode: Option<&str>,
     no_supervise: bool,
 ) -> Result<()> {
     let parsed_policy = match control_policy {
@@ -1323,7 +1340,15 @@ fn apply_cli_control_flags(
         })?),
         None => None,
     };
-    if parsed_policy.is_some() || parsed_motion.is_some() {
+    let parsed_visual_mode = match visual_mode {
+        Some(raw) => Some(cua_io::control::parse_visual_mode(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --visual-mode `{raw}` (expected ambient, cursor_only, border_only, or off)"
+            )
+        })?),
+        None => None,
+    };
+    if parsed_policy.is_some() || parsed_motion.is_some() || parsed_visual_mode.is_some() {
         cua_io::control::update_prefs(
             |prefs| {
                 if let Some(p) = parsed_policy {
@@ -1331,6 +1356,10 @@ fn apply_cli_control_flags(
                 }
                 if let Some(m) = parsed_motion {
                     prefs.motion = m;
+                }
+                if let Some(vm) = parsed_visual_mode {
+                    prefs.visual_mode = vm;
+                    prefs.visual_cursor = vm != cua_io::control::VisualMode::Off;
                 }
             },
             false,

@@ -87,6 +87,63 @@ pub enum RippleKind {
     MiddleClick,
     Drag,
     Scroll,
+    Keyboard,
+    UiaInvoke,
+}
+
+/// Non-obstructive click-through visual indicator mode (decoupled from supervision hooks/bar).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VisualMode {
+    /// 4-edge aurora border glow + original 2nd virtual pointer & target highlight (default).
+    #[default]
+    #[serde(rename = "ambient")]
+    Ambient,
+    /// Original 2nd virtual pointer & target highlight only (no screen-edge border).
+    #[serde(rename = "cursor_only")]
+    CursorOnly,
+    /// 4-edge aurora border glow only (no virtual pointer).
+    #[serde(rename = "border_only")]
+    BorderOnly,
+    /// Completely silent: neither edge border nor virtual pointer is shown.
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl VisualMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ambient => "ambient",
+            Self::CursorOnly => "cursor_only",
+            Self::BorderOnly => "border_only",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Ambient => "极光边线 + 虚拟指针",
+            Self::CursorOnly => "仅虚拟第2指针",
+            Self::BorderOnly => "仅四边极光线",
+            Self::Off => "已关闭视觉提示",
+        }
+    }
+
+    pub fn shows_cursor(self) -> bool {
+        matches!(self, Self::Ambient | Self::CursorOnly)
+    }
+
+    pub fn shows_border(self) -> bool {
+        matches!(self, Self::Ambient | Self::BorderOnly)
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ambient => Self::CursorOnly,
+            Self::CursorOnly => Self::BorderOnly,
+            Self::BorderOnly => Self::Off,
+            Self::Off => Self::Ambient,
+        }
+    }
 }
 
 /// Persistent + env-overridable preferences for control lease and visual pointer.
@@ -96,6 +153,7 @@ pub struct ControlPreferences {
     pub policy: ControlPolicy,
     pub motion: PointerMotion,
     pub visual_cursor: bool,
+    pub visual_mode: VisualMode,
     pub auto_resume_ms: u64,
     pub glide_min_ms: u64,
     pub glide_max_ms: u64,
@@ -109,6 +167,7 @@ impl Default for ControlPreferences {
             policy: ControlPolicy::AutoYield,
             motion: PointerMotion::Smooth,
             visual_cursor: true,
+            visual_mode: VisualMode::Ambient,
             auto_resume_ms: 2500,
             glide_min_ms: 140,
             glide_max_ms: 380,
@@ -193,6 +252,16 @@ pub fn parse_bool_flag(raw: &str) -> Option<bool> {
     }
 }
 
+pub fn parse_visual_mode(raw: &str) -> Option<VisualMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ambient" | "both" | "full" | "all" | "on" | "true" | "1" => Some(VisualMode::Ambient),
+        "cursor" | "cursor_only" | "cursor-only" | "pointer" => Some(VisualMode::CursorOnly),
+        "border" | "border_only" | "border-only" | "frame" | "edge" => Some(VisualMode::BorderOnly),
+        "off" | "none" | "false" | "0" | "hidden" => Some(VisualMode::Off),
+        _ => None,
+    }
+}
+
 /// Apply standard `CUA_HUB_*` environment overrides onto `prefs`.
 pub fn apply_env_overrides(
     prefs: &mut ControlPreferences,
@@ -211,6 +280,11 @@ pub fn apply_env_overrides(
     if let Some(raw) = env_fn("CUA_HUB_VISUAL_CURSOR") {
         if let Some(v) = parse_bool_flag(&raw) {
             prefs.visual_cursor = v;
+        }
+    }
+    if let Some(raw) = env_fn("CUA_HUB_VISUAL_MODE") {
+        if let Some(mode) = parse_visual_mode(&raw) {
+            prefs.visual_mode = mode;
         }
     }
     if let Some(raw) = env_fn("CUA_HUB_AUTO_RESUME_MS") {
@@ -282,7 +356,36 @@ pub fn current_motion() -> PointerMotion {
 }
 
 pub fn visual_cursor_enabled() -> bool {
-    current_prefs().visual_cursor
+    let prefs = current_prefs();
+    prefs.visual_cursor && prefs.visual_mode.shows_cursor()
+}
+
+pub fn visual_border_enabled() -> bool {
+    current_prefs().visual_mode.shows_border()
+}
+
+pub fn current_visual_mode() -> VisualMode {
+    current_prefs().visual_mode
+}
+
+pub fn set_visual_mode(mode: VisualMode) -> ControlPreferences {
+    update_prefs(
+        |prefs| {
+            prefs.visual_mode = mode;
+            prefs.visual_cursor = mode != VisualMode::Off;
+        },
+        true,
+    )
+}
+
+pub fn cycle_visual_mode() -> ControlPreferences {
+    update_prefs(
+        |prefs| {
+            prefs.visual_mode = prefs.visual_mode.next();
+            prefs.visual_cursor = prefs.visual_mode != VisualMode::Off;
+        },
+        true,
+    )
 }
 
 /// Toggle visible teach mode (`Smooth + visual_cursor` <-> `Instant + hidden`) and persist.
@@ -296,6 +399,9 @@ pub fn toggle_teach_mode() -> ControlPreferences {
             } else {
                 prefs.motion = PointerMotion::Smooth;
                 prefs.visual_cursor = true;
+                if prefs.visual_mode == VisualMode::Off {
+                    prefs.visual_mode = VisualMode::Ambient;
+                }
             }
         },
         true,
@@ -432,6 +538,30 @@ pub(crate) mod tests {
         assert_eq!(parse_bool_flag("OFF"), Some(false));
         assert_eq!(parse_bool_flag("0"), Some(false));
         assert_eq!(parse_bool_flag("maybe"), None);
+
+        assert_eq!(parse_visual_mode("ambient"), Some(VisualMode::Ambient));
+        assert_eq!(parse_visual_mode("both"), Some(VisualMode::Ambient));
+        assert_eq!(
+            parse_visual_mode("cursor_only"),
+            Some(VisualMode::CursorOnly)
+        );
+        assert_eq!(parse_visual_mode("pointer"), Some(VisualMode::CursorOnly));
+        assert_eq!(
+            parse_visual_mode("border_only"),
+            Some(VisualMode::BorderOnly)
+        );
+        assert_eq!(parse_visual_mode("edge"), Some(VisualMode::BorderOnly));
+        assert_eq!(parse_visual_mode("off"), Some(VisualMode::Off));
+        assert_eq!(parse_visual_mode("invalid"), None);
+
+        assert_eq!(VisualMode::Ambient.next(), VisualMode::CursorOnly);
+        assert_eq!(VisualMode::CursorOnly.next(), VisualMode::BorderOnly);
+        assert_eq!(VisualMode::BorderOnly.next(), VisualMode::Off);
+        assert_eq!(VisualMode::Off.next(), VisualMode::Ambient);
+        assert!(VisualMode::Ambient.shows_cursor() && VisualMode::Ambient.shows_border());
+        assert!(VisualMode::CursorOnly.shows_cursor() && !VisualMode::CursorOnly.shows_border());
+        assert!(!VisualMode::BorderOnly.shows_cursor() && VisualMode::BorderOnly.shows_border());
+        assert!(!VisualMode::Off.shows_cursor() && !VisualMode::Off.shows_border());
     }
 
     #[test]

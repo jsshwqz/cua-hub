@@ -411,6 +411,7 @@ pub async fn run_flow(args: &Value) -> Value {
                 .as_str()
                 .unwrap_or("Human assistance requested (CAPTCHA / login / confirmation)")
                 .to_string();
+            cua_io::supervise::notify_waiting_human("等待人工处理");
             let token = format!(
                 "flow-pause-{}",
                 NEXT_FLOW_PAUSE_ID.fetch_add(1, Ordering::Relaxed)

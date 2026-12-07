@@ -674,6 +674,17 @@ pub(super) fn action_outcome_with_verification_crop(
     message: String,
     report: &cua_engine_access::ActionReport,
 ) -> Value {
+    let target_name = if report.node.name.trim().is_empty() {
+        report.node.control_type.as_str()
+    } else {
+        report.node.name.trim()
+    };
+    let short_name: String = target_name.chars().take(14).collect();
+    cua_io::supervise::notify_uia_action(
+        &format!("控件: {short_name}"),
+        control_center(report.node.rect),
+        cua_io::control::RippleKind::UiaInvoke,
+    );
     if !should_capture_verification_crop(report.effect) {
         return tool_ok(message);
     }
@@ -1621,11 +1632,22 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 return tool_err(e);
             }
             match cua_engine_access::focus_window(window.id) {
-                Ok(()) => tool_ok(json!({
-                    "ok": true,
-                    "foreground": true,
-                    "window": window_brief(&window),
-                })),
+                Ok(()) => {
+                    let focus_pt = (
+                        window.x + (window.width as i32 / 2),
+                        window.y + (window.height as i32 / 2).min(36),
+                    );
+                    cua_io::supervise::notify_uia_action(
+                        &format!("聚焦: {}", window.app),
+                        Some(focus_pt),
+                        cua_io::control::RippleKind::UiaInvoke,
+                    );
+                    tool_ok(json!({
+                        "ok": true,
+                        "foreground": true,
+                        "window": window_brief(&window),
+                    }))
+                }
                 Err(e) => tool_err(json!({
                     "ok": false,
                     "error": {
@@ -2409,24 +2431,50 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         parsed_motion = Some(m);
     }
 
+    let mut parsed_visual_mode = None;
+    let mut cycle_visual = false;
+    if let Some(raw) = args["visual_mode"].as_str() {
+        if raw.trim().eq_ignore_ascii_case("cycle") {
+            cycle_visual = true;
+        } else {
+            let Some(vm) = cua_io::control::parse_visual_mode(raw) else {
+                return tool_err(format!(
+                    "invalid visual_mode `{raw}` (expected ambient, cursor_only, border_only, off, or cycle)"
+                ));
+            };
+            parsed_visual_mode = Some(vm);
+        }
+    }
+
     let parsed_visual = args["visual_cursor"].as_bool();
     let parsed_auto_resume = args["auto_resume_ms"].as_u64();
     let parsed_auto_release = args["auto_release_after_action"].as_bool();
 
     let has_config_update = parsed_policy.is_some()
         || parsed_motion.is_some()
+        || parsed_visual_mode.is_some()
+        || cycle_visual
         || parsed_visual.is_some()
         || parsed_auto_resume.is_some()
         || parsed_auto_release.is_some();
 
     if has_config_update {
-        cua_io::control::update_prefs(
+        let updated = cua_io::control::update_prefs(
             |prefs| {
                 if let Some(p) = parsed_policy {
                     prefs.policy = p;
                 }
                 if let Some(m) = parsed_motion {
                     prefs.motion = m;
+                }
+                if cycle_visual {
+                    prefs.visual_mode = prefs.visual_mode.next();
+                    prefs.visual_cursor = prefs.visual_mode != cua_io::control::VisualMode::Off;
+                } else if let Some(vm) = parsed_visual_mode {
+                    prefs.visual_mode = vm;
+                    if parsed_visual.is_none() {
+                        prefs.visual_cursor = vm != cua_io::control::VisualMode::Off;
+                    }
                 }
                 if let Some(v) = parsed_visual {
                     prefs.visual_cursor = v;
@@ -2441,6 +2489,10 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
             true,
         );
         cua_io::supervise::sync_policy_settings();
+        cua_io::supervise::sync_visual_mode_feedback(
+            &updated,
+            parsed_visual_mode.is_some() || cycle_visual,
+        );
     }
 
     if let Some(show) = args["show_bar"].as_bool() {
@@ -2470,6 +2522,7 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         "policy": prefs.policy.as_str(),
         "motion": prefs.motion.as_str(),
         "visual_cursor": prefs.visual_cursor,
+        "visual_mode": prefs.visual_mode.as_str(),
         "auto_resume_ms": prefs.auto_resume_ms,
         "auto_release_after_action": prefs.auto_release_after_action,
         "supervision_active": cua_io::supervise::is_hub_active(),
@@ -2477,6 +2530,7 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         "hotkeys": {
             "control_switch": "Ctrl+Alt+M",
             "teach_toggle": "Ctrl+Alt+T",
+            "visual_switch": "Ctrl+Alt+V",
             "pause_resume": "Ctrl+Alt+H",
             "supervision_bar": "Ctrl+Alt+O",
             "stop_task": "Ctrl+Alt+X"
@@ -2494,19 +2548,14 @@ fn filter_snapshot(
     let mut kept = Vec::with_capacity(snap.nodes.len());
 
     for node in snap.nodes.drain(..) {
-        while ancestor_match
-            .last()
-            .is_some_and(|(d, _)| *d >= node.depth)
-        {
+        while ancestor_match.last().is_some_and(|(d, _)| *d >= node.depth) {
             ancestor_match.pop();
         }
         let self_matches_container = needle.as_ref().is_none_or(|q| {
-            node.name.to_lowercase().contains(q)
-                || node.automation_id.to_lowercase().contains(q)
+            node.name.to_lowercase().contains(q) || node.automation_id.to_lowercase().contains(q)
         });
-        let in_container = needle.is_none()
-            || self_matches_container
-            || ancestor_match.iter().any(|(_, m)| *m);
+        let in_container =
+            needle.is_none() || self_matches_container || ancestor_match.iter().any(|(_, m)| *m);
         ancestor_match.push((node.depth, self_matches_container));
 
         if node.depth == 0 {

@@ -38,13 +38,23 @@ pub struct Supervision {
     pub action: Arc<AtomicBool>,
     #[cfg(windows)]
     bar: Option<crate::overlay::WindowsBar>,
-    #[cfg(windows)]
+}
+
+#[cfg(windows)]
+struct PassiveVisualHud {
+    ambient: Option<crate::ambient_hud::WindowsAmbientHud>,
     cursor: Option<crate::cursor_overlay::WindowsCursorOverlay>,
 }
 
 static HUB: Mutex<Option<Arc<Supervision>>> = Mutex::new(None);
+#[cfg(windows)]
+static PASSIVE_HUD: OnceLock<PassiveVisualHud> = OnceLock::new();
+static LAST_VIRTUAL_X: AtomicI32 = AtomicI32::new(420);
+static LAST_VIRTUAL_Y: AtomicI32 = AtomicI32::new(280);
+static HAS_LAST_VIRTUAL: AtomicBool = AtomicBool::new(false);
 static GLOBAL_STATE: OnceLock<Arc<TakeoverState>> = OnceLock::new();
 static EXPLICITLY_DISABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static RECORDING_HOOKS_MOUNTED: AtomicBool = AtomicBool::new(false);
 static BAR_HAS_BOUNDS: AtomicBool = AtomicBool::new(false);
 static BAR_LEFT: AtomicI32 = AtomicI32::new(0);
@@ -90,11 +100,92 @@ pub fn global_state() -> &'static Arc<TakeoverState> {
 pub fn set_explicitly_disabled(disabled: bool) {
     EXPLICITLY_DISABLED.store(disabled, Ordering::Relaxed);
     if disabled {
-        hide_cursor_overlay();
         if let Some(sup) = current_hub() {
             sup.disable();
         }
     }
+}
+
+#[cfg(windows)]
+fn passive_hud() -> Option<&'static PassiveVisualHud> {
+    if std::env::var_os("CI").is_some() {
+        return None;
+    }
+    Some(PASSIVE_HUD.get_or_init(|| PassiveVisualHud {
+        ambient: crate::ambient_hud::WindowsAmbientHud::start(),
+        cursor: crate::cursor_overlay::WindowsCursorOverlay::start(),
+    }))
+}
+
+/// Mount the zero-obstruction Windows System Tray visual-mode switch (`Ctrl+Alt+V`),
+/// 4-edge click-through aurora border, and 2nd virtual pointer overlay on startup
+/// (even when `--no-supervise` disables the bulky top bar & takeover hooks).
+pub fn init_passive_visual_hud() {
+    #[cfg(windows)]
+    {
+        let _ = passive_hud();
+    }
+}
+
+fn remember_virtual_xy(x: i32, y: i32) {
+    LAST_VIRTUAL_X.store(x, Ordering::Relaxed);
+    LAST_VIRTUAL_Y.store(y, Ordering::Relaxed);
+    HAS_LAST_VIRTUAL.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn fallback_virtual_xy() -> Option<(i32, i32)> {
+    if HAS_LAST_VIRTUAL.load(Ordering::Acquire) {
+        Some((
+            LAST_VIRTUAL_X.load(Ordering::Relaxed),
+            LAST_VIRTUAL_Y.load(Ordering::Relaxed),
+        ))
+    } else {
+        crate::input::cursor_position().ok()
+    }
+}
+
+/// Interactive switch handler invoked by Tray left-click or `Ctrl+Alt+V`.
+pub fn cycle_visual_mode_interactive() -> ControlPreferences {
+    let prefs = control::cycle_visual_mode();
+    sync_visual_mode_feedback(&prefs, true);
+    prefs
+}
+
+/// Interactive mode setter invoked by Tray context menu or MCP `human` / `pointer_control`.
+pub fn apply_visual_mode_interactive(mode: control::VisualMode) -> ControlPreferences {
+    let prefs = control::set_visual_mode(mode);
+    sync_visual_mode_feedback(&prefs, true);
+    prefs
+}
+
+pub fn sync_visual_mode_feedback(prefs: &ControlPreferences, announce: bool) {
+    #[cfg(windows)]
+    if let Some(hud) = passive_hud() {
+        if let Some(ambient) = &hud.ambient {
+            ambient.refresh_mode();
+            if !prefs.visual_mode.shows_border() {
+                ambient.hide_border();
+            } else if announce {
+                ambient.pulse(crate::ambient_hud::AmbientPhase::Active);
+            }
+        }
+        if let Some(cursor) = &hud.cursor {
+            if !(prefs.visual_cursor && prefs.visual_mode.shows_cursor()) {
+                cursor.hide();
+            } else if announce {
+                if let Some((x, y)) = crate::input::cursor_position()
+                    .ok()
+                    .or_else(fallback_virtual_xy)
+                {
+                    cursor.show_at(x, y, prefs.visual_mode.label_zh());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (prefs, announce);
+    refresh_bar();
 }
 
 /// Returns the process-wide supervision hub, creating it on first call.
@@ -372,41 +463,116 @@ pub fn refresh_bar() {
 
 pub fn hide_cursor_overlay() {
     #[cfg(windows)]
-    if let Some(sup) = current_hub() {
-        if let Some(cursor) = &sup.cursor {
+    if let Some(hud) = PASSIVE_HUD.get() {
+        if let Some(cursor) = &hud.cursor {
             cursor.hide();
         }
     }
 }
 
 pub fn notify_action_start(label: &str, at: Option<(i32, i32)>) {
+    if let Some((x, y)) = at {
+        remember_virtual_xy(x, y);
+    }
     if let Some(sup) = current_hub() {
         sup.set_action_executing(true);
         #[cfg(windows)]
-        {
+        if let Some(bar) = &sup.bar {
+            if !label.is_empty() {
+                bar.update(0, 0, label);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if control::current_visual_mode() != control::VisualMode::Off {
+        if let Some(hud) = passive_hud() {
+            if control::visual_border_enabled() {
+                if let Some(ambient) = &hud.ambient {
+                    ambient.pulse(crate::ambient_hud::AmbientPhase::Active);
+                }
+            }
+            if control::visual_cursor_enabled() {
+                if let Some(cursor) = &hud.cursor {
+                    if let Some((x, y)) = at.or_else(fallback_virtual_xy) {
+                        if label.starts_with('⌨') {
+                            cursor.trigger_ripple(x, y, RippleKind::Keyboard, label);
+                        } else {
+                            cursor.show_at(x, y, label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (label, at);
+}
+
+/// Notify passive visual HUD of a background UIA control action or perception pulse
+/// without moving the user's physical hardware mouse.
+pub fn notify_uia_action(label: &str, at: Option<(i32, i32)>, kind: RippleKind) {
+    if let Some((x, y)) = at {
+        remember_virtual_xy(x, y);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(sup) = current_hub() {
             if let Some(bar) = &sup.bar {
                 if !label.is_empty() {
                     bar.update(0, 0, label);
                 }
             }
+        }
+        if control::current_visual_mode() != control::VisualMode::Off {
+            if let Some(hud) = passive_hud() {
+                if control::visual_border_enabled() {
+                    if let Some(ambient) = &hud.ambient {
+                        ambient.pulse(crate::ambient_hud::AmbientPhase::Active);
+                    }
+                }
+                if control::visual_cursor_enabled() {
+                    if let Some(cursor) = &hud.cursor {
+                        if let Some((x, y)) = at.or_else(fallback_virtual_xy) {
+                            cursor.trigger_ripple(x, y, kind, label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (label, at, kind);
+}
+
+/// Pulse the 4-edge aurora border in warm amber when AI pauses for human confirmation/2FA.
+pub fn notify_waiting_human(label: &str) {
+    #[cfg(windows)]
+    if control::current_visual_mode() != control::VisualMode::Off {
+        if let Some(hud) = passive_hud() {
+            if control::visual_border_enabled() {
+                if let Some(ambient) = &hud.ambient {
+                    ambient.pulse(crate::ambient_hud::AmbientPhase::WaitingHuman);
+                }
+            }
             if control::visual_cursor_enabled() {
-                if let Some(cursor) = &sup.cursor {
-                    if let Some((x, y)) = at.or_else(|| crate::input::cursor_position().ok()) {
+                if let Some(cursor) = &hud.cursor {
+                    if let Some((x, y)) = fallback_virtual_xy() {
                         cursor.show_at(x, y, label);
                     }
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = (label, at);
     }
+    #[cfg(not(windows))]
+    let _ = label;
 }
 
 pub fn notify_cursor_step(x: i32, y: i32) {
+    remember_virtual_xy(x, y);
     #[cfg(windows)]
     if control::visual_cursor_enabled() {
-        if let Some(sup) = current_hub() {
-            if let Some(cursor) = &sup.cursor {
+        if let Some(hud) = passive_hud() {
+            if let Some(cursor) = &hud.cursor {
                 cursor.move_to(x, y);
             }
         }
@@ -416,11 +582,19 @@ pub fn notify_cursor_step(x: i32, y: i32) {
 }
 
 pub fn notify_click_ripple(x: i32, y: i32, kind: RippleKind, label: &str) {
+    remember_virtual_xy(x, y);
     #[cfg(windows)]
-    if control::visual_cursor_enabled() {
-        if let Some(sup) = current_hub() {
-            if let Some(cursor) = &sup.cursor {
-                cursor.trigger_ripple(x, y, kind, label);
+    if control::current_visual_mode() != control::VisualMode::Off {
+        if let Some(hud) = passive_hud() {
+            if control::visual_border_enabled() {
+                if let Some(ambient) = &hud.ambient {
+                    ambient.pulse(crate::ambient_hud::AmbientPhase::Active);
+                }
+            }
+            if control::visual_cursor_enabled() {
+                if let Some(cursor) = &hud.cursor {
+                    cursor.trigger_ripple(x, y, kind, label);
+                }
             }
         }
     }
@@ -475,7 +649,7 @@ fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
         visible.clone(),
         action.clone(),
     );
-    let cursor = crate::cursor_overlay::WindowsCursorOverlay::start();
+    let _ = passive_hud();
     Arc::new(Supervision {
         state,
         enabled,
@@ -483,7 +657,6 @@ fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
         quit,
         action,
         bar,
-        cursor,
     })
 }
 
@@ -555,14 +728,10 @@ impl Supervision {
     }
 
     /// ⏻ off: pure background. Hooks stand down, a paused agent resumes, the
-    /// bar & cursor halo hide. `Ctrl+Alt+O` (or the next supervised task) brings it back.
+    /// supervision bar hides. `Ctrl+Alt+O` (or the next supervised task) brings it back.
     pub fn disable(&self) {
         self.enabled.store(false, Ordering::Relaxed);
         self.visible.store(false, Ordering::Relaxed);
-        #[cfg(windows)]
-        if let Some(cursor) = &self.cursor {
-            cursor.hide();
-        }
         // A paused agent must not stay parked just because the bar went away.
         self.state.resume_running();
     }

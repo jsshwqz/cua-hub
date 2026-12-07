@@ -422,9 +422,8 @@ fn collect_registry_app_paths(out: &mut Vec<(String, PathBuf)>) {
         .collect();
     for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         let mut hkey = HKEY::default();
-        let opened = unsafe {
-            RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey)
-        };
+        let opened =
+            unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey) };
         if opened.is_err() {
             continue;
         }
