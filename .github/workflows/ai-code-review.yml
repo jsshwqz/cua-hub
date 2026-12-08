@@ -14,8 +14,13 @@ permissions:
 jobs:
   review:
     if: >
-      github.event_name == 'pull_request' || 
-      (github.event.issue.pull_request != null && !github.event.comment.user.site_admin && github.event.comment.user.type != 'Bot')
+      (github.event_name == 'pull_request' &&
+       github.actor != 'dependabot[bot]' &&
+       github.event.pull_request.user.type != 'Bot') ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       !github.event.comment.user.site_admin &&
+       github.event.comment.user.type != 'Bot')
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository code
@@ -39,16 +44,23 @@ jobs:
           REPO_NAME: ${{ github.repository }}
         run: |
           python3 - << 'PY_SCRIPT'
-          import os, json, requests
+          import os, sys, json, requests
 
-          github_token = os.environ.get("GITHUB_TOKEN")
-          gemini_key = os.environ.get("GEMINI_API_KEY")
+          github_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+          gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
           event_name = os.environ.get("EVENT_NAME")
           repo = os.environ.get("REPO_NAME")
-          headers = {"Authorization": f"Bearer {github_token}", "Accept": "application/vnd.github.v3+json"}
 
-          # 1. 自动提取项目上下文（扫描本地核心文件）
-          context_files = ["README.md", "package.json", "Cargo.toml", "requirements.txt", "docker-compose.yml", "pom.xml"]
+          if not gemini_key:
+              print("GEMINI_API_KEY secret is not configured; skipping automated PR review silently.")
+              sys.exit(0)
+
+          headers = {
+              "Authorization": f"Bearer {github_token}",
+              "Accept": "application/vnd.github.v3+json",
+          }
+
+          context_files = ["README.md", "package.json", "Cargo.toml"]
           context_text = ""
           for file_name in context_files:
               if os.path.exists(file_name):
@@ -56,27 +68,34 @@ jobs:
                       context_text += f"\n--- {file_name} ---\n{f.read()[:5000]}\n"
 
           event_path = os.environ.get("GITHUB_EVENT_PATH")
-          with open(event_path, "r", encoding="utf-8") as f: 
+          with open(event_path, "r", encoding="utf-8") as f:
               event_data = json.load(f)
 
           target_pr_number = None
           diff_text = ""
           prompt_header = ""
 
-          # 2. 判断触发事件并获取 Diff
           if event_name == "pull_request":
               target_pr_number = event_data["pull_request"]["number"]
               diff_url = event_data["pull_request"]["diff_url"]
-              diff_text = requests.get(diff_url, headers=headers).text[:12000]
+              diff_text = requests.get(diff_url, headers=headers, timeout=30).text[:12000]
               prompt_header = "请针对以下 Pull Request 代码变动进行审查。\n"
           elif event_name == "issue_comment":
               target_pr_number = event_data["issue"]["number"]
               comment_body = event_data["comment"]["body"]
-              diff_url = requests.get(event_data["issue"]["pull_request"]["url"], headers=headers).json().get("diff_url")
-              diff_text = requests.get(diff_url, headers=headers).text[:8000]
+              pr_meta = requests.get(
+                  event_data["issue"]["pull_request"]["url"], headers=headers, timeout=30
+              ).json()
+              diff_url = pr_meta.get("diff_url")
+              diff_text = (
+                  requests.get(diff_url, headers=headers, timeout=30).text[:8000]
+                  if diff_url
+                  else ""
+              )
               prompt_header = f"开发者针对该 PR 提出了以下评论：\n{comment_body}\n请结合相关代码变动给出答复。\n"
+          else:
+              sys.exit(0)
 
-          # 3. 严格注入 aion-code 核心审查原则
           system_prompt = (
               "你是一位资深的软件代码审查员 (aion-code)。你的核心任务是基于项目自带的文档和实际场景，提供务实、精准、无幻觉的代码审查报告。\n"
               "核心审查原则：\n"
@@ -88,20 +107,55 @@ jobs:
               "6. 必须使用简体中文回复。"
           )
 
-          user_content = f"【项目上下文】\n{context_text if context_text else '无本地配置文件'}\n\n【审查要求】\n{prompt_header}\n\n【代码变动 (Diff)】\n```diff\n{diff_text}\n```"
+          user_content = (
+              f"【项目上下文】\n{context_text if context_text else '无本地配置文件'}\n\n"
+              f"【审查要求】\n{prompt_header}\n\n"
+              f"【代码变动 (Diff)】\n```diff\n{diff_text}\n```"
+          )
 
           payload = {
               "contents": [{"parts": [{"text": f"{system_prompt}\n\n{user_content}"}]}],
-              "generationConfig": {"temperature": 0.2}
+              "generationConfig": {"temperature": 0.2},
           }
           api_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
-          api_res = requests.post(api_url, json=payload)
-          
-          if api_res.status_code == 200:
+          try:
+              api_res = requests.post(api_url, json=payload, timeout=60)
+          except Exception as exc:
+              print(f"Gemini API request failed ({exc}); skipping PR comment to avoid spam.")
+              sys.exit(0)
+
+          if api_res.status_code != 200:
+              print(
+                  f"Gemini API returned HTTP {api_res.status_code}; skipping PR comment to avoid spam."
+              )
+              sys.exit(0)
+
+          try:
               ai_reply = api_res.json()["candidates"][0]["content"]["parts"][0]["text"]
+          except Exception as exc:
+              print(f"Unexpected Gemini API payload ({exc}); skipping PR comment.")
+              sys.exit(0)
+
+          marker = "<!-- aion-code-review -->"
+          comment_body = f"{marker}\n### 🤖 aion-code 专家审查反馈\n\n{ai_reply}"
+
+          comments_url = f"https://api.github.com/repos/{repo}/issues/{target_pr_number}/comments"
+          existing_id = None
+          if event_name == "pull_request":
+              resp = requests.get(comments_url, headers=headers, params={"per_page": 50}, timeout=30)
+              if resp.status_code == 200:
+                  for item in resp.json():
+                      if marker in (item.get("body") or ""):
+                          existing_id = item.get("id")
+                          break
+
+          if existing_id:
+              requests.patch(
+                  f"https://api.github.com/repos/{repo}/issues/comments/{existing_id}",
+                  headers=headers,
+                  json={"body": comment_body},
+                  timeout=30,
+              )
           else:
-              ai_reply = f"接口异常: {api_res.status_code} - {api_res.text}"
-          
-          comment_body = f"### 🤖 aion-code 专家审查反馈\n\n{ai_reply}"
-          requests.post(f"https://api.github.com/repos/{repo}/issues/{target_pr_number}/comments", headers=headers, json={"body": comment_body})
+              requests.post(comments_url, headers=headers, json={"body": comment_body}, timeout=30)
           PY_SCRIPT
