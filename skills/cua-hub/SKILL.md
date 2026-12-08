@@ -1,10 +1,10 @@
 ---
 name: cua-hub
 description: Drive Windows, Linux, and macOS desktops, industrial CAD/PLC apps (EPLAN, STEP 7-Micro/WIN SMART, FreeCAD), and 4-mode Chromium CDP browsers safely via MCP or CLI — Text-First sense/window_state, 1-30 step run_flow with zero-token local self-healing, human demonstration recorder (Ctrl+Alt+R -> parameterized micro-skills), and Antigravity HITL pause/resume.
-version: "0.2.5"
+version: "0.2.6"
 author: jsshwqz
 license: MIT
-compatibility: Requires the `cua-hub` native binary (`v0.2.5+`) or `npx -y cua-hub@latest` via MCP (`cua-hub serve --tools super|core|all`). Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
+compatibility: Requires the `cua-hub` native binary (`v0.2.6+`) or `npx -y cua-hub@latest` via MCP (`cua-hub serve --tools super|core|all`). Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
 ---
 
 # cua-hub — Computer Use Operating System for AI Agents

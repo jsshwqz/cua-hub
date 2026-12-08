@@ -4,6 +4,21 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.6 — 2026-12-08
+
+### 零遮挡穿透极光视觉层、托盘全局单实例开关、`if_dialog` 条件弹窗安全键盘与通用应用发现
+
+- **零遮挡穿透视觉层与原创第 2 虚拟指针（`ambient_hud.rs` & `cursor_overlay.rs`）**：
+  - 全新 **四边 `4px` 穿透极光呼吸边线**（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WDA_EXCLUDEFROMCAPTURE`），中间 99.6% 工作区物理无窗口，绝不遮挡 EPLAN / STEP 7-Micro/WIN SMART 菜单与标题栏；AI 动作/感知呈翠青极光（`#00DC96`）、HITL 等待人工呈琥珀橙、演示录制呈珊瑚红，空闲 3.1 秒自动隐退。
+  - 升级 **100% Win32 GDI 原创几何第 2 虚拟指针**：白边高对比度双翼指针 + 跟手动作胶囊（`AI · 控件: ...` / `AI · ⌨ Return`）+ 思考衔接态（`AI · 衔接中…`）；与 `--no-supervise` / `unrestricted` 彻底解耦，后台免焦点 UIA 控件调用与键盘快捷键也能在目标位置闪烁波纹而不抢夺物理鼠标。
+- **Windows 系统托盘全局单实例开关与跨进程 400ms 热同步（`ambient_hud.rs` & `control.rs`）**：
+  - 通过 Win32 命名互斥锁 `Local\CUA_Hub_Tray_Singleton_v1` 保证无论后台并行运行多少路 `cua-hub.exe serve`（HTTP / SSE / stdio），系统托盘永远只展示 **1 个**统一开关图标；支持左键一键切档、右键勾选四档模式（`ambient` / `cursor_only` / `border_only` / `off`）及全局热键 **`Ctrl+Alt+V`**，且通过 `control_prefs.json` 修改时间热重载在 `400ms` 内跨进程同步至全部运行中实例。
+- **安全预判条件弹窗键盘原语（`run_flow` `if_dialog` / `confirm_dialog`）**：
+  - 新增 `if_dialog` 步骤：在 `timeout_ms`（默认 `900ms`）内轮询目标进程所属模态弹窗（支持 `title_contains` / `text_contains` / `selector`），真弹窗才自动聚焦并秒发键盘 `Return`（或指定组合键/控件触发），未弹窗则安全跳过绝不向图纸/梯形图漏出多余回车。
+- **通用应用发现、宽读过滤与录制钩子解耦（PR #81）**：
+  - 扩展 Windows 注册表 App Paths 与开始菜单快捷方式通用应用发现（`list_apps` 支持按 `filter` 过滤），强化 `sense` / `window_state` 的 `include_related`（主窗+模态弹窗一次宽读）、`interactive_only` 与 `container` 过滤，并将人类演示录制低级钩子与 `--no-supervise` 解耦。
+  - 同步更新 `SKILL.md` 黄金操作准则（一次宽读 + 预判 `if_dialog` 连招 + 键盘优先与焦点纪律）。
+
 ## 0.2.5 — 2026-12-06
 
 ### `SKILL.md` / `README.md` 实战范式体系化打磨与国内外生态市场上架完备包
