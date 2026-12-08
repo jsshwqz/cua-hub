@@ -19,7 +19,7 @@ When a tool is invoked for the first time, the plugin starts `cua-hub serve --to
 1. Configured `binaryPath` (in plugin config)
 2. `CUA_HUB_BIN` environment variable
 3. `cua-hub` found on `PATH`
-4. Version-pinned cache (`~/.cache/cua-hub/bin/v0.2.5/` or `%LOCALAPPDATA%\cua-hub\bin\v0.2.5\`)
+4. Version-pinned cache (`~/.cache/cua-hub/bin/v0.2.6/` or `%LOCALAPPDATA%\cua-hub\bin\v0.2.6\`)
 5. Automatic download from official [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases) with strict `SHA256SUMS.txt` verification
 
 ## Registered Tools (14)

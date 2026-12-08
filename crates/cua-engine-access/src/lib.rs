@@ -900,12 +900,22 @@ pub fn find_target(
     max_nodes: usize,
     max_depth: usize,
 ) -> Result<UiNode> {
+    find_target_in_window(None, target, max_nodes, max_depth)
+}
+
+pub fn find_target_in_window(
+    window_id: Option<u32>,
+    target: &crate::target::Target,
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<UiNode> {
     #[cfg(windows)]
     {
-        imp::find_target(target, max_nodes, max_depth)
+        imp::find_target_in_window(window_id, target, max_nodes, max_depth)
     }
     #[cfg(not(windows))]
     {
+        let _ = window_id;
         atspi::find_target(target, max_nodes, max_depth)
     }
 }
@@ -1552,12 +1562,15 @@ mod imp {
         act(&hits[chosen])
     }
 
-    pub fn find_target(
+    pub fn find_target_in_window(
+        window_id: Option<u32>,
         target: &crate::target::Target,
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<UiNode> {
-        with_hit(target, max_nodes, max_depth, |hit| Ok(hit.node.clone()))
+        with_hit_in_window(window_id, target, max_nodes, max_depth, |hit| {
+            Ok(hit.node.clone())
+        })
     }
 
     pub fn invoke_target_in_window(

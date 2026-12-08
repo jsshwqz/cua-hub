@@ -1,5 +1,6 @@
 //! Screen capture and input injection for cua-hub.
 
+pub mod ambient_hud;
 pub mod apps;
 pub mod capture;
 pub mod clipboard;

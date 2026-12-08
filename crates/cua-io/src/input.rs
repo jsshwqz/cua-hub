@@ -18,9 +18,9 @@ impl Drop for ActionVisualGuard {
     }
 }
 
-fn action_visual_meta(action: &Action, scale: f32) -> Option<(&'static str, Option<(i32, i32)>)> {
+fn action_visual_meta(action: &Action, scale: f32) -> Option<(String, Option<(i32, i32)>)> {
     match action {
-        Action::Move { to } => Some(("移动", Some(phys(*to, scale)))),
+        Action::Move { to } => Some(("移动".to_string(), Some(phys(*to, scale)))),
         Action::Click { at, button, double } => {
             let label = if *double {
                 "双击"
@@ -31,12 +31,15 @@ fn action_visual_meta(action: &Action, scale: f32) -> Option<(&'static str, Opti
                     MouseButton::Middle => "中键点击",
                 }
             };
-            Some((label, Some(phys(*at, scale))))
+            Some((label.to_string(), Some(phys(*at, scale))))
         }
-        Action::Drag { from, .. } => Some(("拖拽", Some(phys(*from, scale)))),
-        Action::Type { .. } => Some(("输入文字", None)),
-        Action::Key { .. } => Some(("快捷键", None)),
-        Action::Scroll { at, .. } => Some(("滚动", Some(phys(*at, scale)))),
+        Action::Drag { from, .. } => Some(("拖拽".to_string(), Some(phys(*from, scale)))),
+        Action::Type { .. } => Some(("输入文字".to_string(), None)),
+        Action::Key { combo } => {
+            let shown: String = combo.chars().take(14).collect();
+            Some((format!("⌨ {shown}"), None))
+        }
+        Action::Scroll { at, .. } => Some(("滚动".to_string(), Some(phys(*at, scale)))),
         Action::Screenshot
         | Action::Wait { .. }
         | Action::Done { .. }
@@ -141,7 +144,7 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
 
     let _sup = crate::supervise::ensure_for_input();
     crate::supervise::check_agent_control()?;
-    crate::supervise::notify_action_start(label, target);
+    crate::supervise::notify_action_start(&label, target);
     let _visual_guard = ActionVisualGuard;
 
     let mut enigo = enigo()?;
@@ -166,7 +169,12 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             };
             std::thread::sleep(Duration::from_millis(dwell));
             crate::supervise::check_agent_control()?;
-            crate::supervise::notify_click_ripple(x, y, click_ripple_kind(*button, *double), label);
+            crate::supervise::notify_click_ripple(
+                x,
+                y,
+                click_ripple_kind(*button, *double),
+                &label,
+            );
             let btn = map_button(*button);
             if *double {
                 press_release(&mut enigo, btn, 40)?;
@@ -179,7 +187,7 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             let (x2, y2) = phys(*to, scale);
             move_mouse_animated(&mut *enigo, x1, y1, false)?;
             crate::supervise::check_agent_control()?;
-            crate::supervise::notify_click_ripple(x1, y1, RippleKind::Drag, label);
+            crate::supervise::notify_click_ripple(x1, y1, RippleKind::Drag, &label);
             let mut guard = InputGuard::new(&mut *enigo);
             guard.run_and_release(|g| {
                 g.press_button(Button::Left)?;
@@ -219,7 +227,7 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             let (x, y) = phys(*at, scale);
             move_mouse_animated(&mut *enigo, x, y, false)?;
             crate::supervise::check_agent_control()?;
-            crate::supervise::notify_click_ripple(x, y, RippleKind::Scroll, label);
+            crate::supervise::notify_click_ripple(x, y, RippleKind::Scroll, &label);
             if *dy != 0 {
                 enigo.scroll(*dy, Axis::Vertical).map_err(input_err)?;
             }

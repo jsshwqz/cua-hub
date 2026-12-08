@@ -1008,7 +1008,12 @@ pub(super) fn tool_defs() -> Value {
                     },
                     "visual_cursor": {
                         "type": "boolean",
-                        "description": "Show capture-immune AI cursor halo, action badge and click ripples while agent acts"
+                        "description": "Show capture-immune AI 2nd virtual pointer, action badge and click ripples while agent acts"
+                    },
+                    "visual_mode": {
+                        "type": "string",
+                        "enum": ["ambient", "cursor_only", "border_only", "off", "cycle"],
+                        "description": "Non-obstructive click-through visual indicator mode (`ambient`: 4-edge aurora glow + 2nd pointer; `cursor_only`; `border_only`; `off`; `cycle`; also switchable via Windows System Tray icon or Ctrl+Alt+V)"
                     },
                     "auto_resume_ms": {
                         "type": "integer",

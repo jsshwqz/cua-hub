@@ -1,30 +1,62 @@
-//! Capture-immune floating AI cursor halo, crosshair reticle, action badge,
-//! and click ripple overlay for teach/supervised mode.
+//! Capture-immune floating AI 2nd virtual pointer, target highlight ring,
+//! action/thinking pill, and click/UIA/keyboard ripple overlay.
 //!
 //! Design properties:
-//! - **Never touches OS system cursor**: uses a lightweight layered topmost
-//!   window with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` so crashes never leave
-//!   an altered system cursor behind and user clicks pass cleanly through.
+//! - **100% original Win32 GDI vector geometry**: renders `cua-hub`'s own
+//!   high-contrast emerald-teal twin-wing pointer with crisp white & charcoal
+//!   outlines — clearly distinct on both dark CAD canvases (EPLAN) and white
+//!   PLC ladder editors (SMART) with zero external bitmap/icon assets.
+//! - **100% click-through & non-focus-stealing**: uses a layered topmost
+//!   window with `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` so user clicks pass
+//!   straight through and OS cursor/focus are never hijacked.
 //! - **Invisible to screen captures**: calls
 //!   `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` so vision models
-//!   never see the AI halo or action badge.
-//! - **Zero-cost stub on non-Windows**: compiles cleanly on Linux and macOS.
+//!   never see the virtual pointer or status pill.
+//! - **Smooth Thinking hold**: instead of blinking out immediately after an
+//!   action, transitions after `1.15s` into a calm `"AI · 衔接中…"` standby
+//!   state until `2.9s` of inactivity so multi-turn LLM steps feel continuous.
 
-pub const OVERLAY_W: i32 = 192;
-pub const OVERLAY_H: i32 = 104;
-pub const HOTSPOT_X: i32 = 44;
-pub const HOTSPOT_Y: i32 = 44;
+pub const OVERLAY_W: i32 = 252;
+pub const OVERLAY_H: i32 = 120;
+pub const HOTSPOT_X: i32 = 34;
+pub const HOTSPOT_Y: i32 = 34;
 
-/// Top-left screen origin of the overlay window for cursor coordinates `(cx, cy)`.
+/// Top-left screen origin of the overlay window for target coordinates `(cx, cy)`.
 pub fn overlay_origin_for_cursor(cx: i32, cy: i32) -> (i32, i32) {
     (cx - HOTSPOT_X, cy - HOTSPOT_Y)
 }
 
-/// Click ripple radius growing smoothly from `8` to `36` px over `progress in 0..=1`.
+/// Click / UIA ripple radius growing smoothly from `8` to `38` px over `progress in 0..=1`.
 pub fn ripple_radius(progress: f32) -> i32 {
     let t = progress.clamp(0.0, 1.0);
     let eased = 1.0 - (1.0 - t).powi(2);
-    (8.0 + eased * 28.0).round() as i32
+    (8.0 + eased * 30.0).round() as i32
+}
+
+/// Original 7-vertex twin-wing geometric pointer outline anchored at `(tip_x, tip_y)`.
+pub fn pointer_outer_polygon(tip_x: i32, tip_y: i32) -> [(i32, i32); 7] {
+    [
+        (tip_x, tip_y),
+        (tip_x, tip_y + 26),
+        (tip_x + 7, tip_y + 20),
+        (tip_x + 12, tip_y + 30),
+        (tip_x + 17, tip_y + 27),
+        (tip_x + 12, tip_y + 18),
+        (tip_x + 21, tip_y + 18),
+    ]
+}
+
+/// Inset fill polygon for the 2nd virtual pointer anchored at `(tip_x, tip_y)`.
+pub fn pointer_inner_polygon(tip_x: i32, tip_y: i32) -> [(i32, i32); 7] {
+    [
+        (tip_x + 2, tip_y + 4),
+        (tip_x + 2, tip_y + 22),
+        (tip_x + 7, tip_y + 18),
+        (tip_x + 12, tip_y + 27),
+        (tip_x + 14, tip_y + 26),
+        (tip_x + 10, tip_y + 17),
+        (tip_x + 17, tip_y + 17),
+    ]
 }
 
 #[cfg(windows)]
@@ -33,7 +65,8 @@ pub use imp::WindowsCursorOverlay;
 #[cfg(windows)]
 mod imp {
     use super::{
-        overlay_origin_for_cursor, ripple_radius, HOTSPOT_X, HOTSPOT_Y, OVERLAY_H, OVERLAY_W,
+        overlay_origin_for_cursor, pointer_inner_polygon, pointer_outer_polygon, ripple_radius,
+        HOTSPOT_X, HOTSPOT_Y, OVERLAY_H, OVERLAY_W,
     };
     use crate::control::RippleKind;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,12 +75,12 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-        GetStockObject, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
-        SetTextColor, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION,
+        GetStockObject, InvalidateRect, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION,
         FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, HBRUSH, HDC, HFONT, HGDIOBJ, NULL_BRUSH,
         PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
@@ -61,6 +94,10 @@ mod imp {
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         WS_POPUP,
     };
+
+    const ACTIVE_HOLD_MS: u64 = 1150;
+    const STANDBY_HIDE_MS: u64 = 2900;
+    const RIPPLE_DURATION_MS: u64 = 340;
 
     enum CursorCmd {
         ShowAt {
@@ -86,6 +123,8 @@ mod imp {
         pulse: u8,
         pulse_dir: bool,
         label: String,
+        standby: bool,
+        last_pos: (i32, i32),
         ripple_kind: Option<RippleKind>,
         ripple_started: Option<Instant>,
         last_activity: Instant,
@@ -119,7 +158,7 @@ mod imp {
                 let _ = self.tx.send(CursorCmd::ShowAt {
                     x,
                     y,
-                    label: label.chars().take(18).collect(),
+                    label: label.chars().take(20).collect(),
                 });
             }
         }
@@ -136,7 +175,7 @@ mod imp {
                     x,
                     y,
                     kind,
-                    label: label.chars().take(18).collect(),
+                    label: label.chars().take(20).collect(),
                 });
             }
         }
@@ -154,6 +193,8 @@ mod imp {
             pulse: 0,
             pulse_dir: true,
             label: "就绪".to_string(),
+            standby: false,
+            last_pos: (320, 240),
             ripple_kind: None,
             ripple_started: None,
             last_activity: Instant::now(),
@@ -208,7 +249,7 @@ mod imp {
             let _ = SetLayeredWindowAttributes(
                 hwnd,
                 COLORREF(0x00000000),
-                232,
+                238,
                 LWA_COLORKEY | LWA_ALPHA,
             );
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -243,6 +284,8 @@ mod imp {
                                 } else {
                                     label
                                 };
+                                s.standby = false;
+                                s.last_pos = (x, y);
                                 s.last_activity = Instant::now();
                                 if !s.visible {
                                     s.visible = true;
@@ -254,6 +297,8 @@ mod imp {
                         }
                         CursorCmd::MoveTo { x, y } => {
                             if let Ok(mut s) = state.lock() {
+                                s.standby = false;
+                                s.last_pos = (x, y);
                                 s.last_activity = Instant::now();
                                 if !s.visible {
                                     s.visible = true;
@@ -267,6 +312,8 @@ mod imp {
                                 if !label.is_empty() {
                                     s.label = label;
                                 }
+                                s.standby = false;
+                                s.last_pos = (x, y);
                                 s.ripple_kind = Some(kind);
                                 s.ripple_started = Some(Instant::now());
                                 s.last_activity = Instant::now();
@@ -281,6 +328,7 @@ mod imp {
                         CursorCmd::Hide => {
                             if let Ok(mut s) = state.lock() {
                                 s.visible = false;
+                                s.standby = false;
                                 s.ripple_kind = None;
                                 s.ripple_started = None;
                             }
@@ -334,25 +382,34 @@ mod imp {
                     let mut should_repaint = false;
                     if let Ok(mut s) = arc.lock() {
                         if s.visible {
-                            if s.last_activity.elapsed() >= Duration::from_millis(950) {
+                            let elapsed_ms = s.last_activity.elapsed().as_millis() as u64;
+                            if elapsed_ms >= STANDBY_HIDE_MS
+                                || !crate::control::visual_cursor_enabled()
+                            {
                                 s.visible = false;
+                                s.standby = false;
                                 s.ripple_kind = None;
                                 s.ripple_started = None;
                                 should_hide = true;
                             } else {
+                                if elapsed_ms >= ACTIVE_HOLD_MS && !s.standby {
+                                    s.standby = true;
+                                }
                                 if s.pulse_dir {
-                                    s.pulse = s.pulse.saturating_add(14);
+                                    s.pulse = s.pulse.saturating_add(12);
                                     if s.pulse >= 140 {
                                         s.pulse_dir = false;
                                     }
                                 } else {
-                                    s.pulse = s.pulse.saturating_sub(14);
+                                    s.pulse = s.pulse.saturating_sub(12);
                                     if s.pulse <= 12 {
                                         s.pulse_dir = true;
                                     }
                                 }
                                 if let Some(started) = s.ripple_started {
-                                    if started.elapsed() >= Duration::from_millis(280) {
+                                    if started.elapsed()
+                                        >= Duration::from_millis(RIPPLE_DURATION_MS)
+                                    {
                                         s.ripple_kind = None;
                                         s.ripple_started = None;
                                     }
@@ -373,16 +430,37 @@ mod imp {
                 if !ptr.is_null() {
                     let arc = &*ptr;
                     let snapshot = arc.lock().ok().map(|s| {
-                        let ripple_progress = s
-                            .ripple_started
-                            .map(|st| (st.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0));
-                        (s.pulse, s.label.clone(), s.ripple_kind, ripple_progress)
+                        let ripple_progress = s.ripple_started.map(|st| {
+                            (st.elapsed().as_secs_f32() / (RIPPLE_DURATION_MS as f32 / 1000.0))
+                                .clamp(0.0, 1.0)
+                        });
+                        let shown_label = if s.standby {
+                            "衔接中…".to_string()
+                        } else {
+                            s.label.clone()
+                        };
+                        (
+                            s.pulse,
+                            shown_label,
+                            s.standby,
+                            s.ripple_kind,
+                            ripple_progress,
+                        )
                     });
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
                     if !hdc.0.is_null() {
-                        if let Some((pulse, label, ripple_kind, ripple_progress)) = snapshot {
-                            draw_cursor_halo(hdc, pulse, &label, ripple_kind, ripple_progress);
+                        if let Some((pulse, label, standby, ripple_kind, ripple_progress)) =
+                            snapshot
+                        {
+                            draw_virtual_pointer(
+                                hdc,
+                                pulse,
+                                &label,
+                                standby,
+                                ripple_kind,
+                                ripple_progress,
+                            );
                         }
                         let _ = EndPaint(hwnd, &ps);
                     }
@@ -405,10 +483,16 @@ mod imp {
         }
     }
 
-    unsafe fn draw_cursor_halo(
+    fn to_points(coords: &[(i32, i32); 7]) -> [POINT; 7] {
+        coords.map(|(x, y)| POINT { x, y })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_virtual_pointer(
         hdc: HDC,
         pulse: u8,
         label: &str,
+        standby: bool,
         ripple_kind: Option<RippleKind>,
         ripple_progress: Option<f32>,
     ) {
@@ -427,43 +511,30 @@ mod imp {
         FillRect(mem_dc, &full, black);
         let _ = DeleteObject(HGDIOBJ(black.0));
 
+        // Signature cua-hub emerald-teal accent (`#00E4A0` -> BGR `0x00A0E400`),
+        // shifting to warm amber on right-click or sky-cyan on keyboard/UIA invoke.
+        let accent_color = match ripple_kind {
+            Some(RippleKind::RightClick) => COLORREF(0x0000B8FF),
+            Some(RippleKind::Keyboard) => COLORREF(0x00FFD438),
+            Some(RippleKind::UiaInvoke) => COLORREF(0x00C8F000),
+            _ if standby => COLORREF(0x0078B400),
+            _ => COLORREF(0x00A0E400),
+        };
+
         let null_brush = HBRUSH(GetStockObject(NULL_BRUSH).0);
         let old_brush = SelectObject(mem_dc, HGDIOBJ(null_brush.0));
 
-        // 1. Pulsing emerald-cyan AI halo around the hotspot.
-        let r = 15 + (pulse as i32 / 35);
-        // BGR: cyan-emerald (#00E5B0 -> 0x00B0E500)
-        let halo_color = COLORREF(0x00B0E500);
-        let halo_pen = CreatePen(PS_SOLID, 2, halo_color);
-        let old_pen = SelectObject(mem_dc, HGDIOBJ(halo_pen.0));
-        let _ = Ellipse(
-            mem_dc,
-            HOTSPOT_X - r,
-            HOTSPOT_Y - r,
-            HOTSPOT_X + r,
-            HOTSPOT_Y + r,
-        );
-        // 4 subtle AI reticle ticks on the ring perimeter.
-        let _ = MoveToEx(mem_dc, HOTSPOT_X, HOTSPOT_Y - r - 6, None);
-        let _ = LineTo(mem_dc, HOTSPOT_X, HOTSPOT_Y - r + 2);
-        let _ = MoveToEx(mem_dc, HOTSPOT_X, HOTSPOT_Y + r - 2, None);
-        let _ = LineTo(mem_dc, HOTSPOT_X, HOTSPOT_Y + r + 6);
-        let _ = MoveToEx(mem_dc, HOTSPOT_X - r - 6, HOTSPOT_Y, None);
-        let _ = LineTo(mem_dc, HOTSPOT_X - r + 2, HOTSPOT_Y);
-        let _ = MoveToEx(mem_dc, HOTSPOT_X + r - 2, HOTSPOT_Y, None);
-        let _ = LineTo(mem_dc, HOTSPOT_X + r + 6, HOTSPOT_Y);
-        SelectObject(mem_dc, old_pen);
-        let _ = DeleteObject(HGDIOBJ(halo_pen.0));
-
-        // 2. Click / drag / scroll ripple ring(s).
+        // 1. Expanding click / UIA / keyboard ripple ring(s) around hotspot.
         if let (Some(kind), Some(progress)) = (ripple_kind, ripple_progress) {
             let rr = ripple_radius(progress);
             let ripple_color = match kind {
-                RippleKind::RightClick => COLORREF(0x0050B0FF), // amber
-                RippleKind::MiddleClick => COLORREF(0x00E080FF), // magenta
-                RippleKind::Drag => COLORREF(0x00FFD040),       // sky-blue
-                RippleKind::Scroll => COLORREF(0x0090FF90),     // mint
-                RippleKind::LeftClick | RippleKind::DoubleClick => COLORREF(0x00FFE000), // bright cyan
+                RippleKind::RightClick => COLORREF(0x0040B8FF),
+                RippleKind::MiddleClick => COLORREF(0x00E080FF),
+                RippleKind::Drag => COLORREF(0x00FFD040),
+                RippleKind::Scroll => COLORREF(0x0090FF90),
+                RippleKind::Keyboard => COLORREF(0x00FFE460),
+                RippleKind::UiaInvoke => COLORREF(0x00B8FF20),
+                RippleKind::LeftClick | RippleKind::DoubleClick => COLORREF(0x00C0FF30),
             };
             let rpen = CreatePen(PS_SOLID, 2, ripple_color);
             let prev_p = SelectObject(mem_dc, HGDIOBJ(rpen.0));
@@ -474,7 +545,7 @@ mod imp {
                 HOTSPOT_X + rr,
                 HOTSPOT_Y + rr,
             );
-            if kind == RippleKind::DoubleClick && rr > 14 {
+            if matches!(kind, RippleKind::DoubleClick | RippleKind::UiaInvoke) && rr > 14 {
                 let inner = rr - 7;
                 let _ = Ellipse(
                     mem_dc,
@@ -486,31 +557,92 @@ mod imp {
             }
             SelectObject(mem_dc, prev_p);
             let _ = DeleteObject(HGDIOBJ(rpen.0));
+        } else {
+            // Subtle breathing hotspot ring so the exact landing pixel is unmistakable.
+            let r = 9 + (pulse as i32 / 48);
+            let halo_pen = CreatePen(PS_SOLID, 2, accent_color);
+            let prev_p = SelectObject(mem_dc, HGDIOBJ(halo_pen.0));
+            let _ = Ellipse(
+                mem_dc,
+                HOTSPOT_X - r,
+                HOTSPOT_Y - r,
+                HOTSPOT_X + r,
+                HOTSPOT_Y + r,
+            );
+            SelectObject(mem_dc, prev_p);
+            let _ = DeleteObject(HGDIOBJ(halo_pen.0));
         }
 
         SelectObject(mem_dc, old_brush);
 
-        // 3. Action badge pill to the right of the crosshair (`AI · <label>`).
-        let pill_bg = CreateSolidBrush(COLORREF(0x00241A16));
-        let pill_pen = CreatePen(PS_SOLID, 1, halo_color);
+        // 2. Original high-contrast 2nd Virtual Pointer (charcoal shadow + pure white
+        //    outline + vivid emerald-teal core) so it pops on both black & white UIs.
+        let shadow_pts = to_points(&pointer_outer_polygon(HOTSPOT_X + 1, HOTSPOT_Y + 1));
+        let shadow_brush = CreateSolidBrush(COLORREF(0x00141410));
+        let shadow_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00141410));
+        let pb = SelectObject(mem_dc, HGDIOBJ(shadow_brush.0));
+        let pp = SelectObject(mem_dc, HGDIOBJ(shadow_pen.0));
+        let _ = Polygon(mem_dc, &shadow_pts);
+        SelectObject(mem_dc, pb);
+        SelectObject(mem_dc, pp);
+        let _ = DeleteObject(HGDIOBJ(shadow_brush.0));
+        let _ = DeleteObject(HGDIOBJ(shadow_pen.0));
+
+        let outer_pts = to_points(&pointer_outer_polygon(HOTSPOT_X, HOTSPOT_Y));
+        let white_brush = CreateSolidBrush(COLORREF(0x00FFFFFF));
+        let white_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFFFFF));
+        let pb = SelectObject(mem_dc, HGDIOBJ(white_brush.0));
+        let pp = SelectObject(mem_dc, HGDIOBJ(white_pen.0));
+        let _ = Polygon(mem_dc, &outer_pts);
+        SelectObject(mem_dc, pb);
+        SelectObject(mem_dc, pp);
+        let _ = DeleteObject(HGDIOBJ(white_brush.0));
+        let _ = DeleteObject(HGDIOBJ(white_pen.0));
+
+        let inner_pts = to_points(&pointer_inner_polygon(HOTSPOT_X, HOTSPOT_Y));
+        let core_brush = CreateSolidBrush(accent_color);
+        let core_pen = CreatePen(PS_SOLID, 1, accent_color);
+        let pb = SelectObject(mem_dc, HGDIOBJ(core_brush.0));
+        let pp = SelectObject(mem_dc, HGDIOBJ(core_pen.0));
+        let _ = Polygon(mem_dc, &inner_pts);
+        SelectObject(mem_dc, pb);
+        SelectObject(mem_dc, pp);
+        let _ = DeleteObject(HGDIOBJ(core_brush.0));
+        let _ = DeleteObject(HGDIOBJ(core_pen.0));
+
+        // 3. Follow-along compact status capsule (`AI · <label>`) offset down-right of pointer.
+        let pill_bg_color = if standby {
+            COLORREF(0x001C1612)
+        } else {
+            COLORREF(0x00261E16)
+        };
+        let pill_bg = CreateSolidBrush(pill_bg_color);
+        let pill_pen = CreatePen(PS_SOLID, 1, accent_color);
         let prev_b = SelectObject(mem_dc, HGDIOBJ(pill_bg.0));
         let prev_p = SelectObject(mem_dc, HGDIOBJ(pill_pen.0));
-        let _ = RoundRect(mem_dc, 68, 28, OVERLAY_W - 4, 54, 14, 14);
+        let _ = RoundRect(mem_dc, 58, 52, OVERLAY_W - 6, 80, 14, 14);
         SelectObject(mem_dc, prev_b);
         SelectObject(mem_dc, prev_p);
         let _ = DeleteObject(HGDIOBJ(pill_bg.0));
         let _ = DeleteObject(HGDIOBJ(pill_pen.0));
 
         SetBkMode(mem_dc, TRANSPARENT);
-        let font = create_overlay_font(11, FW_BOLD);
+        let font = create_overlay_font(12, FW_BOLD);
         let old_font = SelectObject(mem_dc, HGDIOBJ(font.0));
-        SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+        SetTextColor(
+            mem_dc,
+            if standby {
+                COLORREF(0x00D8E8D8)
+            } else {
+                COLORREF(0x00FFFFFF)
+            },
+        );
         let mut badge_text: Vec<u16> = format!("AI · {label}").encode_utf16().collect();
         let mut badge_rect = RECT {
-            left: 72,
-            top: 29,
-            right: OVERLAY_W - 8,
-            bottom: 53,
+            left: 64,
+            top: 53,
+            right: OVERLAY_W - 10,
+            bottom: 79,
         };
         DrawTextW(
             mem_dc,
@@ -568,8 +700,19 @@ mod tests {
     #[test]
     fn ripple_radius_expands_monotonically_within_bounds() {
         assert_eq!(ripple_radius(0.0), 8);
-        assert_eq!(ripple_radius(1.0), 36);
+        assert_eq!(ripple_radius(1.0), 38);
         assert!(ripple_radius(0.5) > ripple_radius(0.0));
         assert!(ripple_radius(0.5) < ripple_radius(1.0));
+    }
+
+    #[test]
+    fn pointer_polygons_anchor_at_tip_and_stay_in_overlay_bounds() {
+        let outer = pointer_outer_polygon(HOTSPOT_X, HOTSPOT_Y);
+        let inner = pointer_inner_polygon(HOTSPOT_X, HOTSPOT_Y);
+        assert_eq!(outer[0], (HOTSPOT_X, HOTSPOT_Y));
+        for (x, y) in outer.into_iter().chain(inner) {
+            assert!((0..OVERLAY_W).contains(&x), "x={x} out of bounds");
+            assert!((0..OVERLAY_H).contains(&y), "y={y} out of bounds");
+        }
     }
 }

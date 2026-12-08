@@ -96,13 +96,25 @@ pub(super) fn determine_audit_effect(tool: &str, result: &Value) -> String {
     }
     let read_only_tools = [
         "capture_screen",
+        "capture_window",
         "window_state",
+        "accessibility_tree",
+        "find_control",
         "control_state",
         "screen_info",
         "list_windows",
+        "list_apps",
         "clipboard_get",
         "list_runs",
         "inspect_accessibility",
+        "browser_state",
+        "browser_extract",
+        "browser_batch_extract",
+        "browser_console",
+        "browser_network",
+        "task_status",
+        "sense",
+        "extract",
     ];
     if read_only_tools.contains(&tool) {
         return "read_only".to_string();
@@ -126,7 +138,17 @@ pub(super) fn record_mcp_audit_inner(tool: &str, args: &Value, result: &Value) -
     }
 
     let is_error = result["isError"].as_bool().unwrap_or(false);
-    let effect = determine_audit_effect(tool, result);
+    let mut effect = determine_audit_effect(tool, result);
+    if effect == "unverifiable" && tool == "app_fast" {
+        if let Some(action) = args["action"].as_str() {
+            if matches!(
+                action.trim().to_ascii_lowercase().as_str(),
+                "list_windows" | "list_apps" | "clipboard_get" | "screen_info"
+            ) {
+                effect = "read_only".to_string();
+            }
+        }
+    }
     let is_replay = tool == "replay_run"
         || args
             .get("replay")

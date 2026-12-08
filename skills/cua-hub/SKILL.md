@@ -1,10 +1,10 @@
 ---
 name: cua-hub
 description: Drive Windows, Linux, and macOS desktops, industrial CAD/PLC apps (EPLAN, STEP 7-Micro/WIN SMART, FreeCAD), and 4-mode Chromium CDP browsers safely via MCP or CLI — Text-First sense/window_state, 1-30 step run_flow with zero-token local self-healing, human demonstration recorder (Ctrl+Alt+R -> parameterized micro-skills), and Antigravity HITL pause/resume.
-version: "0.2.5"
+version: "0.2.6"
 author: jsshwqz
 license: MIT
-compatibility: Requires the `cua-hub` native binary (`v0.2.5+`) or `npx -y cua-hub@latest` via MCP (`cua-hub serve --tools super|core|all`). Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
+compatibility: Requires the `cua-hub` native binary (`v0.2.6+`) or `npx -y cua-hub@latest` via MCP (`cua-hub serve --tools super|core|all`). Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
 ---
 
 # cua-hub — Computer Use Operating System for AI Agents
@@ -35,23 +35,28 @@ cua-hub update
 
 ## 2. Golden Operating Rules
 
-1. **Text-First Perception (`sense` / `window_state`)**:
-   - Always inspect structure before screenshots: `sense { target: "window", window: "Notepad", include_screenshot: false }` (or `window_state`).
-   - Element indexes (`index:12`) belong strictly to their `observation_id`; oversized trees (>6KB) automatically spill to `data/snapshots/<id>.txt` with an inline summary of interactive controls so large apps never blow up context.
-   - Request screenshots (`include_screenshot: true` or `raw { action: "capture_window" }`) only for `<canvas>` / schematic viewports / visual layout verification.
-2. **Batch Deterministic Workflows with `run_flow` + Zero-Token Self-Healing**:
-   - Collapse 2–30 predictable UI steps into **one** `run_flow` call (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `scroll`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`).
+1. **Text-First Wide Read in One Shot (`sense` / `window_state` — No Piecemeal Polling)**:
+   - Always inspect UIA/AX structure before screenshots (`include_screenshot: false`), and **read wide & deep in a single round**: pass `include_related: true` (fetches main window + all owned modal/child popups together), `interactive_only: true` (strips decorative static clutter), `max_nodes: 400`, and `depth: 16`.
+   - Oversized trees (>6KB) automatically spill to `data/snapshots/<id>.txt` with an inline interactive summary so wide reads never blow up context. Issue independent reads (`sense`, `extract { mode: "batch" }`, `clipboard_get`) **in parallel in the same turn**.
+   - Element indexes (`index:12`) belong strictly to their `observation_id`. Request screenshots (`include_screenshot: true` or `raw { action: "capture_window" }`) only for `<canvas>` / schematic viewports / visual layout verification.
+2. **Anticipatory `run_flow` Chaining + Zero-Token Self-Healing (Predict Dialogs, Never Click-and-Wait)**:
+   - **Predict the UI state machine**: when triggering actions known to open dialogs or confirmation prompts (New, Open, Save, Overwrite, Properties, Import, Compile), chain the **entire cross-dialog sequence** inside **one** 2–30 step `run_flow`: use `wait_for -> fill_form / key Return` for guaranteed dialogs, and use **`{ "op": "if_dialog", "combo": "Return", "timeout_ms": 900 }`** (optional `title_contains`/`text_contains`/`selector`) for conditional popups so `Return` is ONLY sent when a popup actually appears (zero stray keys into CAD/PLC editors!). Set `observe_after: true` when you need the post-flow state — **never click once and burn another round-trip taking screenshots or re-sensing predictable popups**.
    - Prefer semantic selectors (`role:Button && id:SaveBtn`, `role:MenuItem && name:Export && container:File`, `ref:f0-42`, `css:#submit`, `text=Confirm`) with `background_preferred: true` (non-focus-stealing UIA patterns / background CDP first).
    - `self_heal: true` (default) recovers locally with **0 LLM tokens** when controls shift: `StateDb::element_cache` -> live UIA/AT-SPI or Browser AX anchor match (strictly guarded against fuzzy-matching destructive `Delete`/`Remove`/`删除`/`格式化` buttons) -> window-relative `rel_xy` fallback.
-3. **Human Demo Recorder -> Parameterized Micro-Skills (`skill`)**:
+3. **Keyboard-First & Focus Discipline (Milliseconds vs. Mouse Coordinate Hunting)**:
+   - **Use keyboard whenever possible**: prefer shortcuts (`ctrl+s`, `ctrl+o`, `ctrl+f`, `f5`), form navigation (`Tab`, `Shift+Tab`, `Space`), and **instant modal dialog dismissal (`Return` to confirm default OK/Yes, `Escape` to cancel, `alt+y` / `alt+n` / `alt+o` mnemonics)** instead of scanning trees and moving the mouse to click `OK`/`Cancel` buttons.
+   - **Focus rules**:
+     - Background UIA pattern steps (`invoke`, `set_value` with `background_preferred: true`) require **no foreground focus** and do not steal focus.
+     - Physical keyboard steps (`key`, `type`) go to the OS foreground window: place `{ "op": "focus", "window": "..." }` **once at step 0** of `run_flow` when switching to an app. Modal confirmation popups spawned by an already-focused window **automatically receive OS keyboard focus** — send `{ "op": "key", "combo": "Return" }` (or `"Escape"`) directly without re-querying focus or clicking the dialog.
+4. **Human Demo Recorder -> Parameterized Micro-Skills (`skill`)**:
    - For repetitive or domain-specific GUI sequences, let the human demonstrate once (`Ctrl+Alt+R`, `[● 录制]`/`[■ 停止]` on the supervision bar, or `skill { action: "record_start", name: "..." }` -> `skill { action: "record_stop" }`).
    - `demo_recorder` resolves live UIA controls before menus/dialogs close, extracts typed literals into `{{param}}` variables with `defaults`, isolates password fields into `secret_env`, and saves to `data/skills/<name>.json` for 0-token replay via `skill { action: "run", name: "...", vars: {...} }`.
-4. **Safe 4-Mode CDP Browser & Zero-Leak Secrets**:
+5. **Safe 4-Mode CDP Browser & Zero-Leak Secrets**:
    - Prefer `cdp_attach` (`cdp_url: "http://127.0.0.1:9222"`) to reuse the user's logged-in browser (`browser_close` detaches without closing user tabs).
    - Inject credentials exclusively via `secret_env: "ENV_VAR_NAME"` inside `run_flow` / `browser_fill_form` / `browser_type` — never put plaintext passwords or tokens in tool arguments.
-5. **Antigravity HITL, Teach Mode & Control Arbitration (`human` / `pointer_control`)**:
+6. **Antigravity HITL, Teach Mode & Control Arbitration (`human` / `pointer_control`)**:
    - Never attempt to solve or bypass CAPTCHAs, 2FA/login challenges, or payment walls. Insert `{ "op": "pause_for_human", "reason": "..." }` in `run_flow` (or wait on `paused_human`) and resume via `human { action: "resume_chain", resume_token }` / `human { action: "resume_task", run_id }`.
-   - Respect Human control ownership (`Ctrl+Alt+M` toggles `[AI 控]`/`[人工控]`; `Ctrl+Alt+T` toggles capture-immune smooth Teach cursor & halo; `Ctrl+Alt+O` toggles the supervision bar). Never target `FORBIDDEN_APPS` (password vaults) or host terminals (`HostGuard`).
+   - Respect Human control ownership (`Ctrl+Alt+M` toggles `[AI 控]`/`[人工控]`; `Ctrl+Alt+V` or the Windows System Tray icon cycles zero-obstruction click-through `visual_mode`: `ambient` 4-edge aurora glow + 2nd pointer / `cursor_only` / `border_only` / `off`; `Ctrl+Alt+T` toggles smooth Teach glide; `Ctrl+Alt+O` toggles the full supervision bar). Never target `FORBIDDEN_APPS` (password vaults) or host terminals (`HostGuard`).
 
 ---
 
@@ -61,23 +66,35 @@ cua-hub update
 
 Engineering tools combine standard Win32/UIA ribbons & property dialogs with custom graphical schematic/ladder canvases:
 
-1. **Inspect dialogs/ribbons semantically, capture viewport only when needed**:
+1. **Wide-read window + any owned modal dialogs in ONE call (zero screenshot)**:
    ```json
-   { "tool": "sense", "arguments": { "target": "window", "window": "EPLAN" } }
+   {
+     "tool": "sense",
+     "arguments": {
+       "target": "window",
+       "window": "EPLAN",
+       "include_related": true,
+       "interactive_only": true,
+       "max_nodes": 400,
+       "depth": 16
+     }
+   }
    ```
-2. **Drive menus, shortcuts, and property dialogs in one `run_flow` batch**:
+2. **Anticipate dialogs & confirm via keyboard in ONE `run_flow` batch (no mid-flow screenshot/re-sense)**:
    ```json
    {
      "tool": "run_flow",
      "arguments": {
        "window": "SMART",
+       "observe_after": true,
        "steps": [
          { "op": "focus", "window": "SMART" },
-         { "op": "click", "selector": "role:TreeItem && name:Program Block" },
+         { "op": "key", "combo": "ctrl+s" },
+         { "op": "if_dialog", "title_contains": "Save", "combo": "Return", "timeout_ms": 1000 },
          { "op": "key", "combo": "ctrl+f" },
-         { "op": "wait_for", "control": "role:Edit && name:Find what", "timeout_ms": 3000 },
+         { "op": "wait_for", "control": "role:Edit && name:Find what", "timeout_ms": 2500 },
          { "op": "set_value", "selector": "role:Edit && name:Find what", "text": "Q0.0" },
-         { "op": "click", "selector": "role:Button && name:Find Next" }
+         { "op": "key", "combo": "Return" }
        ]
      }
    }

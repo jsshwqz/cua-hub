@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +88,63 @@ pub enum RippleKind {
     MiddleClick,
     Drag,
     Scroll,
+    Keyboard,
+    UiaInvoke,
+}
+
+/// Non-obstructive click-through visual indicator mode (decoupled from supervision hooks/bar).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VisualMode {
+    /// 4-edge aurora border glow + original 2nd virtual pointer & target highlight (default).
+    #[default]
+    #[serde(rename = "ambient")]
+    Ambient,
+    /// Original 2nd virtual pointer & target highlight only (no screen-edge border).
+    #[serde(rename = "cursor_only")]
+    CursorOnly,
+    /// 4-edge aurora border glow only (no virtual pointer).
+    #[serde(rename = "border_only")]
+    BorderOnly,
+    /// Completely silent: neither edge border nor virtual pointer is shown.
+    #[serde(rename = "off")]
+    Off,
+}
+
+impl VisualMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ambient => "ambient",
+            Self::CursorOnly => "cursor_only",
+            Self::BorderOnly => "border_only",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Ambient => "极光边线 + 虚拟指针",
+            Self::CursorOnly => "仅虚拟第2指针",
+            Self::BorderOnly => "仅四边极光线",
+            Self::Off => "已关闭视觉提示",
+        }
+    }
+
+    pub fn shows_cursor(self) -> bool {
+        matches!(self, Self::Ambient | Self::CursorOnly)
+    }
+
+    pub fn shows_border(self) -> bool {
+        matches!(self, Self::Ambient | Self::BorderOnly)
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ambient => Self::CursorOnly,
+            Self::CursorOnly => Self::BorderOnly,
+            Self::BorderOnly => Self::Off,
+            Self::Off => Self::Ambient,
+        }
+    }
 }
 
 /// Persistent + env-overridable preferences for control lease and visual pointer.
@@ -96,6 +154,7 @@ pub struct ControlPreferences {
     pub policy: ControlPolicy,
     pub motion: PointerMotion,
     pub visual_cursor: bool,
+    pub visual_mode: VisualMode,
     pub auto_resume_ms: u64,
     pub glide_min_ms: u64,
     pub glide_max_ms: u64,
@@ -109,6 +168,7 @@ impl Default for ControlPreferences {
             policy: ControlPolicy::AutoYield,
             motion: PointerMotion::Smooth,
             visual_cursor: true,
+            visual_mode: VisualMode::Ambient,
             auto_resume_ms: 2500,
             glide_min_ms: 140,
             glide_max_ms: 380,
@@ -125,10 +185,24 @@ pub struct PointerPath {
     pub step_delay_ms: u64,
 }
 
-static PREFS_STORE: OnceLock<Mutex<Option<ControlPreferences>>> = OnceLock::new();
+struct PrefsCache {
+    prefs: ControlPreferences,
+    last_checked: Instant,
+    last_mtime: Option<SystemTime>,
+}
 
-fn prefs_mutex() -> &'static Mutex<Option<ControlPreferences>> {
+const PREFS_RELOAD_INTERVAL: Duration = Duration::from_millis(400);
+
+static PREFS_STORE: OnceLock<Mutex<Option<PrefsCache>>> = OnceLock::new();
+
+fn prefs_mutex() -> &'static Mutex<Option<PrefsCache>> {
     PREFS_STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_prefs_mtime() -> Option<SystemTime> {
+    prefs_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
 }
 
 /// Path where user control preferences are persisted across restarts.
@@ -193,6 +267,16 @@ pub fn parse_bool_flag(raw: &str) -> Option<bool> {
     }
 }
 
+pub fn parse_visual_mode(raw: &str) -> Option<VisualMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ambient" | "both" | "full" | "all" | "on" | "true" | "1" => Some(VisualMode::Ambient),
+        "cursor" | "cursor_only" | "cursor-only" | "pointer" => Some(VisualMode::CursorOnly),
+        "border" | "border_only" | "border-only" | "frame" | "edge" => Some(VisualMode::BorderOnly),
+        "off" | "none" | "false" | "0" | "hidden" => Some(VisualMode::Off),
+        _ => None,
+    }
+}
+
 /// Apply standard `CUA_HUB_*` environment overrides onto `prefs`.
 pub fn apply_env_overrides(
     prefs: &mut ControlPreferences,
@@ -211,6 +295,11 @@ pub fn apply_env_overrides(
     if let Some(raw) = env_fn("CUA_HUB_VISUAL_CURSOR") {
         if let Some(v) = parse_bool_flag(&raw) {
             prefs.visual_cursor = v;
+        }
+    }
+    if let Some(raw) = env_fn("CUA_HUB_VISUAL_MODE") {
+        if let Some(mode) = parse_visual_mode(&raw) {
+            prefs.visual_mode = mode;
         }
     }
     if let Some(raw) = env_fn("CUA_HUB_AUTO_RESUME_MS") {
@@ -247,10 +336,26 @@ fn save_persisted_prefs(prefs: &ControlPreferences) {
 }
 
 /// Returns effective preferences (persisted or updated in-memory + live env overrides).
+/// Automatically reloads `control_prefs.json` across `cua-hub` processes when modified on disk
+/// (throttled to once every 400ms), so clicking the single Windows System Tray switch updates
+/// all running `cua-hub` servers (HTTP, SSE, stdio) seamlessly.
 pub fn current_prefs() -> ControlPreferences {
     let mut base = {
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        guard.get_or_insert_with(load_persisted_prefs).clone()
+        let cache = guard.get_or_insert_with(|| PrefsCache {
+            prefs: load_persisted_prefs(),
+            last_checked: Instant::now(),
+            last_mtime: read_prefs_mtime(),
+        });
+        if cache.last_checked.elapsed() >= PREFS_RELOAD_INTERVAL {
+            cache.last_checked = Instant::now();
+            let disk_mtime = read_prefs_mtime();
+            if disk_mtime.is_some() && disk_mtime != cache.last_mtime {
+                cache.prefs = load_persisted_prefs();
+                cache.last_mtime = disk_mtime;
+            }
+        }
+        cache.prefs.clone()
     };
     apply_env_overrides(&mut base, |k| std::env::var(k).ok());
     base
@@ -260,14 +365,20 @@ pub fn current_prefs() -> ControlPreferences {
 pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> ControlPreferences {
     let updated = {
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let slot = guard.get_or_insert_with(load_persisted_prefs);
-        f(slot);
-        slot.auto_resume_ms = slot.auto_resume_ms.clamp(200, 60_000);
-        slot.clone()
+        let cache = guard.get_or_insert_with(|| PrefsCache {
+            prefs: load_persisted_prefs(),
+            last_checked: Instant::now(),
+            last_mtime: read_prefs_mtime(),
+        });
+        f(&mut cache.prefs);
+        cache.prefs.auto_resume_ms = cache.prefs.auto_resume_ms.clamp(200, 60_000);
+        if persist {
+            save_persisted_prefs(&cache.prefs);
+            cache.last_mtime = read_prefs_mtime();
+        }
+        cache.last_checked = Instant::now();
+        cache.prefs.clone()
     };
-    if persist {
-        save_persisted_prefs(&updated);
-    }
     let mut effective = updated;
     apply_env_overrides(&mut effective, |k| std::env::var(k).ok());
     effective
@@ -282,7 +393,36 @@ pub fn current_motion() -> PointerMotion {
 }
 
 pub fn visual_cursor_enabled() -> bool {
-    current_prefs().visual_cursor
+    let prefs = current_prefs();
+    prefs.visual_cursor && prefs.visual_mode.shows_cursor()
+}
+
+pub fn visual_border_enabled() -> bool {
+    current_prefs().visual_mode.shows_border()
+}
+
+pub fn current_visual_mode() -> VisualMode {
+    current_prefs().visual_mode
+}
+
+pub fn set_visual_mode(mode: VisualMode) -> ControlPreferences {
+    update_prefs(
+        |prefs| {
+            prefs.visual_mode = mode;
+            prefs.visual_cursor = mode != VisualMode::Off;
+        },
+        true,
+    )
+}
+
+pub fn cycle_visual_mode() -> ControlPreferences {
+    update_prefs(
+        |prefs| {
+            prefs.visual_mode = prefs.visual_mode.next();
+            prefs.visual_cursor = prefs.visual_mode != VisualMode::Off;
+        },
+        true,
+    )
 }
 
 /// Toggle visible teach mode (`Smooth + visual_cursor` <-> `Instant + hidden`) and persist.
@@ -296,6 +436,9 @@ pub fn toggle_teach_mode() -> ControlPreferences {
             } else {
                 prefs.motion = PointerMotion::Smooth;
                 prefs.visual_cursor = true;
+                if prefs.visual_mode == VisualMode::Off {
+                    prefs.visual_mode = VisualMode::Ambient;
+                }
             }
         },
         true,
@@ -305,7 +448,11 @@ pub fn toggle_teach_mode() -> ControlPreferences {
 #[cfg(test)]
 pub fn reset_for_tests() {
     let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    *guard = Some(ControlPreferences::default());
+    *guard = Some(PrefsCache {
+        prefs: ControlPreferences::default(),
+        last_checked: Instant::now(),
+        last_mtime: None,
+    });
 }
 
 /// Plan a smooth cubic ease-out trajectory with a subtle perpendicular arc.
@@ -432,6 +579,30 @@ pub(crate) mod tests {
         assert_eq!(parse_bool_flag("OFF"), Some(false));
         assert_eq!(parse_bool_flag("0"), Some(false));
         assert_eq!(parse_bool_flag("maybe"), None);
+
+        assert_eq!(parse_visual_mode("ambient"), Some(VisualMode::Ambient));
+        assert_eq!(parse_visual_mode("both"), Some(VisualMode::Ambient));
+        assert_eq!(
+            parse_visual_mode("cursor_only"),
+            Some(VisualMode::CursorOnly)
+        );
+        assert_eq!(parse_visual_mode("pointer"), Some(VisualMode::CursorOnly));
+        assert_eq!(
+            parse_visual_mode("border_only"),
+            Some(VisualMode::BorderOnly)
+        );
+        assert_eq!(parse_visual_mode("edge"), Some(VisualMode::BorderOnly));
+        assert_eq!(parse_visual_mode("off"), Some(VisualMode::Off));
+        assert_eq!(parse_visual_mode("invalid"), None);
+
+        assert_eq!(VisualMode::Ambient.next(), VisualMode::CursorOnly);
+        assert_eq!(VisualMode::CursorOnly.next(), VisualMode::BorderOnly);
+        assert_eq!(VisualMode::BorderOnly.next(), VisualMode::Off);
+        assert_eq!(VisualMode::Off.next(), VisualMode::Ambient);
+        assert!(VisualMode::Ambient.shows_cursor() && VisualMode::Ambient.shows_border());
+        assert!(VisualMode::CursorOnly.shows_cursor() && !VisualMode::CursorOnly.shows_border());
+        assert!(!VisualMode::BorderOnly.shows_cursor() && VisualMode::BorderOnly.shows_border());
+        assert!(!VisualMode::Off.shows_cursor() && !VisualMode::Off.shows_border());
     }
 
     #[test]
@@ -505,6 +676,34 @@ pub(crate) mod tests {
         let p2 = toggle_teach_mode();
         assert_eq!(p2.motion, PointerMotion::Smooth);
         assert!(p2.visual_cursor);
+
+        reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cross_process_disk_update_reloads_visual_mode_cleanly() {
+        let _guard = TEST_CONTROL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join("cua-hub-test-cross-proc-prefs.json");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        std::env::remove_var("CUA_HUB_VISUAL_MODE");
+        reset_for_tests();
+
+        let p0 = set_visual_mode(VisualMode::Ambient);
+        assert_eq!(p0.visual_mode, VisualMode::Ambient);
+
+        // Simulate another cua-hub process (the Tray owner) writing visual_mode = off.
+        std::thread::sleep(Duration::from_millis(450));
+        let mut external = p0;
+        external.visual_mode = VisualMode::Off;
+        external.visual_cursor = false;
+        std::fs::write(&tmp, serde_json::to_string_pretty(&external).unwrap()).unwrap();
+
+        let reloaded = current_prefs();
+        assert_eq!(reloaded.visual_mode, VisualMode::Off);
+        assert!(!reloaded.visual_cursor);
 
         reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");
