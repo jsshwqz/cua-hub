@@ -1,0 +1,9 @@
+# Local runtime data & browser profiles (NEVER commit!)
+data/
+ipc/
+logs/
+chrome-profile/
+relay.pid
+*.log
+.DS_Store
+Thumbs.db

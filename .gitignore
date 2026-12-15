@@ -8,3 +8,9 @@ data/
 # Python bytecode from the Linux runtime harness
 __pycache__/
 *.pyc
+
+# Local runtime state for integrations/gemini-web-mcp (NEVER commit browser profiles/cookies)
+integrations/gemini-web-mcp/chrome-profile/
+integrations/gemini-web-mcp/ipc/
+integrations/gemini-web-mcp/logs/
+integrations/gemini-web-mcp/relay.pid
