@@ -106,6 +106,7 @@
   ```bash
   dsh plugin --profile web add https://github.com/jsshwqz/cua-hub/tree/main/integrations/dsh-plugin
   ```
+- **Gemini 网页版通用子 Agent MCP（`integrations/gemini-web-mcp`）**：零依赖 Node.js MCP 服务端，通过本机 Chrome CDP + WSL2 防火墙免疫 IPC 通道，将已登录的 Gemini 网页版（`gemini.google.com`）接入 Antigravity、Claude Code、Codex、Cursor、Gemini CLI 等任意 MCP 客户端（详见 [gemini-web-mcp README](integrations/gemini-web-mcp/README.md)）。
 - **手动下载预编译包或源码构建**：从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应系统的预编译包并放入 `PATH`（或运行 `cargo build --release -p cua-cli --bin cua-hub` 源码构建），然后执行环境自检：
   ```bash
   cua-hub doctor

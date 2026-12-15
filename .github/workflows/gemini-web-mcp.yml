@@ -1,0 +1,42 @@
+name: gemini-web-mcp CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'integrations/gemini-web-mcp/**'
+      - '.github/workflows/gemini-web-mcp.yml'
+  pull_request:
+    paths:
+      - 'integrations/gemini-web-mcp/**'
+      - '.github/workflows/gemini-web-mcp.yml'
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: integrations/gemini-web-mcp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Syntax check
+        run: |
+          node --check bin/gemini-web-mcp.mjs
+          node --check lib/cdp-client.mjs
+          node --check lib/gemini-dom.mjs
+          node --check lib/mcp-server.mjs
+          node --check scripts/windows/cdp-wsl-relay.mjs
+      - name: Run smoke tests
+        run: npm test
+      - name: CLI help & config smoke
+        run: |
+          node bin/gemini-web-mcp.mjs --help
+          node bin/gemini-web-mcp.mjs config
+          node bin/gemini-web-mcp.mjs rules
