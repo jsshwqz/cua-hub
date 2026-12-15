@@ -4,6 +4,17 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.2.7 — 2026-12-15
+
+### 零依赖通用 `gemini-web-mcp` 生态集成、跨平台稳定性修复与核心依赖全面更新
+
+- **零依赖通用 Gemini Web MCP 服务端（`integrations/gemini-web-mcp`，PR #85）**：
+  - 新增纯 Node 22+ 零外部依赖 MCP 服务，通过 Chrome CDP / Windows-WSL2 文件 IPC 中继（`cdp-wsl-relay.mjs`）复用已登录 Gemini Web 会话，提供 `gemini_web_status` / `gemini_web_ask` / `gemini_web_poll` / `gemini_web_read` / `gemini_web_sessions` 5 个工具与快捷评审/调研 Prompt，附带全平台启动脚本、配置生成器（`config` / `doctor` / `rules`）及 Windows / macOS / Linux × Node 22/24 六矩阵 CI（`.github/workflows/gemini-web-mcp.yml`）。
+  - 合并前同步修复 6 项边界问题：修正 `GEMINI_CDP_IPC_DIR` 环境变量优先级、修复 `wait_sec`/`timeout_sec` 传入 `null`/空串被强转为 `0`、加固 `SessionStore` 防原型链键碰撞、修复跨平台 `config` 路径生成与 `Content-Length`/`Content-Type` 帧头解析，以及补齐 Unix 脚本可执行位（`0755`）。
+- **CI 审查工作流防刷屏加固与依赖批量升级（PR #65/#66/#75/#78/#79/#80/#82/#84）**：
+  - 移除重复 `ai-review.yml`，加固 `ai-code-review.yml` 跳过机器人 PR、空 Key 静默跳过且接口异常绝不刷屏评论区。
+  - 升级核心依赖至已验证绿灯版本：`rusqlite 0.43.0`、`xcap 0.9.11`、`clap 4.6.10`、`anyhow 1.0.105`、`regex 1.13.2`、`aws-lc-rs 1.19.0`、`windows-future 0.101.0` 及 `actions/download-artifact v8`。
+
 ## 0.2.6 — 2026-12-08
 
 ### 零遮挡穿透极光视觉层、托盘全局单实例开关、`if_dialog` 条件弹窗安全键盘与通用应用发现
