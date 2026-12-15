@@ -20,6 +20,7 @@
   <a href="#3-分钟快速上手">快速上手</a> ·
   <a href="#最佳实践与四大实战场景范例">实战范例</a> ·
   <a href="#mcp-60-工具三档全景">MCP 工具</a> ·
+  <a href="#gemini-网页版通用-mcp-gemini-web-mcp">Gemini Web MCP</a> ·
   <a href="docs/USAGE.md"><strong>完整使用手册</strong></a>
 </p>
 
@@ -250,6 +251,19 @@ cua-hub console --bind 127.0.0.1:8787
 
 ---
 
+## Gemini 网页版通用 MCP（`gemini-web-mcp`）
+
+仓库内置零依赖独立生态组件 **[`integrations/gemini-web-mcp`](integrations/gemini-web-mcp/README.md)**（纯 Node.js `>= 22`，无需 `npm install` 或 Playwright），直接复用你本机已登录的 **Gemini 网页版（`gemini.google.com`）**，通过 Chrome CDP（及 Windows ↔ WSL2 防火墙免疫共享目录 IPC 中继）为 **Antigravity、Claude Code、Codex CLI、Cursor、Windsurf、Gemini CLI、Claude Desktop** 等任意 MCP 客户端提供网页版深度调研、架构二审与自定义 Gem 能力：
+
+- **3 步零依赖接入**：
+  1. **首次普通登录**：Windows 双击 `integrations/gemini-web-mcp/scripts/windows/login-gemini-first.cmd`（macOS/Linux 运行 `./scripts/unix/login-gemini-first.sh`），登录 `gemini.google.com` 后关闭窗口。
+  2. **启动 CDP Chrome**：Windows 双击 `start-gemini-chrome.cmd`（macOS/Linux 运行 `./scripts/unix/start-gemini-chrome.sh`），运行 `node bin/gemini-web-mcp.mjs doctor` 确认连通。
+  3. **一键生成配置与快捷口令**：运行 `node bin/gemini-web-mcp.mjs config` 输出各客户端 JSON/TOML，运行 `node bin/gemini-web-mcp.mjs rules` 打印 `gweb` / `问网页版` / `网页版二审` / `读网页版` 快捷触发规则。
+- **内置 5 工具 + 3 Prompt**：`gemini_web_status`、`gemini_web_ask`（长任务自动后台）、`gemini_web_poll`、`gemini_web_read`、`gemini_web_sessions`，严守 HITL 不绕过登录与验证码。
+- 👉 详细配置、环境变量与排错指南见 **[Gemini Web MCP 完整中英双语手册 (`integrations/gemini-web-mcp/README.md`)](integrations/gemini-web-mcp/README.md)**。
+
+---
+
 ## 平台支持矩阵
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
@@ -265,6 +279,7 @@ cua-hub console --bind 127.0.0.1:8787
 
 - 📘 **[完整使用手册 (`docs/USAGE.md`)](docs/USAGE.md)** —— 安装、一键更新、标准 Skill、MCP 按需配置、System 1/2、轨迹编译与排错指南。
 - 🧩 **[标准 Agent Skill (`skills/cua-hub/SKILL.md`)](skills/cua-hub/SKILL.md)** & **[Plugin 清单 (`.claude-plugin/plugin.json`)](.claude-plugin/plugin.json)** —— 跨平台 Skill/Plugin 市场标准封装与四大实战场景范例。
+- ✨ **[Gemini 网页版通用 MCP (`integrations/gemini-web-mcp/README.md`)](integrations/gemini-web-mcp/README.md)** —— 零依赖 Node 22+ 接入已登录 Gemini 网页版，支持 Windows/macOS/Linux/WSL2 任意 MCP 客户端。
 - 🌐 **[生态市场发布与提交清单 (`docs/ECOSYSTEM_SUBMISSIONS.md`)](docs/ECOSYSTEM_SUBMISSIONS.md)** —— Official MCP Registry、npm、mcp.so、ModelScope MCP 广场与腾讯 SkillHub 上架指南。
 - 🏗️ **[系统核心架构设计 (`docs/DESIGN.md`)](docs/DESIGN.md)** —— 坐标体系换算、多引擎数据流、无障碍总线与底层协议设计。
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
