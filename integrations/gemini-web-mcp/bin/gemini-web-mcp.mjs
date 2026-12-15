@@ -3,9 +3,17 @@ import { fileURLToPath } from 'node:url';
 import { createGeminiWebMcpServer, readPackageVersion, startStdioServer } from '../lib/mcp-server.mjs';
 
 const BIN_PATH = fileURLToPath(import.meta.url);
-const WIN_BIN = BIN_PATH.replace(/^\/mnt\/([a-zA-Z])\//, (_, d) => `${d.toUpperCase()}:\\`).replace(/\//g, '\\');
-const POSIX_BIN = BIN_PATH.replace(/^([a-zA-Z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`).replace(/\\/g, '/');
-const NODE_BIN = process.platform === 'win32' ? 'node' : process.execPath;
+const IS_WIN_HOST = process.platform === 'win32';
+const IS_WSL_MNT = /^\/mnt\/([a-zA-Z])\//.test(BIN_PATH);
+const WIN_BIN = IS_WIN_HOST
+  ? BIN_PATH
+  : IS_WSL_MNT
+    ? BIN_PATH.replace(/^\/mnt\/([a-zA-Z])\//, (_, d) => `${d.toUpperCase()}:\\`).replace(/\//g, '\\')
+    : BIN_PATH;
+const POSIX_BIN = IS_WIN_HOST
+  ? BIN_PATH.replace(/^([a-zA-Z]):\\/, (_, d) => `/mnt/${d.toLowerCase()}/`).replace(/\\/g, '/')
+  : BIN_PATH;
+const NODE_BIN = IS_WIN_HOST ? 'node' : process.execPath;
 
 function parseFlags(argv) {
   const flags = { cdpUrl: '' };
@@ -34,7 +42,7 @@ Usage:
   node ${BIN_PATH} [serve|--stdio] [--cdp-url <url>]   Start MCP stdio server (default)
   node ${BIN_PATH} doctor [--cdp-url <url>]            Test live Chrome CDP / IPC connection
   node ${BIN_PATH} config [client]                     Print ready-to-use MCP config
-      clients: all (default), windows, wsl, codex, claude-code, cursor, gemini-cli, antigravity
+      clients: all (default), windows, wsl, linux, macos, codex, claude-desktop, claude-code, cursor, gemini-cli, antigravity
   node ${BIN_PATH} rules                               Print 6-line short-trigger rules for AGENTS.md / CLAUDE.md
 `);
 }
@@ -82,13 +90,31 @@ args = ["${POSIX_BIN}"]
 [mcp_servers.gemini_web.env]
 NODE_USE_ENV_PROXY = "0"`;
 
+  const nativeBin = IS_WIN_HOST ? WIN_BIN : BIN_PATH;
+  const nativeJson = {
+    mcpServers: {
+      gemini_web: {
+        command: NODE_BIN,
+        args: [nativeBin],
+        env: { NODE_USE_ENV_PROXY: '0' }
+      }
+    }
+  };
   const c = String(client || 'all').toLowerCase();
-  if (c === 'windows' || c === 'cursor' || c === 'claude-desktop' || c === 'claude-code') {
+  if (c === 'windows') {
     console.log(JSON.stringify(winJson, null, 2));
     return;
   }
-  if (c === 'wsl' || c === 'linux' || c === 'macos' || c === 'gemini-cli' || c === 'antigravity') {
+  if (c === 'cursor' || c === 'claude-desktop' || c === 'claude-code') {
+    console.log(JSON.stringify(IS_WIN_HOST || IS_WSL_MNT ? winJson : nativeJson, null, 2));
+    return;
+  }
+  if (c === 'wsl') {
     console.log(JSON.stringify(posixJson, null, 2));
+    return;
+  }
+  if (c === 'linux' || c === 'macos' || c === 'gemini-cli' || c === 'antigravity') {
+    console.log(JSON.stringify(nativeJson, null, 2));
     return;
   }
   if (c === 'codex') {

@@ -60,12 +60,16 @@ class SessionStore {
   }
 
   load() {
-    if (!existsSync(this.filePath)) return {};
+    const empty = Object.create(null);
+    if (!existsSync(this.filePath)) return empty;
     try {
       const parsed = JSON.parse(readFileSync(this.filePath, 'utf8'));
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return Object.assign(empty, parsed);
+      }
+      return empty;
     } catch {
-      return {};
+      return empty;
     }
   }
 
@@ -77,12 +81,13 @@ class SessionStore {
   }
 
   get(sessionId) {
-    return this.sessions[sessionId] || null;
+    return Object.hasOwn(this.sessions, sessionId) ? this.sessions[sessionId] : null;
   }
 
   set(sessionId, info) {
+    const prev = Object.hasOwn(this.sessions, sessionId) ? this.sessions[sessionId] : {};
     this.sessions[sessionId] = {
-      ...this.sessions[sessionId],
+      ...prev,
       ...info,
       updatedAt: new Date().toISOString()
     };
@@ -355,7 +360,9 @@ export function createGeminiWebMcpServer({ dataDir = resolveDataDir(), defaultCd
       title: target.title || ''
     });
 
-    if (!created && (newChat || (gemUrl && target.url !== desiredUrl))) {
+    const gemBase = desiredUrl.replace(/\/+$/, '');
+    const alreadyOnGem = Boolean(gemUrl && target.url && (target.url === desiredUrl || target.url.startsWith(`${gemBase}/`)));
+    if (!created && (newChat || (gemUrl && !alreadyOnGem))) {
       await withCdpPage(baseUrl, target, async page => {
         await page.send('Page.navigate', { url: desiredUrl });
       });
@@ -409,7 +416,7 @@ export function createGeminiWebMcpServer({ dataDir = resolveDataDir(), defaultCd
             throw new Error('Could not inspect Gemini Web page state.');
           }
           if (ready.hasCaptcha) {
-            job.status = 'needs_human_login';
+            job.status = 'needs_human_verification';
             job.result = {
               status: 'needs_human_verification',
               job_id: job.id,
@@ -641,9 +648,14 @@ export function createGeminiWebMcpServer({ dataDir = resolveDataDir(), defaultCd
       if (!prompt) {
         return { status: 'error', error: 'prompt is required and cannot be empty.' };
       }
+      const parseBoundedSec = (raw, fallback, minV, maxV) => {
+        if (raw === null || raw === undefined || raw === '') return fallback;
+        const n = Number(raw);
+        return Number.isFinite(n) ? Math.max(minV, Math.min(maxV, n)) : fallback;
+      };
       const sessionId = String(args.session_id || 'default').trim() || 'default';
-      const waitSec = Math.max(0, Math.min(MAX_WAIT_SEC, Number.isFinite(Number(args.wait_sec)) ? Number(args.wait_sec) : DEFAULT_WAIT_SEC));
-      const timeoutSec = Math.max(15, Math.min(MAX_TIMEOUT_SEC, Number.isFinite(Number(args.timeout_sec)) ? Number(args.timeout_sec) : DEFAULT_TIMEOUT_SEC));
+      const waitSec = parseBoundedSec(args.wait_sec, DEFAULT_WAIT_SEC, 0, MAX_WAIT_SEC);
+      const timeoutSec = parseBoundedSec(args.timeout_sec, DEFAULT_TIMEOUT_SEC, 15, MAX_TIMEOUT_SEC);
       const gemUrl = args.gem_url ? validateGeminiUrl(args.gem_url) : '';
 
       const job = {
@@ -687,7 +699,9 @@ export function createGeminiWebMcpServer({ dataDir = resolveDataDir(), defaultCd
       if (!job) {
         return { status: 'error', error: `Unknown job_id: ${jobId}` };
       }
-      const waitSec = Math.max(0, Math.min(180, Number.isFinite(Number(args.wait_sec)) ? Number(args.wait_sec) : 30));
+      const waitSec = (args.wait_sec === null || args.wait_sec === undefined || args.wait_sec === '')
+        ? 30
+        : Math.max(0, Math.min(180, Number.isFinite(Number(args.wait_sec)) ? Number(args.wait_sec) : 30));
       await waitForJob(job, waitSec);
       return formatJobSnapshot(job);
     }
@@ -920,7 +934,7 @@ export function startStdioServer(options = {}) {
   };
 
   const handleParsed = parsed => {
-    server.dispatchMessage(parsed)
+    return server.dispatchMessage(parsed)
       .then(res => { if (res) writeResponse(res); })
       .catch(err => {
         if (parsed && Object.hasOwn(parsed, 'id')) {
@@ -933,10 +947,28 @@ export function startStdioServer(options = {}) {
       });
   };
 
+  let inFlight = 0;
+  let stdinEnded = false;
+  const maybeExitAfterEnd = () => {
+    if (stdinEnded && inFlight === 0) {
+      setTimeout(() => {
+        if (inFlight === 0) process.exit(0);
+      }, 60);
+    }
+  };
+
+  const trackAndHandle = msg => {
+    inFlight += 1;
+    Promise.resolve(handleParsed(msg)).finally(() => {
+      inFlight -= 1;
+      maybeExitAfterEnd();
+    });
+  };
+
   const drainBuffer = () => {
     while (rawBuffer.length > 0) {
       const headPreview = rawBuffer.subarray(0, Math.min(rawBuffer.length, 64)).toString('ascii');
-      if (/^Content-Length:/i.test(headPreview)) {
+      if (/^(Content-Length|Content-Type):/i.test(headPreview)) {
         useContentLength = true;
         const sepIdx = rawBuffer.indexOf('\r\n\r\n');
         if (sepIdx === -1) return;
@@ -952,7 +984,7 @@ export function startStdioServer(options = {}) {
         const body = rawBuffer.subarray(sepIdx + 4, total).toString('utf8');
         rawBuffer = rawBuffer.subarray(total);
         try {
-          handleParsed(JSON.parse(body));
+          trackAndHandle(JSON.parse(body));
         } catch {
           writeResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
         }
@@ -965,7 +997,7 @@ export function startStdioServer(options = {}) {
       rawBuffer = rawBuffer.subarray(nlIdx + 1);
       if (!line) continue;
       try {
-        handleParsed(JSON.parse(line));
+        trackAndHandle(JSON.parse(line));
       } catch {
         writeResponse({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
       }
@@ -978,11 +1010,12 @@ export function startStdioServer(options = {}) {
     drainBuffer();
   });
   process.stdin.on('end', () => {
+    stdinEnded = true;
     const trailing = rawBuffer.toString('utf8').trim();
-    if (trailing && !/^Content-Length:/i.test(trailing)) {
-      try { handleParsed(JSON.parse(trailing)); } catch {}
+    if (trailing && !/^(Content-Length|Content-Type):/i.test(trailing)) {
+      try { trackAndHandle(JSON.parse(trailing)); } catch {}
     }
-    setTimeout(() => process.exit(0), 200);
+    maybeExitAfterEnd();
   });
   process.once('SIGINT', () => process.exit(0));
   process.once('SIGTERM', () => process.exit(0));

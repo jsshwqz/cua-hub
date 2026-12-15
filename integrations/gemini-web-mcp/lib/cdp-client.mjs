@@ -11,8 +11,8 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 function candidateIpcDirs() {
   const dirs = [];
   const add = p => { if (p && !dirs.includes(p)) dirs.push(p); };
-  add(join(PACKAGE_ROOT, 'ipc'));
   if (process.env.GEMINI_CDP_IPC_DIR?.trim()) add(process.env.GEMINI_CDP_IPC_DIR.trim());
+  add(join(PACKAGE_ROOT, 'ipc'));
   return dirs;
 }
 
