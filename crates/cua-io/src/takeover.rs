@@ -27,7 +27,7 @@
 //!
 //! Non-Windows platforms get a no-op implementation with the same API.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::Arc;
 
@@ -53,6 +53,17 @@ pub struct TakeoverState {
     /// `false` if low-level hook installation failed or the hook pump exited
     /// unexpectedly while supervision was active.
     hooks_healthy: AtomicBool,
+    /// Monotonically incremented whenever physical preemption (mouse move > 12px,
+    /// double-Esc, or human input) revokes in-flight action queues.
+    abort_epoch: AtomicU64,
+    /// `true` while an agent flow/chain is actively executing steps.
+    agent_busy: AtomicBool,
+    /// Starting mouse anchor for detecting >12px physical mouse preemption.
+    anchor_x: AtomicI32,
+    anchor_y: AtomicI32,
+    anchor_valid: AtomicBool,
+    /// Timestamp (ms) of the last physical `VK_ESCAPE` keydown for double-Esc e-stop.
+    last_esc_ms: AtomicU64,
 }
 
 pub const RUNNING: u8 = 0;
@@ -61,6 +72,10 @@ pub const STOPPED: u8 = 2;
 
 /// How long the human must leave the machine alone before the agent resumes.
 const IDLE_AUTO_RESUME_MS: u64 = 2500;
+/// Manhattan distance threshold (px) for physical mouse preemption while busy.
+pub const MOUSE_PREEMPT_THRESHOLD_PX: i32 = 12;
+/// Window (ms) within which two physical `Esc` presses trigger emergency stop.
+pub const DOUBLE_ESC_WINDOW_MS: u64 = 1000;
 
 impl Default for TakeoverState {
     fn default() -> Self {
@@ -76,6 +91,12 @@ impl TakeoverState {
             last_human: AtomicU64::new(0),
             idle_auto_resume_ms: AtomicU64::new(IDLE_AUTO_RESUME_MS),
             hooks_healthy: AtomicBool::new(true),
+            abort_epoch: AtomicU64::new(0),
+            agent_busy: AtomicBool::new(false),
+            anchor_x: AtomicI32::new(0),
+            anchor_y: AtomicI32::new(0),
+            anchor_valid: AtomicBool::new(false),
+            last_esc_ms: AtomicU64::new(0),
         }
     }
 
@@ -164,12 +185,72 @@ impl TakeoverState {
     /// the AI never auto-steals focus back on idle.
     pub fn note_human_input(&self, now_ms: u64) {
         self.last_human.store(now_ms, Ordering::Relaxed);
+        self.abort_epoch.fetch_add(1, Ordering::Relaxed);
         if crate::control::current_policy() == ControlPolicy::ManualSwitch {
             self.manual_hold.store(true, Ordering::Relaxed);
         }
         let _ = self
             .status
             .compare_exchange(RUNNING, PAUSED, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub fn abort_epoch(&self) -> u64 {
+        self.abort_epoch.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_abort_epoch(&self) -> u64 {
+        self.abort_epoch.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn is_agent_busy(&self) -> bool {
+        self.agent_busy.load(Ordering::Relaxed)
+    }
+
+    pub fn set_agent_busy(&self, busy: bool) {
+        self.agent_busy.store(busy, Ordering::Relaxed);
+        self.anchor_valid.store(false, Ordering::Relaxed);
+    }
+
+    /// Handle a non-injected physical `WM_MOUSEMOVE` at `(x, y)` in O(1) atomic ops.
+    /// When the agent is actively executing (`is_agent_busy()`), establishes an
+    /// anchor on the first event and immediately preempts (`note_human_input` +
+    /// `abort_epoch++`) once Manhattan movement exceeds [`MOUSE_PREEMPT_THRESHOLD_PX`].
+    pub fn note_physical_mouse_move(&self, x: i32, y: i32, now_ms: u64) -> bool {
+        if !self.is_agent_busy() {
+            return false;
+        }
+        if !self.anchor_valid.swap(true, Ordering::Relaxed) {
+            self.anchor_x.store(x, Ordering::Relaxed);
+            self.anchor_y.store(y, Ordering::Relaxed);
+            return false;
+        }
+        let ax = self.anchor_x.load(Ordering::Relaxed);
+        let ay = self.anchor_y.load(Ordering::Relaxed);
+        let dist = x
+            .saturating_sub(ax)
+            .abs()
+            .saturating_add(y.saturating_sub(ay).abs());
+        if dist > MOUSE_PREEMPT_THRESHOLD_PX {
+            self.anchor_x.store(x, Ordering::Relaxed);
+            self.anchor_y.store(y, Ordering::Relaxed);
+            self.note_human_input(now_ms);
+            return true;
+        }
+        false
+    }
+
+    /// Handle a non-injected physical `VK_ESCAPE` keydown. Two presses within
+    /// [`DOUBLE_ESC_WINDOW_MS`] (1 second) trigger an immediate emergency lock
+    /// to human control and increment `abort_epoch`.
+    pub fn note_physical_escape(&self, now_ms: u64) -> bool {
+        let prev = self.last_esc_ms.swap(now_ms, Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
+            self.last_esc_ms.store(0, Ordering::Relaxed);
+            self.abort_epoch.fetch_add(1, Ordering::Relaxed);
+            self.hand_to_human();
+            return true;
+        }
+        false
     }
 
     /// Manual pause toggle from hotkey (`Ctrl+Alt+H`).
@@ -285,13 +366,14 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyState, RegisterHotKey, SendInput, INPUT, INPUT_KEYBOARD,
         KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_CAPITAL,
-        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
         SetWindowsHookExW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT,
         MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
-        WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_SYSKEYDOWN,
     };
 
     /// Low-level hook timeout is 300ms by default; stay far under it by doing
@@ -308,6 +390,9 @@ mod imp {
                 let ts = now_ms();
                 if crate::supervise::supervision_enabled() {
                     if let Some(st) = super::shared_state() {
+                        if kb.vkCode == VK_ESCAPE.0 as u32 {
+                            st.note_physical_escape(ts);
+                        }
                         st.note_human_input(ts);
                     }
                 }
@@ -334,6 +419,15 @@ mod imp {
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let msg = wparam.0 as u32;
+        if code >= 0 && msg == WM_MOUSEMOVE {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if !is_injected_mouse_event(ms.flags) && crate::supervise::supervision_enabled() {
+                if let Some(st) = super::shared_state() {
+                    st.note_physical_mouse_move(ms.pt.x, ms.pt.y, now_ms());
+                }
+            }
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         if code >= 0
             && (msg == WM_LBUTTONDOWN
                 || msg == WM_RBUTTONDOWN
@@ -779,5 +873,47 @@ mod tests {
         stopped.mark_hooks_degraded();
         assert!(!stopped.hooks_healthy());
         assert_eq!(stopped.status(), STOPPED);
+    }
+
+    #[test]
+    fn physical_mouse_move_over_12px_while_busy_bumps_abort_epoch_and_pauses() {
+        let st = TakeoverState::new();
+        assert_eq!(st.abort_epoch(), 0);
+        // Idle agent ignores mouse movement.
+        assert!(!st.note_physical_mouse_move(100, 100, 10));
+        assert!(!st.note_physical_mouse_move(200, 200, 20));
+        assert_eq!(st.abort_epoch(), 0);
+        assert_eq!(st.status(), RUNNING);
+
+        // Active agent establishes anchor and ignores micro-jitter <= 12px.
+        st.set_agent_busy(true);
+        assert!(!st.note_physical_mouse_move(100, 100, 30));
+        assert!(!st.note_physical_mouse_move(106, 106, 40)); // Manhattan = 12 <= 12
+        assert_eq!(st.abort_epoch(), 0);
+        assert_eq!(st.status(), RUNNING);
+
+        // Moving > 12px immediately preempts and increments abort_epoch.
+        assert!(st.note_physical_mouse_move(110, 105, 50)); // Manhattan = 15 > 12
+        assert_eq!(st.abort_epoch(), 1);
+        assert_eq!(st.status(), PAUSED);
+    }
+
+    #[test]
+    fn double_escape_within_one_second_locks_human_and_bumps_abort_epoch() {
+        let st = TakeoverState::new();
+        assert!(!st.note_physical_escape(1000));
+        assert_eq!(st.abort_epoch(), 0);
+        assert!(!st.is_manual_hold());
+
+        // Second Esc outside 1s window does not trigger emergency stop.
+        assert!(!st.note_physical_escape(2500));
+        assert_eq!(st.abort_epoch(), 0);
+        assert!(!st.is_manual_hold());
+
+        // Second Esc within 1s window triggers immediate emergency lock + abort_epoch++.
+        assert!(st.note_physical_escape(3100));
+        assert_eq!(st.abort_epoch(), 1);
+        assert!(st.is_manual_hold());
+        assert_eq!(st.status(), PAUSED);
     }
 }
