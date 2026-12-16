@@ -392,6 +392,37 @@ pub(super) fn window_state_hash(window: &cua_io::WindowInfo) -> std::result::Res
     Ok(composite)
 }
 
+/// Pure structural hash of a window and its related popups (zero screenshots).
+/// Used by high-frequency non-visual settle probes (15ms early-exit polling).
+pub(super) fn window_structural_hash_with_related(
+    window: &cua_io::WindowInfo,
+    related: &[cua_io::WindowInfo],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    window.id.hash(&mut hasher);
+    window.title.hash(&mut hasher);
+    window.x.hash(&mut hasher);
+    window.y.hash(&mut hasher);
+    window.width.hash(&mut hasher);
+    window.height.hash(&mut hasher);
+    window.focused.hash(&mut hasher);
+    let mut rel_ids: Vec<(u32, &str, i32, i32, u32, u32)> = related
+        .iter()
+        .map(|r| (r.id, r.title.as_str(), r.x, r.y, r.width, r.height))
+        .collect();
+    rel_ids.sort_unstable_by_key(|(id, ..)| *id);
+    rel_ids.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Zero-screenshot structural hash of `window` plus its live related popups.
+#[allow(dead_code)]
+pub(super) fn window_structural_hash(window: &cua_io::WindowInfo) -> u64 {
+    let related = cua_io::related_windows(window.pid, window.id, MAX_RELATED).unwrap_or_default();
+    window_structural_hash_with_related(window, &related)
+}
+
 /// Result of attempting to snapshot a window's accessibility tree with a
 /// single automatic recovery (rebuild client / reset wedged cooldown + refocus
 /// window) when the initial read returns an error or an empty node list.
