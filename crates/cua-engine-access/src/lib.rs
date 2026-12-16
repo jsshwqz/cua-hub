@@ -873,6 +873,96 @@ pub fn set_value_target_in_window(
     }
 }
 
+/// Center point `(x, y)` of a positive-area bounding rectangle, used by Tier 1
+/// `ElementFromPointBuildCache` hit-testing.
+pub fn resolved_node_center(rect: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((x.saturating_add(w / 2), y.saturating_add(h / 2)))
+}
+
+/// Verify whether a live UIA/AT-SPI candidate matches a previously resolved
+/// [`UiNode`] snapshot without relying on stale COM pointers.
+pub fn resolved_node_matches(candidate: &UiNode, target: &UiNode) -> bool {
+    if !target.control_type.is_empty()
+        && !candidate.control_type.is_empty()
+        && !candidate
+            .control_type
+            .eq_ignore_ascii_case(&target.control_type)
+    {
+        return false;
+    }
+    if !target.automation_id.is_empty() {
+        return candidate.automation_id == target.automation_id;
+    }
+    if !target.name.is_empty() {
+        return candidate.name == target.name;
+    }
+    !target.signature.is_empty() && candidate.signature == target.signature
+}
+
+/// Invoke an already-resolved [`UiNode`] using the 3-tier O(1) UIA funnel on
+/// Windows (point hit-test -> AutomationId property query -> early-exit
+/// signature walk) instead of rescanning the full window tree by name.
+pub fn invoke_resolved_node(window_id: Option<u32>, node: &UiNode) -> Result<Option<ActionReport>> {
+    #[cfg(windows)]
+    {
+        imp::invoke_resolved_node(window_id, node)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_id;
+        let selector = if !node.automation_id.is_empty() {
+            node.automation_id.as_str()
+        } else if !node.name.is_empty() {
+            node.name.as_str()
+        } else {
+            return Err(cua_core::Error::InvalidAction(
+                "resolved node has no accessible name or automation id".into(),
+            ));
+        };
+        atspi::invoke_target(
+            &crate::target::Target::by_name(selector),
+            DEFAULT_ACTION_NODES,
+            DEFAULT_ACTION_DEPTH,
+        )
+    }
+}
+
+/// Set the text value of an already-resolved [`UiNode`] using the 3-tier O(1)
+/// UIA funnel on Windows instead of rescanning the full window tree by name.
+pub fn set_value_resolved_node(
+    window_id: Option<u32>,
+    node: &UiNode,
+    text: &str,
+) -> Result<Option<ActionReport>> {
+    #[cfg(windows)]
+    {
+        imp::set_value_resolved_node(window_id, node, text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_id;
+        let selector = if !node.automation_id.is_empty() {
+            node.automation_id.as_str()
+        } else if !node.name.is_empty() {
+            node.name.as_str()
+        } else {
+            return Err(cua_core::Error::InvalidAction(
+                "resolved node has no accessible name or automation id".into(),
+            ));
+        };
+        atspi::set_value_target(
+            &crate::target::Target::by_name(selector),
+            text,
+            DEFAULT_ACTION_NODES,
+            DEFAULT_ACTION_DEPTH,
+        )
+    }
+}
+
 /// Read common state fields from the one control a [`Target`] names.
 ///
 /// Both platforms read enabled / offscreen / toggle / expanded; on AT-SPI `value`
@@ -1573,45 +1663,222 @@ mod imp {
         })
     }
 
+    fn invoke_live_element(
+        element: &IUIAutomationElement,
+        node: &UiNode,
+    ) -> Result<Option<ActionReport>> {
+        use windows::Win32::UI::Accessibility::{IUIAutomationInvokePattern, UIA_InvokePatternId};
+
+        let pattern: windows::core::Result<IUIAutomationInvokePattern> =
+            unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) };
+        match pattern {
+            Ok(p) => {
+                // Read the control before the action so that "the pattern
+                // answered" and "the control did something" can be told apart
+                // afterwards without asking for a screenshot.
+                let before = state_of(element);
+                unsafe { p.Invoke() }
+                    .map_err(|e| Error::Capture(format!("UIA Invoke failed: {e}")))?;
+                let mut after = state_of(element);
+                let mut effect = judge_effect(Some(&before), Some(&after));
+                if effect == Effect::Unchanged {
+                    // A provider that updates on the next paint can look
+                    // untouched to an immediate read, so give it one short wait.
+                    std::thread::sleep(std::time::Duration::from_millis(EFFECT_SETTLE_MS));
+                    after = state_of(element);
+                    effect = judge_effect(Some(&before), Some(&after));
+                }
+                Ok(Some(ActionReport {
+                    node: node.clone(),
+                    effect,
+                    state: Some(after),
+                }))
+            }
+            // The control was reached and has no Invoke pattern. That is the
+            // one honest `None`: the caller falls back to a click.
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn set_value_live_element(
+        element: &IUIAutomationElement,
+        node: &UiNode,
+        text: &str,
+    ) -> Result<Option<ActionReport>> {
+        use windows::core::BSTR;
+        use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
+
+        let pattern: windows::core::Result<IUIAutomationValuePattern> =
+            unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId) };
+        match pattern {
+            Ok(p) => {
+                unsafe { p.SetValue(&BSTR::from(text)) }
+                    .map_err(|e| Error::Capture(format!("UIA SetValue failed: {e}")))?;
+                let after = state_of(element);
+                Ok(Some(ActionReport {
+                    effect: judge_text_effect(Some(&after), text),
+                    state: Some(after),
+                    node: node.clone(),
+                }))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn facts_to_node(facts: Facts, target: &UiNode) -> UiNode {
+        UiNode {
+            index: target.index,
+            depth: target.depth,
+            control_type: facts.control_type,
+            name: facts.name,
+            automation_id: facts.automation_id,
+            rect: facts.rect,
+            signature: target.signature.clone(),
+            value: facts.value,
+            actions: facts.actions,
+            focused: facts.focused,
+            selected: facts.selected,
+            checked: facts.checked,
+        }
+    }
+
+    /// 3-tier O(1) UIA element resolution funnel for an already-resolved [`UiNode`]:
+    /// 1. `ElementFromPointBuildCache` at `target.rect` center (walking up to 2 ancestors) + identity check.
+    /// 2. `CreatePropertyCondition(UIA_AutomationIdPropertyId)` + `FindAllBuildCache` under the window root.
+    /// 3. Early-exit signature walk via `element_for_signature`.
+    fn resolve_live_element_for_node(
+        window_id: Option<u32>,
+        target: &UiNode,
+    ) -> Result<Option<(IUIAutomationElement, UiNode)>> {
+        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{TreeScope_Subtree, UIA_AutomationIdPropertyId};
+
+        let automation = create_automation(1200)?;
+        let cache = cache_request(&automation)?;
+
+        // Tier 1: O(1) point hit-test at the control's cached rectangle center.
+        if let Some((cx, cy)) = super::resolved_node_center(target.rect) {
+            if let Ok(mut current) =
+                unsafe { automation.ElementFromPointBuildCache(POINT { x: cx, y: cy }, &cache) }
+            {
+                let walker = unsafe { automation.RawViewWalker() }.ok();
+                for step in 0..=2 {
+                    let facts = if step == 0 {
+                        let cached = cached_facts(&current);
+                        if cached.control_type == "Unknown"
+                            && cached.name.is_empty()
+                            && cached.automation_id.is_empty()
+                        {
+                            live_facts(&current)
+                        } else {
+                            cached
+                        }
+                    } else {
+                        cached_facts(&current)
+                    };
+                    let cand = facts_to_node(facts, target);
+                    if super::resolved_node_matches(&cand, target) {
+                        return Ok(Some((current, cand)));
+                    }
+                    let Some(ref w) = walker else {
+                        break;
+                    };
+                    let Ok(parent) = (unsafe { w.GetParentElementBuildCache(&current, &cache) })
+                    else {
+                        break;
+                    };
+                    current = parent;
+                }
+            }
+        }
+
+        // Tier 2: Direct AutomationId property query scoped to the window root.
+        if !target.automation_id.is_empty() {
+            let root = match window_id {
+                Some(id) => unsafe {
+                    automation.ElementFromHandleBuildCache(HWND(id as *mut _), &cache)
+                },
+                None => unsafe { automation.GetRootElementBuildCache(&cache) },
+            };
+            if let Ok(root) = root {
+                let variant = VARIANT::from(target.automation_id.as_str());
+                if let Ok(cond) = unsafe {
+                    automation.CreatePropertyCondition(UIA_AutomationIdPropertyId, &variant)
+                } {
+                    if let Ok(arr) =
+                        unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, &cache) }
+                    {
+                        let len = unsafe { arr.Length() }.unwrap_or(0);
+                        let mut matches = Vec::new();
+                        for idx in 0..len {
+                            if let Ok(el) = unsafe { arr.GetElement(idx) } {
+                                let cand = facts_to_node(cached_facts(&el), target);
+                                if super::resolved_node_matches(&cand, target) {
+                                    matches.push((el, cand));
+                                }
+                            }
+                        }
+                        if matches.len() == 1 {
+                            return Ok(matches.into_iter().next());
+                        }
+                        if !target.name.is_empty() {
+                            if let Some(exact) =
+                                matches.into_iter().find(|(_, n)| n.name == target.name)
+                            {
+                                return Ok(Some(exact));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Early-exit signature walk inside the owning window.
+        if let (Some(wid), false) = (window_id, target.signature.is_empty()) {
+            if let Some(hit) = element_for_signature(wid, &target.signature)? {
+                return Ok(Some(hit));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn invoke_resolved_node(
+        window_id: Option<u32>,
+        node: &UiNode,
+    ) -> Result<Option<ActionReport>> {
+        let Some((element, live_node)) = resolve_live_element_for_node(window_id, node)? else {
+            return Err(Error::InvalidAction(format!(
+                "resolved control `{}` ({}) not found via O(1) UIA funnel",
+                node.name, node.control_type
+            )));
+        };
+        invoke_live_element(&element, &live_node)
+    }
+
+    pub fn set_value_resolved_node(
+        window_id: Option<u32>,
+        node: &UiNode,
+        text: &str,
+    ) -> Result<Option<ActionReport>> {
+        let Some((element, live_node)) = resolve_live_element_for_node(window_id, node)? else {
+            return Err(Error::InvalidAction(format!(
+                "resolved control `{}` ({}) not found via O(1) UIA funnel",
+                node.name, node.control_type
+            )));
+        };
+        set_value_live_element(&element, &live_node, text)
+    }
+
     pub fn invoke_target_in_window(
         window_id: Option<u32>,
         target: &crate::target::Target,
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Option<ActionReport>> {
-        use windows::Win32::UI::Accessibility::{IUIAutomationInvokePattern, UIA_InvokePatternId};
-
         with_hit_in_window(window_id, target, max_nodes, max_depth, |hit| {
-            let element = &hit.element;
-            let pattern: windows::core::Result<IUIAutomationInvokePattern> =
-                unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) };
-            match pattern {
-                Ok(p) => {
-                    // Read the control before the action so that "the pattern
-                    // answered" and "the control did something" can be told apart
-                    // afterwards without asking for a screenshot.
-                    let before = state_of(element);
-                    unsafe { p.Invoke() }
-                        .map_err(|e| Error::Capture(format!("UIA Invoke failed: {e}")))?;
-                    let mut after = state_of(element);
-                    let mut effect = judge_effect(Some(&before), Some(&after));
-                    if effect == Effect::Unchanged {
-                        // A provider that updates on the next paint can look
-                        // untouched to an immediate read, so give it one short wait.
-                        std::thread::sleep(std::time::Duration::from_millis(EFFECT_SETTLE_MS));
-                        after = state_of(element);
-                        effect = judge_effect(Some(&before), Some(&after));
-                    }
-                    Ok(Some(ActionReport {
-                        node: hit.node.clone(),
-                        effect,
-                        state: Some(after),
-                    }))
-                }
-                // The control was reached and has no Invoke pattern. That is the
-                // one honest `None`: the caller falls back to a click.
-                Err(_) => Ok(None),
-            }
+            invoke_live_element(&hit.element, &hit.node)
         })
     }
 
@@ -1622,26 +1889,8 @@ mod imp {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<Option<ActionReport>> {
-        use windows::core::BSTR;
-        use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
-
         with_hit_in_window(window_id, target, max_nodes, max_depth, |hit| {
-            let element = &hit.element;
-            let pattern: windows::core::Result<IUIAutomationValuePattern> =
-                unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId) };
-            match pattern {
-                Ok(p) => {
-                    unsafe { p.SetValue(&BSTR::from(text)) }
-                        .map_err(|e| Error::Capture(format!("UIA SetValue failed: {e}")))?;
-                    let after = state_of(element);
-                    Ok(Some(ActionReport {
-                        effect: judge_text_effect(Some(&after), text),
-                        state: Some(after),
-                        node: hit.node.clone(),
-                    }))
-                }
-                Err(_) => Ok(None),
-            }
+            set_value_live_element(&hit.element, &hit.node, text)
         })
     }
 
@@ -2715,5 +2964,36 @@ mod tests {
         assert_eq!(hit.container.as_deref(), Some("Main Toolbar"));
         assert!(!hit.is_password);
         assert!(super::best_node_at_point(&nodes, 900, 900).is_none());
+    }
+
+    #[test]
+    fn resolved_node_center_and_identity_matching() {
+        assert_eq!(
+            super::resolved_node_center((100, 200, 80, 40)),
+            Some((140, 220))
+        );
+        assert_eq!(super::resolved_node_center((10, 20, 0, 40)), None);
+        assert_eq!(super::resolved_node_center((10, 20, 40, -1)), None);
+
+        let mut target = sample_node(5, "Button", "Save");
+        target.automation_id = "btnSave".into();
+        let mut same_id = sample_node(99, "Button", "Save (Modified)");
+        same_id.automation_id = "btnSave".into();
+        assert!(super::resolved_node_matches(&same_id, &target));
+
+        let mut wrong_type = same_id.clone();
+        wrong_type.control_type = "Edit".into();
+        assert!(!super::resolved_node_matches(&wrong_type, &target));
+
+        let mut wrong_id = same_id.clone();
+        wrong_id.automation_id = "btnCancel".into();
+        assert!(!super::resolved_node_matches(&wrong_id, &target));
+
+        // Without automation_id, falls back to exact name + control_type match.
+        let by_name = sample_node(3, "Button", "OK");
+        let cand_ok = sample_node(4, "Button", "OK");
+        let cand_cancel = sample_node(5, "Button", "Cancel");
+        assert!(super::resolved_node_matches(&cand_ok, &by_name));
+        assert!(!super::resolved_node_matches(&cand_cancel, &by_name));
     }
 }
