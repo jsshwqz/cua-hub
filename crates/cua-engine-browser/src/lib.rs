@@ -10,7 +10,7 @@
 
 mod agent;
 mod cdp;
-mod system1;
+pub mod system1;
 mod telemetry;
 
 pub use agent::{
