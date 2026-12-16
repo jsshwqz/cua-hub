@@ -668,6 +668,7 @@ fn is_supported_op(op: &str) -> bool {
             | "clipboard_get"
             | "pause_for_human"
             | "sub_goal"
+            | "annotate"
     )
 }
 
@@ -1610,7 +1611,136 @@ async fn execute_flow_step(
         }
         "assert" => execute_assert(step, window, session_id).await,
         "sub_goal" => execute_sub_goal(step, window, session_id, background_preferred).await,
+        "annotate" => execute_annotate(step).await,
         other => tool_err(format!("unsupported flow op `{other}`")),
+    }
+}
+
+/// Draw or clear click-through, capture-immune screen annotations (`box`, `circle`,
+/// `arrow`, `step`, `card`, or `clear`). Snaps `selector: "index:N"` to the
+/// observed control's rectangle and strictly blocks password fields or protected
+/// credential-manager windows.
+pub(super) async fn execute_annotate(step: &Value) -> Value {
+    use cua_io::annotate_overlay::{
+        clear_annotations, draw_annotations, parse_annotation_kind, validate_annotation_target,
+        AnnotationItem,
+    };
+
+    let raw_kind = step["kind"]
+        .as_str()
+        .or_else(|| step["mode"].as_str())
+        .unwrap_or("box")
+        .trim()
+        .to_ascii_lowercase();
+    if raw_kind == "clear" || step["clear"].as_bool().unwrap_or(false) {
+        clear_annotations();
+        return tool_ok(json!({ "ok": true, "cleared": true, "active": 0 }));
+    }
+
+    let raw_items: Vec<Value> = if let Some(arr) = step["items"].as_array() {
+        arr.clone()
+    } else {
+        vec![step.clone()]
+    };
+
+    let mut built = Vec::with_capacity(raw_items.len());
+    for entry in &raw_items {
+        let kind_str = entry["kind"].as_str().unwrap_or(raw_kind.as_str());
+        let Some(kind) = parse_annotation_kind(kind_str) else {
+            return tool_err(format!(
+                "unsupported annotate kind `{kind_str}` (expected box, circle, arrow, step, card, or clear)"
+            ));
+        };
+
+        let explicit_is_password = entry["is_password"].as_bool().unwrap_or(false);
+        let app_hint = entry["app"]
+            .as_str()
+            .or_else(|| entry["window_title"].as_str())
+            .unwrap_or("");
+        if let Err(reason) = validate_annotation_target(explicit_is_password, app_hint) {
+            return tool_err(reason);
+        }
+
+        let rect: (i32, i32, i32, i32) = if let Some(arr) = entry["rect"].as_array() {
+            if arr.len() < 4 {
+                return tool_err("`annotate.rect` must be [x, y, width, height]");
+            }
+            (
+                arr[0].as_i64().unwrap_or(0) as i32,
+                arr[1].as_i64().unwrap_or(0) as i32,
+                arr[2].as_i64().unwrap_or(0) as i32,
+                arr[3].as_i64().unwrap_or(0) as i32,
+            )
+        } else if let Some(sel) = entry["selector"].as_str() {
+            let Some(idx) = sel
+                .trim()
+                .strip_prefix("index:")
+                .or_else(|| sel.trim().strip_prefix('#'))
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return tool_err(format!(
+                    "annotate selector `{sel}` must be `index:N` or provide explicit `rect`"
+                ));
+            };
+            let obs_id = entry["observation_id"]
+                .as_str()
+                .or_else(|| step["observation_id"].as_str());
+            let node = if let Some(id) = obs_id {
+                let Some(obs) = crate::observations::get(id) else {
+                    return tool_err(format!("annotate observation `{id}` not found"));
+                };
+                match crate::observations::node_at(&obs, idx) {
+                    Some((n, _)) => n,
+                    None => {
+                        return tool_err(format!(
+                            "annotate selector `{sel}` not found in observation `{id}`"
+                        ));
+                    }
+                }
+            } else {
+                return tool_err("missing observation_id for index:N selector");
+            };
+            let looks_password = node.name.to_ascii_lowercase().contains("password")
+                || node.name.contains("密码")
+                || node.automation_id.to_ascii_lowercase().contains("password");
+            if let Err(reason) = validate_annotation_target(looks_password, &node.name) {
+                return tool_err(reason);
+            }
+            node.rect
+        } else {
+            return tool_err(
+                "`annotate` requires either `rect: [x,y,w,h]` or `selector: \"index:N\"`",
+            );
+        };
+
+        let to_point = entry["to"].as_array().and_then(|a| {
+            if a.len() >= 2 {
+                Some((a[0].as_i64()? as i32, a[1].as_i64()? as i32))
+            } else {
+                None
+            }
+        });
+        let label = entry["label"].as_str().unwrap_or("").trim().to_string();
+        let step_number = entry["step_number"].as_u64().map(|n| n as u32);
+        let color_rgb = entry["color_rgb"].as_u64().unwrap_or(0x10B981) as u32;
+
+        built.push(AnnotationItem {
+            kind,
+            rect,
+            to_point,
+            label,
+            step_number,
+            color_rgb,
+        });
+    }
+
+    match draw_annotations(built) {
+        Ok(count) => tool_ok(json!({
+            "ok": true,
+            "annotated": count,
+            "hint": "Press physical Esc or call annotate(kind=\"clear\") to clear."
+        })),
+        Err(e) => tool_err(e),
     }
 }
 

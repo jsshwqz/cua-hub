@@ -624,6 +624,7 @@ async fn handle_human(args: &Value) -> Value {
             super::chain::call_tool("resume_chain", args).await
         }
         "resume_task" => call_tool_single_inner("resume_task", args).await,
+        "annotate" => flow::execute_annotate(args).await,
         _ => call_tool_single_inner("pointer_control", args).await,
     }
 }
