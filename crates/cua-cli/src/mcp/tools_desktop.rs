@@ -1266,6 +1266,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let disable_diffing = args["disable_diffing"].as_bool().unwrap_or(false);
+            let reset_baseline = args["reset_baseline"].as_bool().unwrap_or(false);
             let max_edge = args["max_edge"].as_u64().unwrap_or(1280) as u32;
             let quality = args["quality"].as_u64().unwrap_or(75) as u8;
             let max_nodes = args["max_nodes"].as_u64().unwrap_or(200) as usize;
@@ -1450,7 +1451,12 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                                 snapshot: rel_snap,
                             });
                         }
-                        let view = elements::observe_group(window.id, parts, disable_diffing);
+                        let view = elements::observe_group_with_options(
+                            window.id,
+                            parts,
+                            disable_diffing,
+                            reset_baseline,
+                        );
                         let tree_text = if !include_related && !uncovered_related.is_empty() {
                             append_related_titles_only(view.text, &uncovered_related)
                         } else {

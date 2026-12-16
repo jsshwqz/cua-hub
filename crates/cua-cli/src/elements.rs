@@ -132,10 +132,24 @@ fn render_part(part: &TreePart<'_>) -> String {
 /// parts share one index namespace, which is what makes an `element_index`
 /// unambiguous across the whole observation — including indexes that point into
 /// a popup.
-pub fn observe_group(
+pub fn observe_group(scope_id: u32, parts: Vec<TreePart<'_>>, disable_diffing: bool) -> TreeView {
+    observe_group_with_options(scope_id, parts, disable_diffing, false)
+}
+
+/// Assign stable indexes to one or more trees with explicit control over
+/// full-tree output (`disable_diffing`) vs. clearing the window's index table
+/// (`reset_baseline`).
+///
+/// `disable_diffing: true` forces returning [`TreeMode::Full`] text while
+/// preserving `WindowEntry.indexes` and incrementally updating `baseline` so
+/// subsequent `sense` / diff calls keep 100% stable `[index]` references.
+/// Only `reset_baseline: true` clears the scope's index table and emits
+/// [`TreeMode::BaselineReset`].
+pub fn observe_group_with_options(
     scope_id: u32,
     mut parts: Vec<TreePart<'_>>,
     disable_diffing: bool,
+    reset_baseline: bool,
 ) -> TreeView {
     let node_count: usize = parts.iter().map(|p| p.snapshot.nodes.len()).sum();
     let Ok(mut guard) = registry().lock() else {
@@ -159,7 +173,7 @@ pub fn observe_group(
         };
     };
 
-    if disable_diffing {
+    if reset_baseline {
         guard.remove(&scope_id);
     }
     // Evict the least recently used window when the registry is full.
@@ -220,35 +234,40 @@ pub fn observe_group(
     let baseline = entry.baseline.take();
     entry.baseline = Some(text.clone());
 
-    let (mode, out, notice, changed) = match baseline {
-        None if reset || disable_diffing => (
+    let (mode, out, notice, changed) = if reset || reset_baseline {
+        (
             TreeMode::BaselineReset,
             text.clone(),
             Some(RESET_NOTICE.to_string()),
             count_lines(&text),
-        ),
-        // No baseline to compare against: the whole tree is new information.
-        None => (TreeMode::Full, text.clone(), None, count_lines(&text)),
-        Some(previous) => {
-            if previous == text {
-                (
-                    TreeMode::Unchanged,
-                    String::new(),
-                    Some(
-                        "accessibility tree unchanged; the element_index mapping you already have still applies"
-                            .to_string(),
-                    ),
-                    0,
-                )
-            } else {
-                match unified_diff(&previous, &text, 2) {
-                    Some(diff) if diff.len() < text.len() => (
-                        TreeMode::Diff,
-                        diff.clone(),
-                        Some(DIFF_NOTICE.to_string()),
-                        count_changed(&diff),
-                    ),
-                    _ => (TreeMode::Full, text.clone(), None, count_lines(&text)),
+        )
+    } else if disable_diffing {
+        (TreeMode::Full, text.clone(), None, count_lines(&text))
+    } else {
+        match baseline {
+            // No baseline to compare against: the whole tree is new information.
+            None => (TreeMode::Full, text.clone(), None, count_lines(&text)),
+            Some(previous) => {
+                if previous == text {
+                    (
+                        TreeMode::Unchanged,
+                        String::new(),
+                        Some(
+                            "accessibility tree unchanged; the element_index mapping you already have still applies"
+                                .to_string(),
+                        ),
+                        0,
+                    )
+                } else {
+                    match unified_diff(&previous, &text, 2) {
+                        Some(diff) if diff.len() < text.len() => (
+                            TreeMode::Diff,
+                            diff.clone(),
+                            Some(DIFF_NOTICE.to_string()),
+                            count_changed(&diff),
+                        ),
+                        _ => (TreeMode::Full, text.clone(), None, count_lines(&text)),
+                    }
                 }
             }
         }
@@ -583,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn disable_diffing_rebuilds_the_baseline() {
+    fn reset_baseline_rebuilds_the_baseline() {
         let window = 9005;
         let mut first = snapshot(vec![
             typed("/0:Window", "Window", "Notepad", 0),
@@ -591,7 +610,17 @@ mod tests {
         ]);
         observe(window, &mut first, false);
         let mut second = snapshot(vec![typed("/0:Window", "Window", "Notepad", 0)]);
-        let view = observe(window, &mut second, true);
+        let view = observe_group_with_options(
+            window,
+            vec![TreePart {
+                window_id: window,
+                title: String::new(),
+                related: false,
+                snapshot: &mut second,
+            }],
+            true,
+            true,
+        );
         assert_eq!(view.mode, TreeMode::BaselineReset);
         assert!(view
             .notice
@@ -600,6 +629,41 @@ mod tests {
         assert!(view.text.contains("[0] Window"), "{}", view.text);
         // Numbering restarts, so the caller cannot mix old and new indexes.
         assert_eq!(second.nodes[0].index, 0);
+    }
+
+    #[test]
+    fn extract_preserves_stable_element_indexes_across_subsequent_sense() {
+        let window = 9099;
+        let mut initial = snapshot(vec![
+            typed("/0:Window", "Window", "App", 0),
+            typed("/0:Window/1:Button", "Button", "Old", 1),
+            typed("/0:Window/2:Button", "Button", "Save", 1),
+        ]);
+        observe(window, &mut initial, false);
+        let save_idx = initial.nodes[2].index;
+        assert_eq!(save_idx, 2);
+
+        // Simulate `extract` (`disable_diffing: true`) when "Old" is gone:
+        // must return Full text without wiping WindowEntry.indexes, so "Save"
+        // retains index 2 instead of being renumbered to 1.
+        let mut during_extract = snapshot(vec![
+            typed("/0:Window", "Window", "App", 0),
+            typed("/0:Window/2:Button", "Button", "Save", 1),
+        ]);
+        let extract_view = observe(window, &mut during_extract, true);
+        assert_eq!(extract_view.mode, TreeMode::Full);
+        assert!(extract_view.notice.is_none());
+        assert_eq!(during_extract.nodes[1].index, save_idx);
+
+        // Subsequent `sense` (`disable_diffing: false`) sees Unchanged and still
+        // preserves the exact same index for "Save".
+        let mut after_sense = snapshot(vec![
+            typed("/0:Window", "Window", "App", 0),
+            typed("/0:Window/2:Button", "Button", "Save", 1),
+        ]);
+        let sense_view = observe(window, &mut after_sense, false);
+        assert_eq!(sense_view.mode, TreeMode::Unchanged);
+        assert_eq!(after_sense.nodes[1].index, save_idx);
     }
 
     #[test]
