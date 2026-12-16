@@ -1823,25 +1823,26 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     std::thread::sleep(std::time::Duration::from_millis(60));
                 }
             }
-            let Some(selector) = selector_for_node(&resolved.node) else {
-                return tool_err(format!(
-                    "control at index {index} has no accessible name or automation id"
-                ));
-            };
             let cache_win = resolved.focus_window.or(resolved.node_window);
-            let mut invoke_res = cua_engine_access::invoke_target_in_window(
-                cache_win,
-                &cua_engine_access::target::Target::by_name(&selector),
-                cua_engine_access::DEFAULT_ACTION_NODES,
-                cua_engine_access::DEFAULT_ACTION_DEPTH,
-            );
+            let selector = selector_for_node(&resolved.node);
+            let mut invoke_res = cua_engine_access::invoke_resolved_node(cache_win, &resolved.node);
+            if invoke_res.is_err() {
+                if let Some(ref sel) = selector {
+                    invoke_res = cua_engine_access::invoke_target_in_window(
+                        cache_win,
+                        &cua_engine_access::target::Target::by_name(sel),
+                        cua_engine_access::DEFAULT_ACTION_NODES,
+                        cua_engine_access::DEFAULT_ACTION_DEPTH,
+                    );
+                }
+            }
             if !matches!(&invoke_res, Ok(Some(_))) {
                 if let Some(cached) = lookup_desktop_element_cache(
                     cache_win,
                     &resolved.node.control_type,
                     &resolved.node.name,
                 ) {
-                    if cached != selector {
+                    if selector.as_deref() != Some(cached.as_str()) {
                         invoke_res = cua_engine_access::invoke_target_in_window(
                             cache_win,
                             &cua_engine_access::target::Target::by_name(&cached),
@@ -1853,12 +1854,14 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             }
             match invoke_res {
                 Ok(Some(report)) => {
-                    record_desktop_element_cache(
-                        cache_win,
-                        &report.node.control_type,
-                        &report.node.name,
-                        &selector,
-                    );
+                    if let Some(ref sel) = selector {
+                        record_desktop_element_cache(
+                            cache_win,
+                            &report.node.control_type,
+                            &report.node.name,
+                            sel,
+                        );
+                    }
                     action_outcome_with_verification_crop(
                         format!(
                             "invoked {} \"{}\" via accessibility pattern{}",
@@ -1929,24 +1932,25 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     std::thread::sleep(std::time::Duration::from_millis(60));
                 }
             }
-            let Some(selector) = selector_for_node(&node) else {
-                return tool_err(format!(
-                    "control at index {index} has no accessible name or automation id"
-                ));
-            };
             let cache_win = resolved.focus_window.or(resolved.node_window);
-            let mut set_res = cua_engine_access::set_value_target_in_window(
-                cache_win,
-                &cua_engine_access::target::Target::by_name(&selector),
-                &text,
-                cua_engine_access::DEFAULT_ACTION_NODES,
-                cua_engine_access::DEFAULT_ACTION_DEPTH,
-            );
+            let selector = selector_for_node(&node);
+            let mut set_res = cua_engine_access::set_value_resolved_node(cache_win, &node, &text);
+            if set_res.is_err() {
+                if let Some(ref sel) = selector {
+                    set_res = cua_engine_access::set_value_target_in_window(
+                        cache_win,
+                        &cua_engine_access::target::Target::by_name(sel),
+                        &text,
+                        cua_engine_access::DEFAULT_ACTION_NODES,
+                        cua_engine_access::DEFAULT_ACTION_DEPTH,
+                    );
+                }
+            }
             if !matches!(&set_res, Ok(Some(_))) {
                 if let Some(cached) =
                     lookup_desktop_element_cache(cache_win, &node.control_type, &node.name)
                 {
-                    if cached != selector {
+                    if selector.as_deref() != Some(cached.as_str()) {
                         set_res = cua_engine_access::set_value_target_in_window(
                             cache_win,
                             &cua_engine_access::target::Target::by_name(&cached),
@@ -1959,12 +1963,14 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             }
             match set_res {
                 Ok(Some(report)) => {
-                    record_desktop_element_cache(
-                        cache_win,
-                        &report.node.control_type,
-                        &report.node.name,
-                        &selector,
-                    );
+                    if let Some(ref sel) = selector {
+                        record_desktop_element_cache(
+                            cache_win,
+                            &report.node.control_type,
+                            &report.node.name,
+                            sel,
+                        );
+                    }
                     action_outcome_with_verification_crop(
                         format!(
                             "set {} \"{}\" via Value/EditableText{}",
