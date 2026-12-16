@@ -1,0 +1,446 @@
+name: "Agent Sequential Task Runner"
+
+# 通过 GitHub Issue / PR 评论区指令（或手机端 Actions 手动触发）按编号自动执行升级工单
+# 支持口令（仅限仓库 Owner 本人评论触发）：
+#   /agent status          -> 秒回当前 01~12 号工单完成进度表（不消耗模型额度）
+#   /agent next            -> 自动认领最小未完成编号（如 UPG-01），编码、跑三件套门禁、提/更 PR 并回写评论
+#   /agent run UPG-03      -> 指定执行单个编号工单（自动校验前置依赖）
+#   /agent force UPG-03    -> 忽略前置依赖强制执行单个编号工单
+#   /agent batch 1         -> 按序连续跑完 Batch 1（1~4 任选）内所有未完成编号，每棒独立验证、独立 Commit
+#
+# 运行环境与凭证自适应：
+#   - 默认云端跑：runs-on 使用 windows-latest，自动按仓库 Secrets（ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY）或 vars.AGENT_CLI 选择编码 CLI
+#   - 自托管本机/云电脑跑：在仓库 Variables 设置 AGENT_RUNNER=self-hosted，即可直接唤醒本机已登录订阅的 claude / codex / gemini CLI（免额外 API 计费，且共享本地 target 编译缓存）
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "执行口令（如: next | status | batch 1 | run UPG-01）"
+        required: true
+        default: "next"
+      issue_number:
+        description: "可选：需要回写进度账单的总控 Issue 编号（如 86）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: cua-hub-sequential-agent
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PLAN_PATH: docs/EFFICIENCY_V2_UPGRADE_PLAN.md
+  WORK_BRANCH: agent/v0.3-efficiency
+
+jobs:
+  dispatch:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.comment.user.type != 'Bot' &&
+        github.event.comment.user.login == github.repository_owner &&
+        startsWith(github.event.comment.body, '/agent')
+      )
+    runs-on: ${{ vars.AGENT_RUNNER || 'windows-latest' }}
+    timeout-minutes: 90
+
+    steps:
+      - name: React to comment & resolve command
+        id: parse
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          ISSUE_NUM_EVENT: ${{ github.event.issue.number }}
+          INPUT_CMD: ${{ inputs.command }}
+          INPUT_ISSUE: ${{ inputs.issue_number }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:EVENT_NAME -eq "issue_comment") {
+            # 立即给评论点一个 🚀 表情，手机端 2 秒内即可确认已被唤醒
+            gh api "repos/$($env:REPO)/issues/comments/$($env:COMMENT_ID)/reactions" -f content='rocket' *> $null
+            $firstLine = ($env:COMMENT_BODY -split "`r?`n")[0].Trim()
+            $rawCmd = ($firstLine -replace '^/agent\s*', '').Trim()
+            if ([string]::IsNullOrWhiteSpace($rawCmd)) { $rawCmd = "next" }
+            $issueNum = $env:ISSUE_NUM_EVENT
+          } else {
+            $rawCmd = $env:INPUT_CMD.Trim()
+            $issueNum = $env:INPUT_ISSUE.Trim()
+          }
+
+          # 严格白名单正则校验，彻底杜绝任何评论注入风险
+          if ($rawCmd -notmatch '^(status|next|batch\s+[1-4]|(run|force)\s+UPG-(0[1-9]|1[0-2]))$') {
+            $msg = "⚠️ 未识别的 `/agent` 指令：``$rawCmd``。支持格式：`/agent status`、`/agent next`、`/agent batch 1..4`、`/agent run UPG-01..12`。"
+            if ($issueNum) { gh issue comment $issueNum --repo $env:REPO --body $msg }
+            Write-Error $msg
+            exit 1
+          }
+
+          "cmd=$rawCmd" >> $env:GITHUB_OUTPUT
+          "issue_num=$issueNum" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved command: [$rawCmd], target issue: [$issueNum]"
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.AGENT_GH_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Prepare work branch (continue existing stack or branch from main)
+        shell: pwsh
+        run: |
+          git config user.name "cua-hub-agent[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          $remoteBranch = git ls-remote --heads origin $env:WORK_BRANCH
+          if ($remoteBranch) {
+            git checkout -B $env:WORK_BRANCH "origin/$($env:WORK_BRANCH)"
+            # 若 main 上刚合入了新版的计划文档且工作分支尚未创建该文档，则同步过来
+            if (-not (Test-Path $env:PLAN_PATH)) {
+              git checkout origin/main -- $env:PLAN_PATH
+            }
+          } else {
+            git checkout -B $env:WORK_BRANCH origin/main
+          }
+
+      - name: Setup Python (cloud runner only)
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node.js (cloud runner only)
+        if: runner.environment != 'self-hosted' && steps.parse.outputs.cmd != 'status'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain & cache (cloud runner only)
+        if: runner.environment != 'self-hosted' && steps.parse.outputs.cmd != 'status'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust build cache (cloud runner only)
+        if: runner.environment != 'self-hosted' && steps.parse.outputs.cmd != 'status'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install or detect Coding Agent CLI
+        id: cli
+        if: steps.parse.outputs.cmd != 'status'
+        shell: pwsh
+        env:
+          PREF_CLI: ${{ vars.AGENT_CLI }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $chosen = ($env:PREF_CLI ?? "").Trim().ToLower()
+
+          if (-not $chosen) {
+            if (Get-Command claude -ErrorAction SilentlyContinue) { $chosen = "claude" }
+            elseif (Get-Command codex -ErrorAction SilentlyContinue) { $chosen = "codex" }
+            elseif (Get-Command gemini -ErrorAction SilentlyContinue) { $chosen = "gemini" }
+            elseif ($env:ANTHROPIC_API_KEY) { $chosen = "claude" }
+            elseif ($env:OPENAI_API_KEY) { $chosen = "codex" }
+            elseif ($env:GEMINI_API_KEY) { $chosen = "gemini" }
+            else {
+              throw "未检测到可用编码 CLI 或密钥。请在仓库 Secrets 配置 ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY 之一，或配置自托管 Runner (AGENT_RUNNER=self-hosted)。"
+            }
+          }
+
+          if ($chosen -eq "claude" -and -not (Get-Command claude -ErrorAction SilentlyContinue)) {
+            npm install -g @anthropic-ai/claude-code
+          } elseif ($chosen -eq "codex" -and -not (Get-Command codex -ErrorAction SilentlyContinue)) {
+            npm install -g @openai/codex
+          } elseif ($chosen -eq "gemini" -and -not (Get-Command gemini -ErrorAction SilentlyContinue)) {
+            npm install -g @google/gemini-cli
+          }
+
+          "agent_cli=$chosen" >> $env:GITHUB_OUTPUT
+          Write-Host "Selected Coding CLI: $chosen"
+
+      - name: Execute sequential ticket state machine
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          AGENT_CMD: ${{ steps.parse.outputs.cmd }}
+          ISSUE_NUM: ${{ steps.parse.outputs.issue_num }}
+          AGENT_CLI: ${{ steps.cli.outputs.agent_cli }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $pyCode = @'
+          import os, re, sys, json, subprocess
+          from pathlib import Path
+
+          plan_path = Path(os.environ["PLAN_PATH"])
+          cmd = os.environ["AGENT_CMD"].strip()
+          issue_num = os.environ.get("ISSUE_NUM", "").strip()
+          agent_cli = os.environ.get("AGENT_CLI", "").strip()
+          repo = os.environ["REPO"]
+          work_branch = os.environ["WORK_BRANCH"]
+          run_url = os.environ["RUN_URL"]
+
+          def post_comment(body: str):
+              print(body)
+              if issue_num:
+                  subprocess.run(
+                      ["gh", "issue", "comment", issue_num, "--repo", repo, "--body", body],
+                      check=False,
+                  )
+
+          if not plan_path.exists():
+              post_comment(
+                  f"❌ 未找到规格书 `{plan_path}`。请先将升级方案保存至仓库 `{plan_path}` 并推送到 `main` 分支。"
+              )
+              sys.exit(1)
+
+          ROW_RE = re.compile(
+              r"^\|\s*\*\*(\d{2})\s*·\s*`(UPG-\d{2})`\*\*\s*\|\s*`(\[[ x/]\])`\s*\|\s*([^|]+?)\s*\|\s*Batch\s*([1-4])[^|]*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|",
+              re.M,
+          )
+
+          def parse_tickets():
+              text = plan_path.read_text(encoding="utf-8")
+              tickets = []
+              for m in ROW_RE.finditer(text):
+                  seq, tid, st, deps_raw, batch_no, files_raw, summary = m.groups()
+                  deps = re.findall(r"\b(\d{2})\b", deps_raw)
+                  tickets.append({
+                      "seq": seq,
+                      "id": tid,
+                      "done": st == "[x]",
+                      "status": st,
+                      "deps": deps,
+                      "batch": int(batch_no),
+                      "files": files_raw.strip(),
+                      "summary": summary.strip(),
+                  })
+              return tickets
+
+          def mark_ticket_done(tid: str, sha: str):
+              text = plan_path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"(\|\s*\*\*\d{{2}}\s*·\s*`{re.escape(tid)}`\*\*\s*\|\s*)`\[[ /]\]`"
+              )
+              updated = pattern.sub(rf"\1`[x]` ({sha})", text, count=1)
+              plan_path.write_text(updated, encoding="utf-8")
+
+          tickets = parse_tickets()
+          if not tickets:
+              post_comment(f"❌ 无法从 `{plan_path}` 解析工单总控队列表，请检查表格格式。")
+              sys.exit(1)
+
+          if cmd == "status":
+              done_cnt = sum(1 for t in tickets if t["done"])
+              nxt = next((t["id"] for t in tickets if not t["done"]), "全部已完成 🎉")
+              lines = [
+                  f"### 📊 CUA-Hub v0.3 顺序升级队列状态（已完成 {done_cnt}/{len(tickets)} · 下一待办：`{nxt}`）\n",
+                  "| 序号 | 工单 | 批次 | 状态 | 前置依赖 |",
+                  "| :--- | :--- | :--- | :--- | :--- |",
+              ]
+              for t in tickets:
+                  dep_str = ", ".join(t["deps"]) if t["deps"] else "无"
+                  lines.append(f"| `{t['seq']}` | `{t['id']}` | Batch {t['batch']} | `{t['status']}` | {dep_str} |")
+              post_comment("\n".join(lines))
+              sys.exit(0)
+
+          # 解析本次需要顺序执行的工单列表
+          by_seq = {t["seq"]: t for t in tickets}
+          by_id = {t["id"]: t for t in tickets}
+          queue = []
+          ignore_deps = False
+
+          if cmd == "next":
+              nxt = next((t for t in tickets if not t["done"]), None)
+              if not nxt:
+                  post_comment("🎉 所有 `UPG-01` ~ `UPG-12` 工单均已完成，无需执行！")
+                  sys.exit(0)
+              queue = [nxt]
+          elif cmd.startswith("batch "):
+              b = int(cmd.split()[1])
+              queue = [t for t in tickets if t["batch"] == b and not t["done"]]
+              if not queue:
+                  post_comment(f"✅ `Batch {b}` 内所有工单均已是 `[x]` 完成状态。")
+                  sys.exit(0)
+          elif cmd.startswith("run ") or cmd.startswith("force "):
+              ignore_deps = cmd.startswith("force ")
+              tid = cmd.split()[1]
+              queue = [by_id[tid]]
+
+          def invoke_agent(prompt: str) -> int:
+              if agent_cli == "claude":
+                  argv = ["claude", "-p", prompt, "--dangerously-skip-permissions"]
+              elif agent_cli == "codex":
+                  argv = ["codex", "exec", "--full-auto", prompt]
+              elif agent_cli == "gemini":
+                  argv = ["gemini", "-y", "-p", prompt]
+              else:
+                  raise RuntimeError(f"Unsupported CLI: {agent_cli}")
+              return subprocess.run(argv).returncode
+
+          def check_forbidden_edits() -> list[str]:
+              out = subprocess.check_output(["git", "status", "--porcelain"], text=True)
+              bad = []
+              for line in out.splitlines():
+                  p = line[3:].strip().strip('"')
+                  if p.startswith(".github/workflows/"):
+                      bad.append(p)
+              return bad
+
+          def run_rust_gates() -> tuple[bool, str]:
+              subprocess.run(["cargo", "fmt", "--all"], check=False)
+              steps = [
+                  ["cargo", "fmt", "--all", "--", "--check"],
+                  ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+                  ["cargo", "test", "--workspace"],
+              ]
+              for s in steps:
+                  proc = subprocess.run(s, capture_output=True, text=True)
+                  if proc.returncode != 0:
+                      tail = (proc.stdout + "\n" + proc.stderr)[-3500:]
+                      return False, f"Command `{' '.join(s)}` failed:\n```\n{tail}\n```"
+              return True, ""
+
+          completed_this_run = []
+
+          for item in queue:
+              # 重新读取最新完成态，确保 batch 模式下前序工单解锁后序依赖
+              fresh = {t["id"]: t for t in parse_tickets()}
+              fresh_seq = {t["seq"]: t for t in fresh.values()}
+              cur = fresh[item["id"]]
+
+              if not ignore_deps:
+                  unmet = [d for d in cur["deps"] if not fresh_seq[d]["done"]]
+                  if unmet:
+                      unmet_ids = [fresh_seq[d]["id"] for d in unmet]
+                      post_comment(
+                          f"⏸️ 工单 `{cur['id']}` 前置依赖尚未完成（待完成：`{', '.join(unmet_ids)}`）。请先执行 `/agent next` 或 `/agent force {cur['id']}`。"
+                      )
+                      sys.exit(1)
+
+              prompt = (
+                  f"你正在维护 Rust 仓库 cua-hub。请严格阅读 `{plan_path}` 中的全局执行红线与编号 `{cur['seq']}`（`{cur['id']}`）的编码契约。\n"
+                  f"本次任务仅允许实施 `{cur['id']}` 一个工单（禁止跨工单提前修改其他编号功能，禁止修改 `.github/workflows/`）。\n"
+                  f"目标白名单文件：{cur['files']}\n"
+                  f"要求：完成代码修改并补充至少 1 条针对该改动的回归单元测试，自行运行 `cargo clippy --all-targets -- -D warnings` 与对应 `cargo test` 确保通过。不要自行执行 git commit 或 git push。"
+              )
+
+              rc = invoke_agent(prompt)
+              bad_files = check_forbidden_edits()
+              if bad_files:
+                  subprocess.run(["git", "reset", "--hard", "HEAD"], check=False)
+                  subprocess.run(["git", "clean", "-fd"], check=False)
+                  post_comment(f"🛑 安全拦截：Agent 尝试修改受保护工作流文件 `{bad_files}`，已自动回滚。")
+                  sys.exit(1)
+
+              ok, gate_err = run_rust_gates()
+              if not ok:
+                  # 给 Agent 一次携带真实编译器报错的自动自愈机会
+                  fix_prompt = (
+                      f"你刚实施的 `{cur['id']}` 未通过独立 Rust 门禁校验，报错如下：\n{gate_err}\n"
+                      f"请仅针对上述编译/Clippy/测试错误进行最小修复（严禁触碰 `.github/workflows/`），不要执行 git commit。"
+                  )
+                  invoke_agent(fix_prompt)
+                  if check_forbidden_edits():
+                      subprocess.run(["git", "reset", "--hard", "HEAD"], check=False)
+                      sys.exit(1)
+                  ok, gate_err = run_rust_gates()
+
+              if not ok:
+                  subprocess.run(["git", "reset", "--hard", "HEAD"], check=False)
+                  subprocess.run(["git", "clean", "-fd"], check=False)
+                  post_comment(
+                      f"❌ **[{cur['id']} 门禁未通过，已安全回滚工作区]**（日志：{run_url}）\n\n{gate_err}"
+                  )
+                  sys.exit(1)
+
+              # 校验确实产生了有效源码改动
+              diff_stat = subprocess.check_output(["git", "status", "--porcelain"], text=True).strip()
+              if not diff_stat:
+                  post_comment(f"⚠️ `[{cur['id']}]` Agent 执行完毕但未产生任何文件变更（日志：{run_url}）。")
+                  sys.exit(1)
+
+              # 先提交代码获取短 SHA，再更新计划表勾选框并 amend 进同一原子提交
+              subprocess.run(["git", "add", "-A"], check=True)
+              subprocess.run(
+                  ["git", "commit", "-m", f"perf({cur['id']}): complete sequential ticket {cur['seq']}"],
+                  check=True,
+              )
+              short_sha = subprocess.check_output(
+                  ["git", "rev-parse", "--short", "HEAD"], text=True
+              ).strip()
+              mark_ticket_done(cur["id"], short_sha)
+              subprocess.run(["git", "add", str(plan_path)], check=True)
+              subprocess.run(["git", "commit", "--amend", "--no-edit"], check=True)
+              final_sha = subprocess.check_output(
+                  ["git", "rev-parse", "--short", "HEAD"], text=True
+              ).strip()
+
+              subprocess.run(["git", "push", "-u", "origin", work_branch], check=True)
+              completed_this_run.append((cur["id"], final_sha, cur["summary"]))
+
+          # 自动创建或更新汇总 PR
+          pr_list = json.loads(
+              subprocess.check_output(
+                  ["gh", "pr", "list", "--repo", repo, "--head", work_branch, "--state", "open", "--json", "number,url"],
+                  text=True,
+              )
+          )
+          if pr_list:
+              pr_url = pr_list[0]["url"]
+              pr_num = pr_list[0]["number"]
+          else:
+              issue_ref = f"\n\nTracking Issue: #{issue_num}" if issue_num else ""
+              pr_url = subprocess.check_output(
+                  [
+                      "gh", "pr", "create", "--repo", repo,
+                      "--base", "main", "--head", work_branch,
+                      "--title", "perf(v0.3): sequential efficiency & hot-path upgrades (UPG-01..12)",
+                      "--body", f"由 `agent-dispatch.yml` 按 `{plan_path}` 严格串行状态机自动执行并通过 Windows `fmt + clippy + test` 三件套门禁。{issue_ref}",
+                  ],
+                  text=True,
+              ).strip()
+              pr_num = pr_url.rstrip("/").split("/")[-1]
+
+          after_tickets = parse_tickets()
+          done_total = sum(1 for t in after_tickets if t["done"])
+          next_ticket = next((t["id"] for t in after_tickets if not t["done"]), None)
+          summary_bullets = "\n".join(
+              f"- ✅ **`{tid}`** (`{sha}`)：{desc}" for tid, sha, desc in completed_this_run
+          )
+          next_hint = (
+              f"👉 手机端直接回复 `/agent next` 可继续自动执行下一棒 **`{next_ticket}`**（总进度 `{done_total}/{len(after_tickets)}`）。"
+              if next_ticket
+              else f"🎉 **全部 `{done_total}/{len(after_tickets)}` 项升级工单已全部绿灯完成！** 请审阅并合入 PR #{pr_num}。"
+          )
+
+          post_comment(
+              f"### 🤖 自动编码交付回执（CLI: `{agent_cli}` · PR: #{pr_num}）\n\n"
+              f"{summary_bullets}\n\n"
+              f"- **独立门禁**：`cargo fmt --check` / `cargo clippy -D warnings` / `cargo test --workspace` 全绿通过\n"
+              f"- **PR 链接**：{pr_url}\n\n"
+              f"{next_hint}"
+          )
+          '@
+
+          $tmpPy = Join-Path $env:RUNNER_TEMP "agent_runner.py"
+          Set-Content -Path $tmpPy -Value $pyCode -Encoding UTF8
+          python $tmpPy
