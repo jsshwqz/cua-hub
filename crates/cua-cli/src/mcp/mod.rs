@@ -823,14 +823,43 @@ mod tests {
         let mut node = sample_ui_node(12, "RadioButton", "Option C");
         node.rect = (200, 300, 80, 30);
 
+        // Default (`verify_crop: false`) never pays the fullscreen screenshot tax.
         assert!(!should_capture_verification_crop(
-            cua_engine_access::Effect::Changed
+            cua_engine_access::Effect::Unverifiable,
+            false
         ));
         assert!(!should_capture_verification_crop(
-            cua_engine_access::Effect::Unchanged
+            cua_engine_access::Effect::Changed,
+            true
+        ));
+        assert!(!should_capture_verification_crop(
+            cua_engine_access::Effect::Unchanged,
+            true
         ));
         assert!(should_capture_verification_crop(
-            cua_engine_access::Effect::Unverifiable
+            cua_engine_access::Effect::Unverifiable,
+            true
+        ));
+
+        // WindowWitness detects child popup open/close and foreground switches in O(1).
+        let base = WindowWitness {
+            foreground_id: Some(100),
+            related_ids: vec![101],
+        };
+        assert!(!window_witness_changed(&base, &base));
+        assert!(window_witness_changed(
+            &base,
+            &WindowWitness {
+                foreground_id: Some(100),
+                related_ids: vec![101, 202],
+            }
+        ));
+        assert!(window_witness_changed(
+            &base,
+            &WindowWitness {
+                foreground_id: Some(300),
+                related_ids: vec![101],
+            }
         ));
 
         // Screen is 1920x1080; target is (200, 300, 80, 30).

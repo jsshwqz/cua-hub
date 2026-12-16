@@ -530,10 +530,48 @@ pub(super) fn append_related_titles_only(
 /// `unverifiable` verification screenshot.
 pub(super) const TARGET_CROP_MARGIN_PX: i32 = 48;
 
-/// Only `Effect::Unverifiable` warrants a verification screenshot; `Changed`
-/// and `Unchanged` are already decided from accessibility state readback.
-pub(super) fn should_capture_verification_crop(effect: cua_engine_access::Effect) -> bool {
-    matches!(effect, cua_engine_access::Effect::Unverifiable)
+/// Lightweight O(1) structural witness of a window's foreground and popup set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct WindowWitness {
+    pub foreground_id: Option<u32>,
+    pub related_ids: Vec<u32>,
+}
+
+pub(super) fn capture_window_witness(window_id: Option<u32>) -> WindowWitness {
+    let windows = cua_io::list_windows(None, false).unwrap_or_default();
+    let foreground_id = windows.iter().find(|w| w.focused).map(|w| w.id);
+    let mut related_ids = if let Some(wid) = window_id {
+        if let Some(win) = windows.iter().find(|w| w.id == wid) {
+            cua_io::related_windows(win.pid, wid, 8)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    related_ids.sort_unstable();
+    WindowWitness {
+        foreground_id,
+        related_ids,
+    }
+}
+
+pub(super) fn window_witness_changed(before: &WindowWitness, after: &WindowWitness) -> bool {
+    before.foreground_id != after.foreground_id || before.related_ids != after.related_ids
+}
+
+/// Only `Effect::Unverifiable` with explicit `verify_crop: true` warrants a
+/// verification screenshot; default (`verify_crop: false`) avoids the implicit
+/// 80-150ms fullscreen capture tax on routine button invokes.
+pub(super) fn should_capture_verification_crop(
+    effect: cua_engine_access::Effect,
+    verify_crop: bool,
+) -> bool {
+    verify_crop && matches!(effect, cua_engine_access::Effect::Unverifiable)
 }
 
 /// Compute a small bounding box around `target_rect` (in physical screen pixels)
@@ -667,12 +705,22 @@ pub(super) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Build the MCP tool response for an accessibility action report:
-/// - For `Changed` and `Unchanged`: returns text only (never captures a screenshot).
-/// - For `Unverifiable`: captures ONLY a small cropped neighborhood around the
-///   target control's rectangle (never a full-screen screenshot).
+/// - Default (`verify_crop: false`): returns text only (zero screenshot tax).
+/// - When `verify_crop: true` and `Effect::Unverifiable`: captures ONLY a small
+///   cropped neighborhood around the target control (preferring target window
+///   capture over fullscreen `capture_primary()`).
 pub(super) fn action_outcome_with_verification_crop(
     message: String,
     report: &cua_engine_access::ActionReport,
+) -> Value {
+    action_outcome_with_options(message, report, None, false)
+}
+
+pub(super) fn action_outcome_with_options(
+    message: String,
+    report: &cua_engine_access::ActionReport,
+    target_window: Option<u32>,
+    verify_crop: bool,
 ) -> Value {
     let target_name = if report.node.name.trim().is_empty() {
         report.node.control_type.as_str()
@@ -685,26 +733,38 @@ pub(super) fn action_outcome_with_verification_crop(
         control_center(report.node.rect),
         cua_io::control::RippleKind::UiaInvoke,
     );
-    if !should_capture_verification_crop(report.effect) {
+    if !should_capture_verification_crop(report.effect, verify_crop) {
         return tool_ok(message);
     }
-    if let Ok(screen) = cua_io::capture_primary() {
+    let captured = target_window
+        .and_then(|wid| cua_io::capture_window(&wid.to_string(), 1920, 90).ok())
+        .and_then(|wc| {
+            let rgba = image::load_from_memory(&wc.frame.observation.image)
+                .ok()?
+                .to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Some(((wc.info.x, wc.info.y), w, h, rgba.into_raw()))
+        })
+        .or_else(|| {
+            cua_io::capture_primary()
+                .ok()
+                .map(|s| (s.origin, s.width, s.height, s.image.into_raw()))
+        });
+    if let Some((origin, width, height, raw)) = captured {
         if let Some(crop) = compute_target_crop_bounds(
-            screen.origin,
-            (screen.width, screen.height),
+            origin,
+            (width, height),
             report.node.rect,
             TARGET_CROP_MARGIN_PX,
         ) {
-            if let Some(cropped_rgba) =
-                crop_rgba_region(screen.image.as_raw(), screen.width, screen.height, crop)
-            {
+            if let Some(cropped_rgba) = crop_rgba_region(&raw, width, height, crop) {
                 let png = encode_rgba_png(crop.2, crop.3, &cropped_rgba);
                 let crop_meta = json!({
                     "text": message,
                     "effect": "unverifiable",
                     "verification_crop": {
-                        "x": screen.origin.0 + crop.0 as i32,
-                        "y": screen.origin.1 + crop.1 as i32,
+                        "x": origin.0 + crop.0 as i32,
+                        "y": origin.1 + crop.1 as i32,
                         "width": crop.2,
                         "height": crop.3,
                         "full_screen": false,
@@ -1823,7 +1883,9 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     std::thread::sleep(std::time::Duration::from_millis(60));
                 }
             }
+            let verify_crop = args["verify_crop"].as_bool().unwrap_or(false);
             let cache_win = resolved.focus_window.or(resolved.node_window);
+            let witness_before = capture_window_witness(cache_win);
             let selector = selector_for_node(&resolved.node);
             let mut invoke_res = cua_engine_access::invoke_resolved_node(cache_win, &resolved.node);
             if invoke_res.is_err() {
@@ -1853,7 +1915,15 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 }
             }
             match invoke_res {
-                Ok(Some(report)) => {
+                Ok(Some(mut report)) => {
+                    if report.effect == cua_engine_access::Effect::Unverifiable
+                        && window_witness_changed(
+                            &witness_before,
+                            &capture_window_witness(cache_win),
+                        )
+                    {
+                        report.effect = cua_engine_access::Effect::Changed;
+                    }
                     if let Some(ref sel) = selector {
                         record_desktop_element_cache(
                             cache_win,
@@ -1862,7 +1932,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             sel,
                         );
                     }
-                    action_outcome_with_verification_crop(
+                    action_outcome_with_options(
                         format!(
                             "invoked {} \"{}\" via accessibility pattern{}",
                             report.node.control_type,
@@ -1870,6 +1940,8 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             effect_note(&report, false)
                         ),
                         &report,
+                        cache_win,
+                        verify_crop,
                     )
                 }
                 Ok(None) => {
@@ -1919,6 +1991,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 None => return tool_err("missing string argument `text`"),
             };
             let background_preferred = args["background_preferred"].as_bool().unwrap_or(false);
+            let verify_crop = args["verify_crop"].as_bool().unwrap_or(false);
             let resolved = match resolve_indexed_node(args, index, "set_element_value") {
                 Ok(r) => r,
                 Err(e) => return e,
@@ -1971,7 +2044,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             sel,
                         );
                     }
-                    action_outcome_with_verification_crop(
+                    action_outcome_with_options(
                         format!(
                             "set {} \"{}\" via Value/EditableText{}",
                             report.node.control_type,
@@ -1979,6 +2052,8 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             effect_note(&report, true)
                         ),
                         &report,
+                        cache_win,
+                        verify_crop,
                     )
                 }
                 Ok(None) => tool_err(format!(
