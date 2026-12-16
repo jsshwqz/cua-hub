@@ -33,6 +33,15 @@ pub fn ripple_radius(progress: f32) -> i32 {
     (8.0 + eased * 30.0).round() as i32
 }
 
+/// Ease-out cubic interpolation for the async 2nd-pointer flight animation.
+pub fn interpolate_flight_point(from: (i32, i32), to: (i32, i32), progress: f32) -> (i32, i32) {
+    let t = progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let x = from.0 as f32 + (to.0 - from.0) as f32 * eased;
+    let y = from.1 as f32 + (to.1 - from.1) as f32 * eased;
+    (x.round() as i32, y.round() as i32)
+}
+
 /// Original 7-vertex twin-wing geometric pointer outline anchored at `(tip_x, tip_y)`.
 pub fn pointer_outer_polygon(tip_x: i32, tip_y: i32) -> [(i32, i32); 7] {
     [
@@ -115,7 +124,23 @@ mod imp {
             kind: RippleKind,
             label: String,
         },
+        AnimateAction {
+            from: (i32, i32),
+            to: (i32, i32),
+            kind: RippleKind,
+            label: String,
+            duration_ms: u64,
+        },
         Hide,
+    }
+
+    struct FlightAnim {
+        from: (i32, i32),
+        to: (i32, i32),
+        kind: RippleKind,
+        label: String,
+        started: Instant,
+        duration_ms: u64,
     }
 
     struct OverlayState {
@@ -176,6 +201,26 @@ mod imp {
                     y,
                     kind,
                     label: label.chars().take(20).collect(),
+                });
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn animate_action(
+            &self,
+            from: (i32, i32),
+            to: (i32, i32),
+            kind: RippleKind,
+            label: &str,
+            duration_ms: u64,
+        ) {
+            if self.alive.load(Ordering::Relaxed) {
+                let _ = self.tx.send(CursorCmd::AnimateAction {
+                    from,
+                    to,
+                    kind,
+                    label: label.chars().take(20).collect(),
+                    duration_ms: duration_ms.clamp(40, 600),
                 });
             }
         }
@@ -261,6 +306,7 @@ mod imp {
             let _ = init_tx.send(true);
 
             let mut msg = MSG::default();
+            let mut active_flight: Option<FlightAnim> = None;
             'event_loop: loop {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_CLOSE || msg.message == WM_DESTROY {
@@ -278,6 +324,7 @@ mod imp {
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
                         CursorCmd::ShowAt { x, y, label } => {
+                            active_flight = None;
                             if let Ok(mut s) = state.lock() {
                                 s.label = if label.is_empty() {
                                     "操控中".to_string()
@@ -296,6 +343,7 @@ mod imp {
                             dirty = true;
                         }
                         CursorCmd::MoveTo { x, y } => {
+                            active_flight = None;
                             if let Ok(mut s) = state.lock() {
                                 s.standby = false;
                                 s.last_pos = (x, y);
@@ -308,6 +356,7 @@ mod imp {
                             moved_pos = Some(overlay_origin_for_cursor(x, y));
                         }
                         CursorCmd::Ripple { x, y, kind, label } => {
+                            active_flight = None;
                             if let Ok(mut s) = state.lock() {
                                 if !label.is_empty() {
                                     s.label = label;
@@ -325,7 +374,38 @@ mod imp {
                             moved_pos = Some(overlay_origin_for_cursor(x, y));
                             dirty = true;
                         }
+                        CursorCmd::AnimateAction {
+                            from,
+                            to,
+                            kind,
+                            label,
+                            duration_ms,
+                        } => {
+                            if let Ok(mut s) = state.lock() {
+                                if !label.is_empty() {
+                                    s.label = label.clone();
+                                }
+                                s.standby = false;
+                                s.last_pos = from;
+                                s.last_activity = Instant::now();
+                                if !s.visible {
+                                    s.visible = true;
+                                    need_show = true;
+                                }
+                            }
+                            moved_pos = Some(overlay_origin_for_cursor(from.0, from.1));
+                            dirty = true;
+                            active_flight = Some(FlightAnim {
+                                from,
+                                to,
+                                kind,
+                                label,
+                                started: Instant::now(),
+                                duration_ms: duration_ms.max(1),
+                            });
+                        }
                         CursorCmd::Hide => {
+                            active_flight = None;
                             if let Ok(mut s) = state.lock() {
                                 s.visible = false;
                                 s.standby = false;
@@ -335,6 +415,27 @@ mod imp {
                             need_hide = true;
                             need_show = false;
                         }
+                    }
+                }
+
+                if let Some(ref flight) = active_flight {
+                    let elapsed = flight.started.elapsed().as_millis() as f32;
+                    let progress = (elapsed / flight.duration_ms as f32).clamp(0.0, 1.0);
+                    let (px, py) =
+                        super::interpolate_flight_point(flight.from, flight.to, progress);
+                    moved_pos = Some(overlay_origin_for_cursor(px, py));
+                    if progress >= 1.0 {
+                        if let Ok(mut s) = state.lock() {
+                            if !flight.label.is_empty() {
+                                s.label = flight.label.clone();
+                            }
+                            s.last_pos = flight.to;
+                            s.ripple_kind = Some(flight.kind);
+                            s.ripple_started = Some(Instant::now());
+                            s.last_activity = Instant::now();
+                        }
+                        dirty = true;
+                        active_flight = None;
                     }
                 }
 
