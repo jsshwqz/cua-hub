@@ -144,13 +144,13 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
-        GetWindowLongPtrW, KillTimer, PeekMessageW, RegisterClassExW, SetLayeredWindowAttributes,
-        SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, LWA_ALPHA, LWA_COLORKEY, MSG, PM_REMOVE,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-        SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        GetWindowLongPtrW, KillTimer, PeekMessageW, PostQuitMessage, RegisterClassExW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+        ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, LWA_ALPHA,
+        LWA_COLORKEY, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+        WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     enum AnnotateCmd {
@@ -402,8 +402,9 @@ mod imp {
                             }
                             AnnotationKind::Step => {
                                 let badge_brush = CreateSolidBrush(color);
-                                let _ = SelectObject(hdc, HGDIOBJ(badge_brush.0));
+                                let prev_brush = SelectObject(hdc, HGDIOBJ(badge_brush.0));
                                 let _ = Ellipse(hdc, left, top, left + 28, top + 28);
+                                let _ = SelectObject(hdc, prev_brush);
                                 let _ = DeleteObject(HGDIOBJ(badge_brush.0));
                                 let num_str = item.step_number.unwrap_or(1).to_string();
                                 let mut wide: Vec<u16> = num_str.encode_utf16().collect();
@@ -423,8 +424,9 @@ mod imp {
                             }
                             AnnotationKind::Card => {
                                 let card_brush = CreateSolidBrush(COLORREF(0x00241E1A));
-                                let _ = SelectObject(hdc, HGDIOBJ(card_brush.0));
+                                let prev_brush = SelectObject(hdc, HGDIOBJ(card_brush.0));
                                 let _ = RoundRect(hdc, left, top, right, bottom, 10, 10);
+                                let _ = SelectObject(hdc, prev_brush);
                                 let _ = DeleteObject(HGDIOBJ(card_brush.0));
                             }
                         }
@@ -457,6 +459,19 @@ mod imp {
             }
 
             let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        if msg == WM_CLOSE {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        if msg == WM_DESTROY {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Arc<Mutex<AnnotateState>>;
+            if !ptr.is_null() {
+                let _ = Box::from_raw(ptr);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            PostQuitMessage(0);
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)

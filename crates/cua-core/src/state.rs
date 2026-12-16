@@ -581,6 +581,18 @@ pub fn step_row_from_record(
     verdict: &str,
     screenshot_path: Option<String>,
 ) -> RunStepRow {
+    step_row_from_record_with_timings(run_id, record, verdict, screenshot_path, None)
+}
+
+/// Convert a `StepRecord` and optional five-stage [`StepTimings`] into a
+/// `RunStepRow` for persistence into `run_steps.timings_json`.
+pub fn step_row_from_record_with_timings(
+    run_id: &str,
+    record: &StepRecord,
+    verdict: &str,
+    screenshot_path: Option<String>,
+    timings: Option<&StepTimings>,
+) -> RunStepRow {
     RunStepRow {
         run_id: run_id.to_string(),
         step_idx: record.index as i64,
@@ -593,7 +605,7 @@ pub fn step_row_from_record(
         error_code: None,
         screenshot_path,
         observation_digest: None,
-        timings_json: None,
+        timings_json: timings.map(StepTimings::to_json_string),
     }
 }
 

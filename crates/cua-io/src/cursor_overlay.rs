@@ -205,7 +205,6 @@ mod imp {
             }
         }
 
-        #[allow(dead_code)]
         pub fn animate_action(
             &self,
             from: (i32, i32),

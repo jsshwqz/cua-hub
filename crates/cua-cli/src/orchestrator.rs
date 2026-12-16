@@ -117,6 +117,48 @@ impl OrchestrateReport {
 }
 
 pub async fn run(opts: OrchestrateOptions) -> Result<OrchestrateReport> {
+    // UPG-10: Zero-LLM instant macro fast path before calling the planner LLM.
+    if cua_router::try_instant_macro(&opts.task).is_some() {
+        let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
+        let report = runner::run_task(RunOptions {
+            task: opts.task.clone(),
+            dry_run: opts.dry_run,
+            yes: opts.yes,
+            allow_high: opts.allow_high,
+            run_dir: Some(run_dir),
+            approver: opts.approver.clone(),
+            supervise: false,
+            ..Default::default()
+        })
+        .await?;
+        let success = report.is_success();
+        let summary = report.summary();
+        return Ok(OrchestrateReport {
+            plan: vec![PlanStep {
+                engine: EngineKind::Vision,
+                goal: opts.task.clone(),
+                save_as: None,
+            }],
+            results: if opts.dry_run {
+                Vec::new()
+            } else {
+                vec![StepExecResult {
+                    engine: EngineKind::Vision,
+                    goal: opts.task,
+                    summary,
+                    success,
+                    attempts: 1,
+                    note: Some("zero-LLM instant macro".to_string()),
+                    artifacts: Some(report.run_dir.clone()),
+                }]
+            },
+            success,
+            run_dir: report.run_dir,
+            dry_run: opts.dry_run,
+            replans_used: 0,
+        });
+    }
+
     let config = OpenAiConfig::from_env()?.with_model(opts.model.clone());
     eprintln!("provider: orchestrator model={}", config.model);
     let http = reqwest::Client::builder()

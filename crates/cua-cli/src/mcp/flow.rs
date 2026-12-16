@@ -531,6 +531,7 @@ pub async fn run_flow(args: &Value) -> Value {
             }));
         }
 
+        super::tools_desktop::reset_step_resolve_ms();
         let exec_start = Instant::now();
         let res = execute_flow_step(
             &op,
@@ -546,12 +547,15 @@ pub async fn run_flow(args: &Value) -> Value {
         )
         .await;
         let exec_ms = exec_start.elapsed().as_millis() as u64;
+        let resolve_ms = super::tools_desktop::take_step_resolve_ms().min(exec_ms);
+        step_timings.resolve_ms = resolve_ms;
+        let active_ms = exec_ms.saturating_sub(resolve_ms);
         match op.as_str() {
-            "extract" | "sense" => step_timings.capture_ms = exec_ms,
+            "extract" | "sense" => step_timings.capture_ms = active_ms,
             "assert" | "wait_for" | "if_dialog" | "confirm_dialog" => {
-                step_timings.verify_ms = exec_ms;
+                step_timings.verify_ms = active_ms;
             }
-            _ => step_timings.inject_ms = exec_ms,
+            _ => step_timings.inject_ms = active_ms,
         }
 
         let ok = !is_err(&res);

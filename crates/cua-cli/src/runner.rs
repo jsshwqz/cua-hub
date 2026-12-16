@@ -156,7 +156,236 @@ impl RunReport {
     }
 }
 
+/// Execute a zero-LLM instant macro (`UPG-10`) through `cua_core::policy::confirm`
+/// and `cua_io::supervise::check_agent_control()`, writing each step (with
+/// five-stage `StepTimings`) to `steps.jsonl` and `state.db`, without invoking
+/// any LLM or first-round screenshot.
+async fn run_instant_macro_with<F>(
+    opts: &RunOptions,
+    instant: cua_router::InstantMacro,
+    resolve_ms: u64,
+    state_db: Option<&StateDb>,
+    mut executor: F,
+) -> Result<RunReport>
+where
+    F: FnMut(&Action) -> cua_core::Result<()>,
+{
+    let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
+    std::fs::create_dir_all(&run_dir)?;
+    let log_path = run_dir.join("steps.jsonl");
+    let mut log_file = std::fs::File::create(&log_path)?;
+    let mut history: Vec<StepRecord> = Vec::new();
+    let task_start = std::time::Instant::now();
+    let mut blocked_actions: u32 = 0;
+
+    let run_id = run_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    if let Some(db) = state_db {
+        let run_row = RunRow {
+            run_id: run_id.clone(),
+            goal: opts.task.clone(),
+            status: "running".to_string(),
+            entry_point: "run_task".to_string(),
+            engine: "instant_macro".to_string(),
+            pause_reason: None,
+            token_usage: 0,
+            started_at: started_at.clone(),
+            ended_at: None,
+            final_verdict: None,
+            summary: None,
+            step_count: 0,
+        };
+        if let Err(e) = db.upsert_run(&run_row) {
+            warn!(error = %e, "failed to persist instant_macro run start to state db");
+        }
+    }
+
+    let mut outcome = Outcome::Completed(format!(
+        "instant_macro:{} ({} action(s), 0 LLM calls)",
+        instant.name,
+        instant.actions.len()
+    ));
+
+    for (idx, action) in instant.actions.into_iter().enumerate() {
+        let mut step_timings = state::StepTimings {
+            resolve_ms: if idx == 0 { resolve_ms } else { 0 },
+            ..Default::default()
+        };
+        let mut record = StepRecord::new(idx as u32, action.clone());
+        eprintln!(
+            "[instant:{idx:02}] {} {}",
+            action.risk().as_str(),
+            describe(&action)
+        );
+
+        if opts.dry_run {
+            record.note = Some(format!("dry_run instant_macro[{}]", instant.name));
+            write_record(&mut log_file, &record)?;
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                "dry_run",
+                None,
+                Some(&step_timings),
+            );
+            history.push(record);
+            outcome = Outcome::DryRun(format!(
+                "instant_macro[{}]: {}",
+                instant.name,
+                describe(&action)
+            ));
+            break;
+        }
+
+        // Gate 1: Safety policy confirmation (never bypassed by instant macros).
+        if let Err(e) = confirm(&action, opts.yes, opts.allow_high, opts.approver.as_ref()).await {
+            blocked_actions += 1;
+            record.note = Some(format!("declined: {e}"));
+            write_record(&mut log_file, &record)?;
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                "declined",
+                None,
+                Some(&step_timings),
+            );
+            history.push(record);
+            outcome = Outcome::Failed(format!("action declined by policy: {e}"));
+            break;
+        }
+
+        // Gate 2: Human takeover / control lease check.
+        if let Err(e) = cua_io::supervise::check_agent_control() {
+            blocked_actions += 1;
+            record.note = Some(format!("blocked: {e}"));
+            write_record(&mut log_file, &record)?;
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                "blocked",
+                None,
+                Some(&step_timings),
+            );
+            history.push(record);
+            outcome = Outcome::Failed(format!("blocked by human control lease: {e}"));
+            break;
+        }
+
+        let inject_start = std::time::Instant::now();
+        let exec_res = executor(&action);
+        step_timings.inject_ms = inject_start.elapsed().as_millis() as u64;
+
+        let verdict = match &exec_res {
+            Ok(()) => {
+                record.note = Some(format!("executed (instant_macro:{})", instant.name));
+                "executed"
+            }
+            Err(e) => {
+                record.note = Some(format!("error: {e}"));
+                "error"
+            }
+        };
+        write_record(&mut log_file, &record)?;
+        persist_step_to_db(
+            state_db,
+            &run_id,
+            &record,
+            verdict,
+            None,
+            Some(&step_timings),
+        );
+        history.push(record);
+
+        if let Err(e) = exec_res {
+            outcome = Outcome::Failed(format!("instant_macro {} failed: {e}", instant.name));
+            break;
+        }
+    }
+
+    let ended_at = chrono::Utc::now().to_rfc3339();
+    let ledger = cua_core::RuntimeLedger {
+        started_at: started_at.clone(),
+        ended_at: ended_at.clone(),
+        duration_ms: task_start.elapsed().as_millis() as u64,
+        token_usage: Default::default(),
+        blocked_actions,
+        human_pauses: 0,
+        healed_elements: 0,
+    };
+
+    if let Some(db) = state_db {
+        let (status, verdict, summary) = match &outcome {
+            Outcome::Completed(s) => ("completed", Some(s.as_str()), s.clone()),
+            Outcome::Failed(s) => ("failed", Some(s.as_str()), s.clone()),
+            Outcome::DryRun(s) => ("dry_run", Some(s.as_str()), s.clone()),
+            Outcome::StepLimit => ("step_limit", None, "step limit reached".to_string()),
+            Outcome::PausedForHuman { reason, prompt } => (
+                "paused",
+                Some(reason.as_str()),
+                format!("{reason}: {prompt}"),
+            ),
+        };
+        if let Err(e) = db.finish_run(
+            &run_id,
+            status,
+            verdict,
+            Some(&summary),
+            history.len() as i64,
+            &ended_at,
+        ) {
+            warn!(error = %e, "failed to persist instant_macro run finish to state db");
+        }
+    }
+
+    let report = RunReport {
+        outcome,
+        run_dir: run_dir.clone(),
+        steps: history.len(),
+        ledger,
+    };
+    std::fs::write(
+        run_dir.join("outcome.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "task": opts.task,
+            "outcome": report.summary(),
+            "steps": report.steps,
+            "token_usage": serde_json::Value::Null,
+            "ledger": report.ledger,
+        }))?,
+    )?;
+    Ok(report)
+}
+
 pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
+    // UPG-10: Zero-LLM instant macro fast path before first screenshot / LLM request.
+    if opts.engine.is_none() || matches!(opts.engine, Some(EngineKind::Vision | EngineKind::Access))
+    {
+        let macro_start = std::time::Instant::now();
+        if let Some(instant) = cua_router::try_instant_macro(&opts.task) {
+            let resolve_ms = macro_start.elapsed().as_millis() as u64;
+            info!(
+                macro_name = instant.name,
+                actions = instant.actions.len(),
+                "matched zero-LLM instant macro"
+            );
+            return run_instant_macro_with(
+                &opts,
+                instant,
+                resolve_ms,
+                state::global_db(),
+                |action| cua_io::apply(action, 1.0),
+            )
+            .await;
+        }
+    }
+
     let decision = match opts.engine {
         Some(kind) => RuleRouter::forced(kind).route(&opts.task),
         None => RuleRouter::new().route(&opts.task),
@@ -300,6 +529,8 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 "感知屏幕 / 请求模型",
             );
         }
+        let mut step_timings = state::StepTimings::default();
+        let capture_start = std::time::Instant::now();
         let (frame, step_before_hash, shot_path_str) = if vision_engine {
             let (frame, hash) = match cached_next_frame.take() {
                 Some(pair) => pair,
@@ -345,13 +576,16 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 Err(e) => tracing::warn!(error = %e, "ui elements build failed"),
             }
         }
+        step_timings.capture_ms = capture_start.elapsed().as_millis() as u64;
 
         inject_hot_context(state_db, &run_id, &mut observation);
 
+        let resolve_start = std::time::Instant::now();
         let action = engine
             .next_action(&opts.task, &observation, &history)
             .await
             .with_context(|| format!("engine failed at step {index}"))?;
+        step_timings.resolve_ms = resolve_start.elapsed().as_millis() as u64;
 
         let mut record = StepRecord::new(index, action.clone());
         eprintln!(
@@ -373,6 +607,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                     &record,
                     "completed",
                     shot_path_str.clone(),
+                    Some(&step_timings),
                 );
                 outcome = Outcome::Completed(summary);
                 break;
@@ -380,7 +615,14 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             Action::Fail { reason } => {
                 record.note = Some(format!("failed: {reason}"));
                 write_record(&mut log_file, &record)?;
-                persist_step_to_db(state_db, &run_id, &record, "failed", shot_path_str.clone());
+                persist_step_to_db(
+                    state_db,
+                    &run_id,
+                    &record,
+                    "failed",
+                    shot_path_str.clone(),
+                    Some(&step_timings),
+                );
                 outcome = Outcome::Failed(reason);
                 break;
             }
@@ -394,6 +636,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                     &record,
                     "paused_human",
                     shot_path_str.clone(),
+                    Some(&step_timings),
                 );
                 let _ = std::fs::write(
                     run_dir.join("pause.json"),
@@ -412,8 +655,16 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 break;
             }
             Action::Wait { ms } => {
+                step_timings.settle_ms = ms;
                 write_record(&mut log_file, &record)?;
-                persist_step_to_db(state_db, &run_id, &record, "wait", shot_path_str.clone());
+                persist_step_to_db(
+                    state_db,
+                    &run_id,
+                    &record,
+                    "wait",
+                    shot_path_str.clone(),
+                    Some(&step_timings),
+                );
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 continue;
             }
@@ -425,6 +676,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                     &record,
                     "screenshot",
                     shot_path_str.clone(),
+                    Some(&step_timings),
                 );
                 continue;
             }
@@ -433,7 +685,14 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
 
         if opts.dry_run {
             write_record(&mut log_file, &record)?;
-            persist_step_to_db(state_db, &run_id, &record, "dry_run", shot_path_str.clone());
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                "dry_run",
+                shot_path_str.clone(),
+                Some(&step_timings),
+            );
             outcome = Outcome::DryRun(describe(&action));
             break;
         }
@@ -448,16 +707,19 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 &record,
                 "declined",
                 shot_path_str.clone(),
+                Some(&step_timings),
             );
             outcome = Outcome::Failed("action declined by user".into());
             break;
         }
 
         if let Action::RunCommand { command, shell, .. } = &action {
+            let inject_start = std::time::Instant::now();
             match cua_io::run_command(command, *shell).await {
                 Ok(out) => record.note = Some(out.to_note()),
                 Err(e) => record.note = Some(format!("error: {e}")),
             }
+            step_timings.inject_ms = inject_start.elapsed().as_millis() as u64;
             record.input_scale = frame.as_ref().map(|f| f.input_scale);
             let verdict = if record
                 .note
@@ -469,7 +731,14 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 "executed"
             };
             write_record(&mut log_file, &record)?;
-            persist_step_to_db(state_db, &run_id, &record, verdict, shot_path_str.clone());
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                verdict,
+                shot_path_str.clone(),
+                Some(&step_timings),
+            );
             engine.on_action_result(&record).await;
             history.push(record);
             continue;
@@ -479,10 +748,12 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             &action,
             Action::InvokeElement { .. } | Action::SetElementValue { .. }
         ) {
+            let inject_start = std::time::Instant::now();
             match execute_semantic_action(&action).await {
                 Ok(note) => record.note = Some(note),
                 Err(e) => record.note = Some(format!("error: {e}")),
             }
+            step_timings.inject_ms = inject_start.elapsed().as_millis() as u64;
             record.input_scale = frame.as_ref().map(|f| f.input_scale);
             let verdict = if record
                 .note
@@ -494,7 +765,14 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 "executed"
             };
             write_record(&mut log_file, &record)?;
-            persist_step_to_db(state_db, &run_id, &record, verdict, shot_path_str.clone());
+            persist_step_to_db(
+                state_db,
+                &run_id,
+                &record,
+                verdict,
+                shot_path_str.clone(),
+                Some(&step_timings),
+            );
             engine.on_action_result(&record).await;
             history.push(record);
             continue;
@@ -514,6 +792,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         if let Some(sup) = &sup {
             sup.set_action_executing(true);
         }
+        let inject_start = std::time::Instant::now();
         let result = tokio::task::spawn_blocking({
             let action = action.clone();
             let scale = frame.as_ref().map(|f| f.input_scale).unwrap_or(1.0);
@@ -521,6 +800,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         })
         .await
         .context("input task panicked")?;
+        step_timings.inject_ms = inject_start.elapsed().as_millis() as u64;
         if let Some(sup) = &sup {
             sup.set_action_executing(false);
         }
@@ -531,13 +811,16 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             Err(e) => record.note = Some(format!("error: {e}")),
         }
 
+        let settle_start = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
+        step_timings.settle_ms = settle_start.elapsed().as_millis() as u64;
 
         let mut step_verdict = match &result {
             Ok(()) => "unverifiable",
             Err(_) => "error",
         };
         if let (Ok(()), Some(before)) = (&result, before_hash) {
+            let verify_start = std::time::Instant::now();
             if let Ok((after_frame, after)) = cua_io::observe_with_hash(opts.max_edge, 80, false) {
                 if after == before {
                     record.note = Some(
@@ -549,10 +832,18 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                 }
                 cached_next_frame = Some((after_frame, after));
             }
+            step_timings.verify_ms = verify_start.elapsed().as_millis() as u64;
         }
 
         write_record(&mut log_file, &record)?;
-        persist_step_to_db(state_db, &run_id, &record, step_verdict, shot_path_str);
+        persist_step_to_db(
+            state_db,
+            &run_id,
+            &record,
+            step_verdict,
+            shot_path_str,
+            Some(&step_timings),
+        );
         engine.on_action_result(&record).await;
         history.push(record);
     }
@@ -684,9 +975,11 @@ fn persist_step_to_db(
     record: &StepRecord,
     verdict: &str,
     screenshot_path: Option<String>,
+    timings: Option<&state::StepTimings>,
 ) {
     let Some(db) = db else { return };
-    let row = state::step_row_from_record(run_id, record, verdict, screenshot_path);
+    let row =
+        state::step_row_from_record_with_timings(run_id, record, verdict, screenshot_path, timings);
     if let Err(e) = db.upsert_step(&row) {
         warn!(error = %e, run_id = run_id, step = record.index, "failed to persist step to state db");
     }
@@ -1250,5 +1543,120 @@ mod elements_tests {
             effective_ui_flags(EngineKind::Vision, false, true),
             (false, true)
         );
+    }
+
+    #[tokio::test]
+    async fn instant_macro_executes_without_llm_and_persists_step_timings() {
+        let tmp =
+            std::env::temp_dir().join(format!("cua-hub-instant-macro-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db = StateDb::open(&tmp.join("state.db")).expect("temp state db");
+
+        let instant =
+            cua_router::try_instant_macro("向下滚动").expect("scroll_down macro should match");
+        let opts = RunOptions {
+            task: "向下滚动".to_string(),
+            yes: true,
+            run_dir: Some(tmp.clone()),
+            supervise: false,
+            ..Default::default()
+        };
+
+        let mut executed: Vec<Action> = Vec::new();
+        let report = run_instant_macro_with(&opts, instant, 3, Some(&db), |a| {
+            executed.push(a.clone());
+            Ok(())
+        })
+        .await
+        .expect("instant macro should succeed");
+
+        assert!(report.is_success(), "report: {:?}", report.outcome);
+        assert_eq!(report.steps, 1);
+        assert_eq!(executed.len(), 1);
+        assert_eq!(report.ledger.token_usage.total_tokens, 0);
+
+        let run_id = tmp.file_name().unwrap().to_str().unwrap();
+        let rows = db.list_steps(run_id).expect("read steps");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verdict, "executed");
+        let timings_str = rows[0]
+            .timings_json
+            .as_deref()
+            .expect("timings_json must be persisted");
+        let timings: state::StepTimings =
+            serde_json::from_str(timings_str).expect("valid StepTimings JSON");
+        assert_eq!(timings.resolve_ms, 3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn instant_macro_enforces_policy_confirm_gate() {
+        let tmp =
+            std::env::temp_dir().join(format!("cua-hub-instant-macro-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db = StateDb::open(&tmp.join("state.db")).expect("temp state db");
+
+        // Medium-risk action with yes=false and no approver must be refused by policy::confirm.
+        let instant = cua_router::InstantMacro {
+            name: "test_medium",
+            actions: vec![Action::RunCommand {
+                command: "touch /tmp/cua-policy-test".to_string(),
+                shell: cua_core::ShellKind::Auto,
+                from_reasoning: false,
+            }],
+        };
+        let opts = RunOptions {
+            task: "test_medium".to_string(),
+            yes: false,
+            allow_high: false,
+            approver: None,
+            run_dir: Some(tmp.clone()),
+            supervise: false,
+            ..Default::default()
+        };
+
+        let mut called = false;
+        let report = run_instant_macro_with(&opts, instant, 1, Some(&db), |_| {
+            called = true;
+            Ok(())
+        })
+        .await
+        .expect("run_instant_macro_with returns failed report on policy decline");
+
+        assert!(!called, "executor must not run when policy declines");
+        assert!(!report.is_success());
+        assert_eq!(report.ledger.blocked_actions, 1);
+
+        let run_id = tmp.file_name().unwrap().to_str().unwrap();
+        let rows = db.list_steps(run_id).expect("read steps");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verdict, "declined");
+        assert!(rows[0].timings_json.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_instant_macro_dry_run_skips_llm_without_api_key() {
+        let tmp =
+            std::env::temp_dir().join(format!("cua-hub-orch-instant-macro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let report = crate::orchestrator::run(crate::orchestrator::OrchestrateOptions {
+            task: "scroll down".to_string(),
+            dry_run: true,
+            run_dir: Some(tmp.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("orchestrator instant macro dry_run should succeed without LLM keys");
+
+        assert!(report.success);
+        assert!(report.dry_run);
+        assert_eq!(report.plan.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

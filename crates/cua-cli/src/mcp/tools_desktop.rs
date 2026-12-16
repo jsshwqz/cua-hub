@@ -853,10 +853,39 @@ pub(super) fn target_error(
     tool_err(payload)
 }
 
+static STEP_RESOLVE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reset the per-step control/window resolution timer accumulator (`UPG-09`).
+pub(super) fn reset_step_resolve_ms() {
+    STEP_RESOLVE_US.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Take the accumulated control/window resolution time in milliseconds for the
+/// current step (`UPG-09`).
+pub(super) fn take_step_resolve_ms() -> u64 {
+    STEP_RESOLVE_US.swap(0, std::sync::atomic::Ordering::Relaxed) / 1_000
+}
+
+struct ResolveTimer(std::time::Instant);
+
+impl ResolveTimer {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl Drop for ResolveTimer {
+    fn drop(&mut self) {
+        let elapsed_us = self.0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        STEP_RESOLVE_US.fetch_add(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Accept a window id (number or numeric string), a `{app,id}` object, or a
 /// title/app selector. A selector must match exactly one window; otherwise the
 /// error carries candidates instead of silently typing into an unrelated app.
 pub(super) fn resolve_window_arg(value: &Value) -> std::result::Result<cua_io::WindowInfo, Value> {
+    let _resolve_timer = ResolveTimer::start();
     let windows = cua_io::list_windows(None, true).map_err(tool_err)?;
 
     if let Some(id) = window_arg_id(value) {
@@ -1094,6 +1123,7 @@ pub(super) fn resolve_indexed_node(
     index: usize,
     tool: &str,
 ) -> Result<ResolvedNode, Value> {
+    let _resolve_timer = ResolveTimer::start();
     if let Some(id) = args["observation_id"].as_str() {
         let Some(obs) = observations::get(id) else {
             return Err(stale_err(format!(

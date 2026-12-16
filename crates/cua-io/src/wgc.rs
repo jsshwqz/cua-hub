@@ -42,7 +42,9 @@ pub(crate) fn bgra_rows_to_rgba_image(
     for y in 0..h {
         let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
         let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
-        for (sp, dp) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        let (src_chunks, _) = src_row.as_chunks::<4>();
+        let (dst_chunks, _) = dst_row.as_chunks_mut::<4>();
+        for (sp, dp) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
             dp[0] = sp[2]; // R
             dp[1] = sp[1]; // G
             dp[2] = sp[0]; // B
@@ -118,7 +120,7 @@ impl WgcThreadCache {
 
 #[cfg(windows)]
 thread_local! {
-    static WGC_CACHE: RefCell<WgcThreadCache> = RefCell::new(WgcThreadCache::default());
+    static WGC_CACHE: RefCell<Option<WgcThreadCache>> = const { RefCell::new(None) };
 }
 
 /// Capture one window's compositor output, or explain which stage failed.
@@ -128,6 +130,7 @@ thread_local! {
 /// startup latency.
 #[cfg(windows)]
 pub fn capture_or_error(hwnd: u32, width: u32, height: u32) -> Result<RgbaImage, String> {
+    use std::collections::hash_map::Entry;
     use windows::core::{Interface as _, HSTRING};
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -163,7 +166,8 @@ pub fn capture_or_error(hwnd: u32, width: u32, height: u32) -> Result<RgbaImage,
     };
 
     WGC_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
+        let mut guard = cell.borrow_mut();
+        let cache = guard.get_or_insert_with(WgcThreadCache::default);
         let now = Instant::now();
         cache.prune_stale(now);
 
@@ -206,8 +210,8 @@ pub fn capture_or_error(hwnd: u32, width: u32, height: u32) -> Result<RgbaImage,
         };
 
         // Ensure we have a live hot capture session for this HWND.
-        if !cache.sessions.contains_key(&hwnd) {
-            cache.evict_lru_if_full(hwnd);
+        cache.evict_lru_if_full(hwnd);
+        if let Entry::Vacant(slot) = cache.sessions.entry(hwnd) {
             let interop: IGraphicsCaptureItemInterop = stage!("capture factory", unsafe {
                 RoGetActivationFactory(&HSTRING::from(
                     "Windows.Graphics.Capture.GraphicsCaptureItem",
@@ -229,16 +233,13 @@ pub fn capture_or_error(hwnd: u32, width: u32, height: u32) -> Result<RgbaImage,
             let session = stage!("capture session", pool.CreateCaptureSession(&item));
             let _ = session.SetIsCursorCaptureEnabled(false);
             stage!("start capture", session.StartCapture());
-            cache.sessions.insert(
-                hwnd,
-                HotCaptureSession {
-                    item,
-                    pool,
-                    session,
-                    size,
-                    last_used: now,
-                },
-            );
+            slot.insert(HotCaptureSession {
+                item,
+                pool,
+                session,
+                size,
+                last_used: now,
+            });
         }
 
         // Acquire the latest frame from the hot pool (recreating if resized).

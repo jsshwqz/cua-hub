@@ -508,9 +508,25 @@ pub fn notify_action_start(label: &str, at: Option<(i32, i32)>) {
     let _ = (label, at);
 }
 
+#[cfg(any(windows, test))]
+fn should_animate_flight(
+    from: Option<(i32, i32)>,
+    to: (i32, i32),
+    motion: control::PointerMotion,
+) -> Option<(i32, i32)> {
+    if motion != control::PointerMotion::Instant {
+        return None;
+    }
+    let from = from?;
+    let dist = (to.0 - from.0).abs().saturating_add((to.1 - from.1).abs());
+    (dist > 8).then_some(from)
+}
+
 /// Notify passive visual HUD of a background UIA control action or perception pulse
 /// without moving the user's physical hardware mouse.
 pub fn notify_uia_action(label: &str, at: Option<(i32, i32)>, kind: RippleKind) {
+    #[cfg(windows)]
+    let from = fallback_virtual_xy();
     if let Some((x, y)) = at {
         remember_virtual_xy(x, y);
     }
@@ -532,8 +548,14 @@ pub fn notify_uia_action(label: &str, at: Option<(i32, i32)>, kind: RippleKind) 
                 }
                 if control::visual_cursor_enabled() {
                     if let Some(cursor) = &hud.cursor {
-                        if let Some((x, y)) = at.or_else(fallback_virtual_xy) {
-                            cursor.trigger_ripple(x, y, kind, label);
+                        if let Some((x, y)) = at.or(from) {
+                            if let Some(start) =
+                                should_animate_flight(from, (x, y), control::current_prefs().motion)
+                            {
+                                cursor.animate_action(start, (x, y), kind, label, 160);
+                            } else {
+                                cursor.trigger_ripple(x, y, kind, label);
+                            }
                         }
                     }
                 }
@@ -582,6 +604,8 @@ pub fn notify_cursor_step(x: i32, y: i32) {
 }
 
 pub fn notify_click_ripple(x: i32, y: i32, kind: RippleKind, label: &str) {
+    #[cfg(windows)]
+    let from = fallback_virtual_xy();
     remember_virtual_xy(x, y);
     #[cfg(windows)]
     if control::current_visual_mode() != control::VisualMode::Off {
@@ -593,7 +617,13 @@ pub fn notify_click_ripple(x: i32, y: i32, kind: RippleKind, label: &str) {
             }
             if control::visual_cursor_enabled() {
                 if let Some(cursor) = &hud.cursor {
-                    cursor.trigger_ripple(x, y, kind, label);
+                    if let Some(start) =
+                        should_animate_flight(from, (x, y), control::current_prefs().motion)
+                    {
+                        cursor.animate_action(start, (x, y), kind, label, 160);
+                    } else {
+                        cursor.trigger_ripple(x, y, kind, label);
+                    }
                 }
             }
         }
@@ -854,6 +884,31 @@ mod tests {
         assert_eq!(clamp_position(100, 100, 380, 46, 1920, 1080), (100, 100));
         // Degenerate tiny screen: never negative.
         assert_eq!(clamp_position(10, 10, 380, 46, 100, 20), (0, 0));
+    }
+
+    #[test]
+    fn should_animate_flight_only_on_instant_motion_and_distance_over_8px() {
+        use crate::control::PointerMotion;
+        assert_eq!(
+            should_animate_flight(Some((100, 100)), (105, 103), PointerMotion::Instant),
+            None,
+            "manhattan distance 8px should fall back to ripple"
+        );
+        assert_eq!(
+            should_animate_flight(Some((100, 100)), (105, 104), PointerMotion::Instant),
+            Some((100, 100)),
+            "manhattan distance 9px in Instant mode should animate flight"
+        );
+        assert_eq!(
+            should_animate_flight(Some((100, 100)), (400, 300), PointerMotion::Smooth),
+            None,
+            "Smooth mode already moves visibly and should not trigger flight"
+        );
+        assert_eq!(
+            should_animate_flight(None, (400, 300), PointerMotion::Instant),
+            None,
+            "without prior virtual cursor position, fall back to ripple"
+        );
     }
 
     #[test]
