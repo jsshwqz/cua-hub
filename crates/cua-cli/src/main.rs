@@ -36,6 +36,15 @@ struct Cli {
 enum Command {
     /// Check display capture, input injection and model configuration.
     Doctor,
+    /// Run offline hot-path micro-benchmarks and report p50 / p95 / max latency in ms.
+    Bench {
+        /// Number of benchmark rounds per workload.
+        #[arg(long, default_value_t = 30)]
+        rounds: usize,
+        /// Emit machine-readable JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Capture the primary display to a PNG file.
     Capture {
         #[arg(default_value = "capture.png")]
@@ -586,6 +595,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Doctor => doctor(),
+        Command::Bench { rounds, json } => cmd_bench(rounds, json),
         Command::Capture { output } => capture(&output),
         Command::Click {
             x,
@@ -1528,6 +1538,120 @@ fn build_mcp_config_json(
     }
 }
 
+fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((pct / 100.0) * (sorted.len().saturating_sub(1) as f64)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn bench_workload(name: &str, rounds: usize, mut f: impl FnMut()) -> serde_json::Value {
+    let n = rounds.max(1);
+    let mut samples_ms = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        f();
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = percentile_ms(&samples_ms, 50.0);
+    let p95 = percentile_ms(&samples_ms, 95.0);
+    let max = *samples_ms.last().unwrap_or(&0.0);
+    serde_json::json!({
+        "workload": name,
+        "rounds": n,
+        "p50_ms": (p50 * 1000.0).round() / 1000.0,
+        "p95_ms": (p95 * 1000.0).round() / 1000.0,
+        "max_ms": (max * 1000.0).round() / 1000.0,
+    })
+}
+
+fn cmd_bench(rounds: usize, json_out: bool) -> Result<()> {
+    use cua_router::{Router as _, RuleRouter};
+
+    let router = RuleRouter::new();
+    let r_route = bench_workload("router_route", rounds, || {
+        let _ = router.route("打开记事本输入 hello 并点击保存");
+    });
+
+    let r_elements = bench_workload("elements_observe_diff", rounds, || {
+        let mut snap = cua_engine_access::UiSnapshot {
+            nodes: (0..40)
+                .map(|i| cua_engine_access::UiNode {
+                    index: i,
+                    depth: 1,
+                    control_type: "Button".into(),
+                    name: format!("Btn {i}"),
+                    automation_id: format!("id_{i}"),
+                    rect: (i as i32 * 20, 10, 60, 28),
+                    signature: format!("/0:Window/{i}:Button#id_{i}"),
+                    value: String::new(),
+                    actions: vec!["Invoke".into()],
+                    focused: i == 0,
+                    selected: false,
+                    checked: None,
+                })
+                .collect(),
+            truncated: false,
+            unreadable: Vec::new(),
+        };
+        let _ = elements::observe_group(
+            77_001,
+            vec![elements::TreePart {
+                window_id: 77_001,
+                title: "BenchWindow".into(),
+                related: false,
+                snapshot: &mut snap,
+            }],
+            false,
+        );
+    });
+
+    let r_timings = bench_workload("step_timings_serde", rounds, || {
+        let t = cua_core::state::StepTimings {
+            resolve_ms: 4,
+            capture_ms: 5,
+            inject_ms: 12,
+            settle_ms: 15,
+            verify_ms: 2,
+        };
+        let s = t.to_json_string();
+        let _: cua_core::state::StepTimings = serde_json::from_str(&s).unwrap_or_default();
+    });
+
+    let results = vec![r_route, r_elements, r_timings];
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "rounds": rounds.max(1),
+                "benchmarks": results,
+            }))?
+        );
+    } else {
+        println!(
+            "CUA-Hub Offline Hot-Path Benchmark ({} rounds)\n{:<24} {:>10} {:>10} {:>10}",
+            rounds.max(1),
+            "WORKLOAD",
+            "p50 (ms)",
+            "p95 (ms)",
+            "max (ms)"
+        );
+        println!("{}", "-".repeat(58));
+        for row in &results {
+            println!(
+                "{:<24} {:>10.3} {:>10.3} {:>10.3}",
+                row["workload"].as_str().unwrap_or(""),
+                row["p50_ms"].as_f64().unwrap_or(0.0),
+                row["p95_ms"].as_f64().unwrap_or(0.0),
+                row["max_ms"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
@@ -1569,5 +1693,14 @@ mod cli_tests {
         assert!(ps.contains("cua-driver-serve"));
         assert!(ps.contains("DSH-CuaDriver-Daemon"));
         assert!(ps.contains("cua-hub-serve"));
+    }
+
+    #[test]
+    fn bench_percentile_ms_computes_p50_p95_max() {
+        let samples: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        assert!((percentile_ms(&samples, 50.0) - 50.0).abs() < 1.5);
+        assert!((percentile_ms(&samples, 95.0) - 95.0).abs() < 1.5);
+        assert!((percentile_ms(&samples, 100.0) - 100.0).abs() < 0.01);
+        assert_eq!(percentile_ms(&[], 50.0), 0.0);
     }
 }

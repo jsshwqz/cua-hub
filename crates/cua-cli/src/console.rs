@@ -548,6 +548,7 @@ mod tests {
             error_code: None,
             screenshot_path: None,
             observation_digest: None,
+            timings_json: None,
         })
         .unwrap();
 
