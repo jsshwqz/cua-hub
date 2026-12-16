@@ -1668,25 +1668,37 @@ mod imp {
         node: &UiNode,
     ) -> Result<Option<ActionReport>> {
         use windows::Win32::UI::Accessibility::{IUIAutomationInvokePattern, UIA_InvokePatternId};
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
         let pattern: windows::core::Result<IUIAutomationInvokePattern> =
             unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) };
         match pattern {
             Ok(p) => {
-                // Read the control before the action so that "the pattern
-                // answered" and "the control did something" can be told apart
-                // afterwards without asking for a screenshot.
+                // Read the control and foreground HWND before the action so
+                // focus/dialog transitions register as Changed in O(1) without
+                // paying EFFECT_SETTLE_MS or a verification screenshot.
                 let before = state_of(element);
+                let fg_before = unsafe { GetForegroundWindow() }.0 as usize;
                 unsafe { p.Invoke() }
                     .map_err(|e| Error::Capture(format!("UIA Invoke failed: {e}")))?;
+                let fg_after = unsafe { GetForegroundWindow() }.0 as usize;
                 let mut after = state_of(element);
-                let mut effect = judge_effect(Some(&before), Some(&after));
+                let mut effect = if fg_after != 0 && fg_after != fg_before {
+                    Effect::Changed
+                } else {
+                    judge_effect(Some(&before), Some(&after))
+                };
                 if effect == Effect::Unchanged {
                     // A provider that updates on the next paint can look
                     // untouched to an immediate read, so give it one short wait.
                     std::thread::sleep(std::time::Duration::from_millis(EFFECT_SETTLE_MS));
+                    let fg_settled = unsafe { GetForegroundWindow() }.0 as usize;
                     after = state_of(element);
-                    effect = judge_effect(Some(&before), Some(&after));
+                    effect = if fg_settled != 0 && fg_settled != fg_before {
+                        Effect::Changed
+                    } else {
+                        judge_effect(Some(&before), Some(&after))
+                    };
                 }
                 Ok(Some(ActionReport {
                     node: node.clone(),
