@@ -64,7 +64,7 @@
 | **09 · `UPG-09`** | `[x]` (e30dc6c) | `06, 07` | Batch 3（P1） | `crates/cua-core/src/state.rs:31-44` `crates/cua-cli/src/mcp/flow.rs:341` `crates/cua-cli/src/main.rs` | **五段式耗时遥测与基准套件**：落盘 `resolve / capture / inject / settle / verify` 毫秒明细至 `run_steps.timings_json`，新增 `cua-hub bench` 输出 30 轮 `p50 / p95` 报表 | 
 | **10 · `UPG-10`** | `[x]` (424cde2) | `07` | Batch 3（P1） | `crates/cua-router/src/lib.rs` `crates/cua-cli/src/skill_compiler.rs:20-40` `crates/cua-cli/src/mcp/super_tools.rs:285-299` | **零模型语法短路与微技能自荐**：高频滚屏/切窗/网页导航 `< 2 ms` 直编动作过风险门；`CompiledSkill` 记录 `target_app`，`sense` 自动附带匹配微技能提示 | 
 | **11 · `UPG-11`** | `[x]` (1d85d79) | `02, 04, 08` | Batch 4（P2） | `crates/cua-engine-browser/src/system1.rs` `crates/cua-cli/src/mcp/flow.rs` | **跨桌面与网页统一 `System 1` 快脑**：`run_flow` 新增 `op: "sub_goal"`，复用 Top-50 纯文本编号候选表在进程内自闭环 3\~6 步常规操作，高危词根熔断、低置信度回落宿主 | 
-| **12 · `UPG-12`** | `[ ]` | `01, 03, 08` | Batch 4（P2） | `crates/cua-io/src/annotate_overlay.rs`（新增） `crates/cua-io/src/lib.rs` `crates/cua-cli/src/mcp/super_tools.rs` `crates/cua-cli/src/mcp/flow.rs` | **Win32 穿透防截屏批注 `annotate`**：绘制 `box / circle / arrow / step / card` 自动贴合 `index:N` 控件矩形，严禁覆盖 `IsPassword` 密码框，支持物理 `Esc` 一键清屏 | 
+| **12 · `UPG-12`** | `[x]` (aba7d3d) | `01, 03, 08` | Batch 4（P2） | `crates/cua-io/src/annotate_overlay.rs`（新增） `crates/cua-io/src/lib.rs` `crates/cua-cli/src/mcp/super_tools.rs` `crates/cua-cli/src/mcp/flow.rs` | **Win32 穿透防截屏批注 `annotate`**：绘制 `box / circle / arrow / step / card` 自动贴合 `index:N` 控件矩形，严禁覆盖 `IsPassword` 密码框，支持物理 `Esc` 一键清屏 | 
 
 ## 三、 按编号逐项实施细则（01 \~ 12 编码契约）
 
