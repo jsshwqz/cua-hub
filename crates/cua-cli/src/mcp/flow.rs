@@ -18,6 +18,68 @@ pub const MAX_FLOW_STEPS: usize = 30;
 pub const DEFAULT_FLOW_SETTLE_MS: u64 = 60;
 pub const MAX_FLOW_SETTLE_MS: u64 = 5_000;
 pub const MAX_WAIT_MS: u64 = 60_000;
+const SETTLE_PROBE_STEP_MS: u64 = 15;
+
+/// Effective inter-step settle budget: pure value/text/key steps only need a
+/// brief 5ms yield, while click/invoke/navigate steps poll every 15ms and exit
+/// early as soon as the target window's structural hash stabilizes.
+pub(crate) fn effective_settle_budget_ms(budget_ms: u64, prev_op: Option<&str>) -> u64 {
+    if matches!(prev_op, Some("set_value" | "type" | "key" | "fill_form")) {
+        budget_ms.min(5)
+    } else {
+        budget_ms
+    }
+}
+
+async fn settle_until_ui_ready(window_arg: Option<&Value>, budget_ms: u64, prev_op: Option<&str>) {
+    let budget = effective_settle_budget_ms(budget_ms, prev_op);
+    if budget == 0 {
+        return;
+    }
+    if budget <= SETTLE_PROBE_STEP_MS {
+        tokio::time::sleep(std::time::Duration::from_millis(budget)).await;
+        return;
+    }
+
+    let target_win_id = window_arg.and_then(window_arg_id);
+    let probe_hash = |win_id: Option<u32>| -> Option<u64> {
+        let wid = win_id?;
+        let wins = cua_io::list_windows(None, false).ok()?;
+        let win = wins.into_iter().find(|w| w.id == wid)?;
+        Some(super::tools_desktop::window_structural_hash(&win))
+    };
+
+    let deadline = Instant::now() + std::time::Duration::from_millis(budget);
+    let mut prev_hash = probe_hash(target_win_id);
+    let mut stable_ticks = 0u8;
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = remaining.min(std::time::Duration::from_millis(SETTLE_PROBE_STEP_MS));
+        if step.is_zero() {
+            break;
+        }
+        tokio::time::sleep(step).await;
+        let cur_hash = probe_hash(target_win_id);
+        match (prev_hash, cur_hash) {
+            (Some(a), Some(b)) if a == b => {
+                stable_ticks += 1;
+                if stable_ticks >= 1 {
+                    break;
+                }
+            }
+            (None, None) => {
+                // No window handle to probe (e.g., browser-only or headless):
+                // exit after one probe tick rather than sleeping the full budget.
+                break;
+            }
+            _ => {
+                prev_hash = cur_hash;
+                stable_ticks = 0;
+            }
+        }
+    }
+}
 
 static NEXT_FLOW_PAUSE_ID: AtomicU64 = AtomicU64::new(1);
 static PAUSED_FLOWS: Mutex<Option<HashMap<String, PausedFlow>>> = Mutex::new(None);
@@ -380,7 +442,8 @@ pub async fn run_flow(args: &Value) -> Value {
         }
 
         if idx > 0 && settle_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+            let prev_op = steps_arr.get(idx - 1).and_then(step_op);
+            settle_until_ui_ready(active_window.as_ref(), settle_ms, prev_op.as_deref()).await;
         }
 
         let op = step_op(step).unwrap_or_default();

@@ -79,6 +79,22 @@ impl Router for RuleRouter {
         ];
         // Narrow accessibility / UI automation hints.
         let access_hints = ["无障碍", "accessibility", "uia", "at-spi", "控件"];
+        // Pixel/canvas/game workloads that genuinely require Vision first.
+        let vision_hints = [
+            "canvas",
+            "画布",
+            "画图",
+            "游戏",
+            "game",
+            "像素",
+            "pixel",
+            "photoshop",
+            "blender",
+            "opengl",
+            "directx",
+            "看图",
+            "截图识别",
+        ];
 
         if code_hints.iter().any(|h| t.contains(h)) {
             return RoutingDecision {
@@ -101,11 +117,18 @@ impl Router for RuleRouter {
                 reason: "task mentions accessibility or UI controls".into(),
             };
         }
+        if vision_hints.iter().any(|h| t.contains(h)) {
+            return RoutingDecision {
+                kind: EngineKind::Vision,
+                fallbacks: vec![EngineKind::Access],
+                reason: "task mentions canvas, game, or pixel-only UI".into(),
+            };
+        }
 
         RoutingDecision {
-            kind: EngineKind::Vision,
-            fallbacks: vec![],
-            reason: "default: screenshot + vision model".into(),
+            kind: EngineKind::Access,
+            fallbacks: vec![EngineKind::Vision],
+            reason: "default: text-first accessibility tree with vision fallback".into(),
         }
     }
 }
@@ -133,9 +156,18 @@ mod tests {
     }
 
     #[test]
-    fn generic_task_routes_to_vision() {
+    fn generic_task_routes_to_access() {
         let d = RuleRouter::new().route("打开记事本输入 hello");
-        assert_eq!(d.kind, EngineKind::Vision);
+        assert_eq!(d.kind, EngineKind::Access);
+        assert_eq!(d.fallbacks, vec![EngineKind::Vision]);
+    }
+
+    #[test]
+    fn canvas_or_game_task_routes_to_vision() {
+        let d1 = RuleRouter::new().route("在画布上绘制一个红色矩形");
+        assert_eq!(d1.kind, EngineKind::Vision);
+        let d2 = RuleRouter::new().route("play the pixel game and click start");
+        assert_eq!(d2.kind, EngineKind::Vision);
     }
 
     #[test]

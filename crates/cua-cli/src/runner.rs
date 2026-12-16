@@ -106,7 +106,7 @@ impl Default for RunOptions {
             model: None,
             max_edge: 1568,
             run_dir: None,
-            settle_ms: 600,
+            settle_ms: 150,
             ui_tree: false,
             ui_elements: false,
             supervise: true,
