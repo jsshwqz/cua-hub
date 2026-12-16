@@ -28,7 +28,7 @@
 //! Non-Windows platforms get a no-op implementation with the same API.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::sync::Arc;
 
 use crate::control::{ControlOwner, ControlPolicy};
@@ -50,6 +50,9 @@ pub struct TakeoverState {
     /// Milliseconds without human input after which the agent auto-resumes.
     #[cfg_attr(not(windows), allow(dead_code))]
     idle_auto_resume_ms: AtomicU64,
+    /// `false` if low-level hook installation failed or the hook pump exited
+    /// unexpectedly while supervision was active.
+    hooks_healthy: AtomicBool,
 }
 
 pub const RUNNING: u8 = 0;
@@ -72,6 +75,7 @@ impl TakeoverState {
             manual_hold: AtomicBool::new(false),
             last_human: AtomicU64::new(0),
             idle_auto_resume_ms: AtomicU64::new(IDLE_AUTO_RESUME_MS),
+            hooks_healthy: AtomicBool::new(true),
         }
     }
 
@@ -181,6 +185,21 @@ impl TakeoverState {
         self.status.store(STOPPED, Ordering::Relaxed);
     }
 
+    /// Returns `false` if low-level hook installation failed or the hook loop
+    /// exited abnormally while supervision was active.
+    pub fn hooks_healthy(&self) -> bool {
+        self.hooks_healthy.load(Ordering::Relaxed)
+    }
+
+    /// Marks the low-level hooks as degraded and hands control to the human
+    /// operator so the agent cannot run unsupervised without a live kill-switch.
+    pub fn mark_hooks_degraded(&self) {
+        self.hooks_healthy.store(false, Ordering::Relaxed);
+        if !self.is_stopped() {
+            self.hand_to_human();
+        }
+    }
+
     /// Resumes when the human has been idle past the threshold (only under
     /// [`ControlPolicy::AutoYield`] when `manual_hold` is not engaged).
     pub fn auto_resume_if_idle(&self) -> bool {
@@ -198,6 +217,45 @@ impl TakeoverState {
             return true;
         }
         false
+    }
+}
+
+/// Fail-safe RAII guard for the low-level hook message loop.
+///
+/// If the hook thread panics or exits unexpectedly while supervision is active
+/// and the task is not already `STOPPED`, this guard automatically hands
+/// control back to the human (`hand_to_human()`) and marks hooks degraded.
+#[cfg(any(windows, test))]
+struct HookLoopGuard {
+    state: Arc<TakeoverState>,
+    supervision_active: fn() -> bool,
+}
+
+#[cfg(any(windows, test))]
+impl HookLoopGuard {
+    #[cfg(windows)]
+    fn new(state: Arc<TakeoverState>) -> Self {
+        Self {
+            state,
+            supervision_active: crate::supervise::supervision_enabled,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_supervision_check(state: Arc<TakeoverState>, supervision_active: fn() -> bool) -> Self {
+        Self {
+            state,
+            supervision_active,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for HookLoopGuard {
+    fn drop(&mut self) {
+        if !self.state.is_stopped() && (self.supervision_active)() {
+            self.state.mark_hooks_degraded();
+        }
     }
 }
 
@@ -219,7 +277,7 @@ pub use imp::spawn_takeover_shared;
 
 #[cfg(windows)]
 mod imp {
-    use super::{is_injected_mouse_event, now_ms, TakeoverState};
+    use super::{is_injected_mouse_event, now_ms, HookLoopGuard, TakeoverState};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -230,8 +288,9 @@ mod imp {
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT,
-        LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
+        CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+        SetWindowsHookExW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+        MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
         WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
     };
 
@@ -345,10 +404,28 @@ mod imp {
         // Shared state is published through a process-global so the hook
         // callbacks (which only receive a code/wparam/lparam) can reach it.
         super::publish_state(state.clone());
+        // Fail-safe guard: if this loop ever exits unexpectedly while
+        // supervision is active, hand control back to the human immediately.
+        let _loop_guard = HookLoopGuard::new(state.clone());
 
         unsafe {
-            let _kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
-            let _mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
+            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
+            if let Err(ref err) = kb_hook {
+                tracing::error!(
+                    error = %err,
+                    "failed to install WH_KEYBOARD_LL takeover hook; marking hooks degraded"
+                );
+                state.mark_hooks_degraded();
+            }
+            if let Err(ref err) = mouse_hook {
+                tracing::error!(
+                    error = %err,
+                    "failed to install WH_MOUSE_LL takeover hook; marking hooks degraded"
+                );
+                state.mark_hooks_degraded();
+            }
+            let _keep_hooks = (kb_hook, mouse_hook);
 
             // Manual overrides:
             // - Ctrl+Alt+M toggles Human/AI control lease
@@ -395,10 +472,7 @@ mod imp {
 
             let mut msg = MSG::default();
             loop {
-                // Poll with PeekMessageW rather than blocking in GetMessageW:
-                // low-level hooks are dispatched through this pump either way,
-                // and polling lets us re-check idle auto-resume every tick even
-                // when the human leaves no pending messages behind.
+                // Drain all queued messages (hotkeys + low-level hook callbacks).
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_HOTKEY {
                         match msg.wParam.0 as i32 {
@@ -444,7 +518,10 @@ mod imp {
                     nudge_modifier_release();
                 }
 
-                std::thread::sleep(Duration::from_millis(40));
+                // Event-driven wait: wakes immediately (<0.1ms) on any input
+                // or queued message while still timing out every 40ms to check
+                // idle auto-resume.
+                let _ = MsgWaitForMultipleObjectsEx(None, 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }
@@ -652,5 +729,55 @@ mod tests {
         assert!(is_injected_mouse_event(0x01)); // LLMHF_INJECTED
         assert!(is_injected_mouse_event(0x02)); // LLMHF_LOWER_IL_INJECTED
         assert!(!is_injected_mouse_event(0x10)); // LLKHF_INJECTED is keyboard-only
+    }
+
+    #[test]
+    fn hook_loop_guard_locks_agent_to_human_on_abnormal_exit() {
+        let st = Arc::new(TakeoverState::new());
+        assert!(st.hooks_healthy());
+        assert_eq!(st.owner(), ControlOwner::Agent);
+
+        {
+            let _guard = HookLoopGuard::with_supervision_check(st.clone(), || true);
+            // Simulate hook thread unwinding / exiting unexpectedly while running.
+        }
+
+        assert!(!st.hooks_healthy());
+        assert_eq!(st.status(), PAUSED);
+        assert!(st.is_manual_hold());
+        assert_eq!(st.owner(), ControlOwner::Human);
+
+        // When supervision is inactive, guard drop must not hijack a running task.
+        let st_unsupervised = Arc::new(TakeoverState::new());
+        {
+            let _guard = HookLoopGuard::with_supervision_check(st_unsupervised.clone(), || false);
+        }
+        assert!(st_unsupervised.hooks_healthy());
+        assert_eq!(st_unsupervised.status(), RUNNING);
+
+        // A stopped task stays STOPPED even if the guard drops under supervision.
+        let st_stopped = Arc::new(TakeoverState::new());
+        st_stopped.stop();
+        {
+            let _guard = HookLoopGuard::with_supervision_check(st_stopped.clone(), || true);
+        }
+        assert_eq!(st_stopped.status(), STOPPED);
+        assert!(st_stopped.hooks_healthy());
+    }
+
+    #[test]
+    fn mark_hooks_degraded_hands_control_to_human_unless_stopped() {
+        let st = TakeoverState::new();
+        assert!(st.hooks_healthy());
+        st.mark_hooks_degraded();
+        assert!(!st.hooks_healthy());
+        assert_eq!(st.status(), PAUSED);
+        assert!(st.is_manual_hold());
+
+        let stopped = TakeoverState::new();
+        stopped.stop();
+        stopped.mark_hooks_degraded();
+        assert!(!stopped.hooks_healthy());
+        assert_eq!(stopped.status(), STOPPED);
     }
 }
