@@ -125,12 +125,33 @@ fn plan_pointer(
 /// A mover that cannot move — no display, no permission, a rejected coordinate —
 /// is logged and dropped. The action it was decorating still runs, which is the
 /// whole reason the hint is allowed to exist.
+/// Resolve the pointer dwell duration for CDP cursor hints.
+/// Default (`Instant`) returns `Duration::ZERO` (0 ms) to avoid blocking every
+/// browser click; setting `CUA_HUB_POINTER_MOTION=smooth` restores the 300 ms
+/// teach-mode dwell.
+pub(crate) fn pointer_dwell_duration() -> Duration {
+    match std::env::var("CUA_HUB_POINTER_MOTION") {
+        Ok(val)
+            if matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "smooth" | "teach" | "visible" | "glide"
+            ) =>
+        {
+            POINTER_DWELL
+        }
+        _ => Duration::ZERO,
+    }
+}
+
 async fn park_cursor(mover: &PointerMover, point: cua_core::Point) -> bool {
     if let Err(why) = mover(point) {
         tracing::warn!("pointer hint failed ({why}); acting anyway");
         return false;
     }
-    tokio::time::sleep(POINTER_DWELL).await;
+    let dwell = pointer_dwell_duration();
+    if !dwell.is_zero() {
+        tokio::time::sleep(dwell).await;
+    }
     true
 }
 

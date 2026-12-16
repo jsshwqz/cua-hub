@@ -63,6 +63,14 @@ fn click_ripple_kind(button: MouseButton, double: bool) -> RippleKind {
     }
 }
 
+pub(crate) fn click_timings_ms(prefs: &control::ControlPreferences) -> (u64, u64) {
+    if prefs.motion == PointerMotion::Smooth {
+        (prefs.click_dwell_ms.max(25), 40)
+    } else {
+        (10, 12)
+    }
+}
+
 fn move_mouse_animated<D: InputDevice + MousePosReader>(
     device: &mut D,
     x: i32,
@@ -162,11 +170,7 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             // shows up as "the click landed where the cursor used to be". Give
             // the move a frame (or teach dwell) before pressing.
             let prefs = control::current_prefs();
-            let dwell = if prefs.motion == PointerMotion::Smooth {
-                prefs.click_dwell_ms.max(25)
-            } else {
-                25
-            };
+            let (dwell, hold) = click_timings_ms(&prefs);
             std::thread::sleep(Duration::from_millis(dwell));
             crate::supervise::check_agent_control()?;
             crate::supervise::notify_click_ripple(
@@ -177,10 +181,16 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             );
             let btn = map_button(*button);
             if *double {
-                press_release(&mut enigo, btn, 40)?;
-                std::thread::sleep(Duration::from_millis(60));
+                press_release(&mut enigo, btn, hold)?;
+                std::thread::sleep(Duration::from_millis(
+                    if prefs.motion == PointerMotion::Instant {
+                        25
+                    } else {
+                        60
+                    },
+                ));
             }
-            press_release(&mut enigo, btn, 40)?;
+            press_release(&mut enigo, btn, hold)?;
         }
         Action::Drag { from, to } => {
             let (x1, y1) = phys(*from, scale);
@@ -920,5 +930,15 @@ mod tests {
         control::reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn instant_mode_compresses_click_dwell_and_hold() {
+        let mut prefs = control::ControlPreferences::default();
+        assert_eq!(prefs.motion, PointerMotion::Instant);
+        assert_eq!(click_timings_ms(&prefs), (10, 12));
+
+        prefs.motion = PointerMotion::Smooth;
+        assert_eq!(click_timings_ms(&prefs), (55, 40));
     }
 }

@@ -62,10 +62,10 @@ impl ControlOwner {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PointerMotion {
     /// Smooth eased cursor glide so the user can follow and learn every step.
-    #[default]
     #[serde(rename = "smooth")]
     Smooth,
-    /// Direct teleportation to target coordinates with no glide delay.
+    /// Direct teleportation to target coordinates with no glide delay (default).
+    #[default]
     #[serde(rename = "instant")]
     Instant,
 }
@@ -166,7 +166,7 @@ impl Default for ControlPreferences {
     fn default() -> Self {
         Self {
             policy: ControlPolicy::AutoYield,
-            motion: PointerMotion::Smooth,
+            motion: PointerMotion::Instant,
             visual_cursor: true,
             visual_mode: VisualMode::Ambient,
             auto_resume_ms: 2500,
@@ -668,14 +668,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&tmp);
         std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
         reset_for_tests();
+        assert_eq!(current_prefs().motion, PointerMotion::Instant);
 
         let p1 = toggle_teach_mode();
-        assert_eq!(p1.motion, PointerMotion::Instant);
-        assert!(!p1.visual_cursor);
+        assert_eq!(p1.motion, PointerMotion::Smooth);
+        assert!(p1.visual_cursor);
 
         let p2 = toggle_teach_mode();
-        assert_eq!(p2.motion, PointerMotion::Smooth);
-        assert!(p2.visual_cursor);
+        assert_eq!(p2.motion, PointerMotion::Instant);
+        assert!(!p2.visual_cursor);
 
         reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");
