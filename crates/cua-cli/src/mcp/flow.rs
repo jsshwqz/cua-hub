@@ -667,6 +667,7 @@ fn is_supported_op(op: &str) -> bool {
             | "clipboard_set"
             | "clipboard_get"
             | "pause_for_human"
+            | "sub_goal"
     )
 }
 
@@ -1608,8 +1609,259 @@ async fn execute_flow_step(
             execute_if_dialog(step, window, background_preferred).await
         }
         "assert" => execute_assert(step, window, session_id).await,
+        "sub_goal" => execute_sub_goal(step, window, session_id, background_preferred).await,
         other => tool_err(format!("unsupported flow op `{other}`")),
     }
+}
+
+/// In-process System 1 fast-brain loop (`op: "sub_goal"`).
+///
+/// Closes 1..=6 routine desktop (UIA `[index]`) or browser (CDP `[f0-N]`)
+/// actions locally using text-only Top-50 candidate tables (zero screenshots).
+/// Enforces `is_destructive_label` circuit-breaker, `abort_epoch` preemption,
+/// and falls back cleanly to host System 2 on low confidence or 2 consecutive
+/// `Unchanged` steps.
+async fn execute_sub_goal(
+    step: &Value,
+    window: Option<&Value>,
+    session_id: Option<&str>,
+    background_preferred: bool,
+) -> Value {
+    use cua_engine_browser::system1::{decide_unified, System1Config, UnifiedSystem1Action};
+
+    let goal = step["goal"]
+        .as_str()
+        .or_else(|| step["task"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(goal) = goal else {
+        return tool_err("`sub_goal` requires non-empty `goal`");
+    };
+    if is_destructive_label(goal) {
+        return tool_err(json!({
+            "ok": false,
+            "fallback_to_system2": true,
+            "reason": "destructive_sub_goal_refused",
+            "goal": goal,
+        }));
+    }
+
+    let max_steps = step["max_steps"].as_u64().unwrap_or(5).clamp(1, 6) as usize;
+    let threshold = step["threshold"].as_f64().unwrap_or(0.80);
+    let override_model = step["model"].as_str();
+
+    let Some(cfg) = System1Config::resolve_global(override_model, Some(threshold)) else {
+        return tool_ok(json!({
+            "ok": true,
+            "fallback_to_system2": true,
+            "reason": "system1_not_configured",
+            "goal": goal,
+            "steps_executed": [],
+            "hint": "Set CUA_HUB_SYSTEM1_MODEL (and API key) to enable in-process System 1 fast-brain execution."
+        }));
+    };
+
+    let http = reqwest::Client::new();
+    let epoch0 = cua_io::supervise::global_state().abort_epoch();
+    let mut history: Vec<String> = Vec::new();
+    let mut executed: Vec<Value> = Vec::new();
+    let mut consecutive_unchanged = 0usize;
+    let mut latest_snapshot = String::new();
+
+    for step_no in 0..max_steps {
+        if cua_io::supervise::global_state().abort_epoch() != epoch0
+            || cua_io::supervise::is_manual_hold()
+        {
+            return tool_ok(json!({
+                "ok": true,
+                "fallback_to_system2": true,
+                "reason": "abort_epoch_preempted",
+                "steps_executed": executed,
+                "latest_snapshot": latest_snapshot,
+            }));
+        }
+
+        // Gather compact Top-50 text-only candidates (zero screenshots).
+        let snap_res = if let Some(sid) = session_id {
+            call_tool_single(
+                "browser_state",
+                &json!({ "session_id": sid, "include_screenshot": false }),
+            )
+            .await
+        } else if let Some(win) = window {
+            call_tool_single(
+                "window_state",
+                &json!({
+                    "window": win,
+                    "include_screenshot": false,
+                    "include_text": true,
+                    "interactive_only": true,
+                    "max_nodes": 50,
+                }),
+            )
+            .await
+        } else {
+            return tool_err("`sub_goal` requires either `window` or `session_id`");
+        };
+        if is_err(&snap_res) {
+            return tool_ok(json!({
+                "ok": true,
+                "fallback_to_system2": true,
+                "reason": "observation_failed",
+                "detail": result_text(&snap_res),
+                "steps_executed": executed,
+            }));
+        }
+        latest_snapshot = result_text(&snap_res);
+
+        let Some(decision) = decide_unified(&http, &cfg, goal, &latest_snapshot, &history).await
+        else {
+            return tool_ok(json!({
+                "ok": true,
+                "fallback_to_system2": true,
+                "reason": "low_confidence_or_model_fallback",
+                "steps_executed": executed,
+                "latest_snapshot": latest_snapshot,
+            }));
+        };
+
+        match decision {
+            UnifiedSystem1Action::Done { summary } => {
+                return tool_ok(json!({
+                    "ok": true,
+                    "fallback_to_system2": false,
+                    "summary": summary,
+                    "steps_executed": executed,
+                }));
+            }
+            UnifiedSystem1Action::Click { selector, label } => {
+                if is_destructive_label(&label) || is_destructive_label(&selector) {
+                    return tool_ok(json!({
+                        "ok": true,
+                        "fallback_to_system2": true,
+                        "reason": "destructive_target_blocked",
+                        "blocked_label": label,
+                        "steps_executed": executed,
+                        "latest_snapshot": latest_snapshot,
+                    }));
+                }
+                let res = if let Some(sid) = session_id {
+                    call_tool_single(
+                        "browser_click",
+                        &json!({ "session_id": sid, "selector": selector }),
+                    )
+                    .await
+                } else {
+                    let idx_opt = selector
+                        .strip_prefix("index:")
+                        .or_else(|| selector.strip_prefix('#'))
+                        .and_then(|s| s.parse::<u64>().ok());
+                    if let Some(idx) = idx_opt {
+                        call_tool_single(
+                            "invoke_element",
+                            &json!({
+                                "window": window,
+                                "index": idx,
+                                "background_preferred": background_preferred,
+                            }),
+                        )
+                        .await
+                    } else {
+                        call_tool_single(
+                            "invoke_control",
+                            &json!({
+                                "window": window,
+                                "name": selector,
+                                "background_preferred": background_preferred,
+                            }),
+                        )
+                        .await
+                    }
+                };
+                let detail = result_text(&res);
+                let ok = !is_err(&res);
+                history.push(format!("step {step_no}: click({selector}) -> ok={ok}"));
+                executed.push(
+                    json!({ "op": "click", "selector": selector, "ok": ok, "detail": detail }),
+                );
+                if detail.contains("effect=unchanged") {
+                    consecutive_unchanged += 1;
+                    if consecutive_unchanged >= 2 {
+                        return tool_ok(json!({
+                            "ok": true,
+                            "fallback_to_system2": true,
+                            "reason": "consecutive_unchanged",
+                            "steps_executed": executed,
+                            "latest_snapshot": latest_snapshot,
+                        }));
+                    }
+                } else {
+                    consecutive_unchanged = 0;
+                }
+            }
+            UnifiedSystem1Action::Type {
+                selector,
+                text,
+                label,
+            } => {
+                if is_destructive_label(&label) || is_destructive_label(&selector) {
+                    return tool_ok(json!({
+                        "ok": true,
+                        "fallback_to_system2": true,
+                        "reason": "destructive_target_blocked",
+                        "blocked_label": label,
+                        "steps_executed": executed,
+                        "latest_snapshot": latest_snapshot,
+                    }));
+                }
+                let res = if let Some(sid) = session_id {
+                    call_tool_single(
+                        "browser_type",
+                        &json!({ "session_id": sid, "selector": selector, "text": text }),
+                    )
+                    .await
+                } else if let Some(idx) = selector
+                    .strip_prefix("index:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    call_tool_single(
+                        "set_element_value",
+                        &json!({
+                            "window": window,
+                            "index": idx,
+                            "text": text,
+                            "background_preferred": background_preferred,
+                        }),
+                    )
+                    .await
+                } else {
+                    call_tool_single("type_text", &json!({ "text": text })).await
+                };
+                let detail = result_text(&res);
+                let ok = !is_err(&res);
+                history.push(format!("step {step_no}: type({selector}) -> ok={ok}"));
+                executed.push(
+                    json!({ "op": "type", "selector": selector, "ok": ok, "detail": detail }),
+                );
+                consecutive_unchanged = 0;
+            }
+            UnifiedSystem1Action::Key { combo } => {
+                let res = call_tool_single("send_key", &json!({ "combo": combo })).await;
+                let detail = result_text(&res);
+                let ok = !is_err(&res);
+                history.push(format!("step {step_no}: key({combo}) -> ok={ok}"));
+                executed.push(json!({ "op": "key", "combo": combo, "ok": ok, "detail": detail }));
+            }
+        }
+    }
+
+    tool_ok(json!({
+        "ok": true,
+        "fallback_to_system2": true,
+        "reason": "max_steps_reached",
+        "steps_executed": executed,
+        "latest_snapshot": latest_snapshot,
+    }))
 }
 
 fn redact_if_secret(step: &Value, res: Value, safe_label: &str) -> Value {
