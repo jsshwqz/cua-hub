@@ -4,6 +4,26 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.0 — 2026-12-16
+
+### 全链路效率与架构大升级（UPG-01..UPG-12，PR #87 / Issue #86）
+
+- **底层事件泵、O(1) UIA 三级解析与热路径提速（UPG-01..UPG-04）**：
+  - `takeover.rs` 低级钩子消息泵改用事件驱动 `MsgWaitForMultipleObjectsEx` 与 `HookLoopGuard` 异常降级守护，零空转且异常退出时自动锁定人类控制权。
+  - `sense(window)` 默认 `interactive_only=true`，`disable_diffing` 路径保持稳定 `element_index` 编号不漂移。
+  - `cua-engine-access` 与 `invoke_element` / `set_element_value` 接入 **O(1) 三级 UIA 解析漏斗**（观测缓存直达 → 条件树精确查找 → 增量子树回退），显著降低高频操作 COM 往返耗时。
+  - 新增 `O(1)` 轻量窗口见证（`window_witness`），并将重截图验证裁剪改为按需开启（`verify_crop=false` 默认）。
+- **零阻塞指针飞线、WGC 常驻热池与动态早退防抖（UPG-05..UPG-08）**：
+  - `PointerMotion` 默认升级为 `Instant`（跳过 CDP 人造停留），在 `supervise.rs` / `cursor_overlay.rs` 接通 **160ms 异步虚拟指针飞线动画 + 落点波纹**（曼哈顿距离 > 8px 触发，零阻塞动作执行）。
+  - `wgc.rs` 升级线程局部常驻 `ID3D11Device` + 6 窗口 LRU 热采集池（5s 空闲 TTL）、`as_chunks::<4>()` 零单像素开销 BGRA→RGBA 转换与结构哈希。
+  - `RuleRouter` 默认首选 `Access` 语义引擎，并将固定 `settle_ms` 死等替换为 `15ms` 周期早退探测（`settle_until_ui_ready`）。
+  - 强化人类实时抢占中断：`WM_MOUSEMOVE`（> 12px）与 1 秒内双击 `Esc` 立即递增 `abort_epoch` 并中断 `run_flow` / `then` 动作链。
+- **五段式遥测落库、零模型直通宏、统一 System 1 快脑与屏上穿透批注（UPG-09..UPG-12）**：
+  - SQLite `run_steps.timings_json` 与 `run_flow` 账本全面记录五段式耗时（`resolve_ms` / `capture_ms` / `inject_ms` / `settle_ms` / `verify_ms`），并新增 `cua-hub bench --rounds N` 离线热路径微基准测试命令。
+  - 在 `runner.rs` 与 `orchestrator.rs` 入口接通 `cua_router::try_instant_macro` 零模型直通宏（严格经由 `cua_core::policy::confirm` 安全门禁与 `supervise::check_agent_control()` 控制权检查，0 LLM tokens 完成高频指令），`sense` 同步按目标应用推荐匹配微技能。
+  - 统一桌面 + 浏览器 System 1 本地快脑，并在 `run_flow` 新增 `op=sub_goal` 本地闭环子目标执行。
+  - 新增 Win32 点击穿透且防截屏批注覆盖层（`annotate_overlay.rs`：`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WDA_EXCLUDEFROMCAPTURE`），内置密码框守卫、`Esc` 一键清屏，以及完整 GDI 画刷恢复与 `WM_CLOSE`/`WM_DESTROY` 资源回收。
+
 ## 0.2.7 — 2026-12-15
 
 ### 零依赖通用 `gemini-web-mcp` 生态集成、跨平台稳定性修复与核心依赖全面更新
