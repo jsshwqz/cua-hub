@@ -399,6 +399,17 @@ pub async fn run_flow(args: &Value) -> Value {
         }
     }
 
+    struct AgentBusyGuard;
+    impl Drop for AgentBusyGuard {
+        fn drop(&mut self) {
+            cua_io::supervise::global_state().set_agent_busy(false);
+        }
+    }
+    let global_takeover = cua_io::supervise::global_state();
+    let epoch0 = global_takeover.abort_epoch();
+    global_takeover.set_agent_busy(true);
+    let _busy_guard = AgentBusyGuard;
+
     let started = Instant::now();
     let mut ledger_steps: Vec<Value> = Vec::with_capacity(steps_arr.len());
     let mut extracted: HashMap<String, Value> = HashMap::new();
@@ -409,8 +420,14 @@ pub async fn run_flow(args: &Value) -> Value {
     let mut active_session = default_session_id.clone();
 
     for (idx, step) in steps_arr.iter().enumerate() {
-        // Respect human control ownership immediately before every step.
-        if cua_io::supervise::is_manual_hold() {
+        // Respect human control ownership and abort_epoch immediately before every step.
+        let epoch_preempted = global_takeover.abort_epoch() != epoch0;
+        if epoch_preempted || cua_io::supervise::is_manual_hold() {
+            let reason = if epoch_preempted {
+                "abort_epoch_preempted"
+            } else {
+                "control_held_by_human"
+            };
             let token = format!(
                 "flow-pause-{}",
                 NEXT_FLOW_PAUSE_ID.fetch_add(1, Ordering::Relaxed)
@@ -423,12 +440,12 @@ pub async fn run_flow(args: &Value) -> Value {
                 settle_ms,
                 steps: steps_arr.clone(),
                 next_index: idx,
-                reason: "control_held_by_human".to_string(),
+                reason: reason.to_string(),
             });
             return tool_err(json!({
                 "ok": false,
                 "paused": true,
-                "pause_reason": "control_held_by_human",
+                "pause_reason": reason,
                 "stopped_at": idx,
                 "ran": ledger_steps.len(),
                 "planned": steps_arr.len(),
@@ -437,7 +454,7 @@ pub async fn run_flow(args: &Value) -> Value {
                 "resume_token": token,
                 "steps": ledger_steps,
                 "extracted": extracted,
-                "next": "Human currently holds control (Ctrl+Alt+M to switch back); call human(action=\"resume_chain\", resume_token=...) to continue."
+                "next": "Human preempted or holds control (Ctrl+Alt+M to switch back); call human(action=\"resume_chain\", resume_token=...) to continue."
             }));
         }
 

@@ -645,6 +645,17 @@ where
     F: FnMut(String, Value) -> Fut,
     Fut: std::future::Future<Output = Value>,
 {
+    struct ChainBusyGuard;
+    impl Drop for ChainBusyGuard {
+        fn drop(&mut self) {
+            cua_io::supervise::global_state().set_agent_busy(false);
+        }
+    }
+    let global_takeover = cua_io::supervise::global_state();
+    let epoch0 = global_takeover.abort_epoch();
+    global_takeover.set_agent_busy(true);
+    let _chain_busy_guard = ChainBusyGuard;
+
     let planned = all_steps.len();
     let mut trace: Vec<Value> = Vec::with_capacity(planned.saturating_sub(start_index));
     let mut failure: Option<(usize, String)> = None;
@@ -654,6 +665,22 @@ where
     let mut baseline_url_host: Option<String> = None;
 
     for (idx, (tool, raw_step_args)) in all_steps.iter().enumerate().skip(start_index) {
+        if global_takeover.abort_epoch() != epoch0 {
+            let token = format!("pause-{}", NEXT_PAUSE_ID.fetch_add(1, Ordering::Relaxed));
+            store_paused_chain(PausedChain {
+                token: token.clone(),
+                window_id: window,
+                all_steps: all_steps.clone(),
+                stopped_at: idx,
+                last_verified_step,
+                settle_ms,
+                observe: observe.clone(),
+                stop_on_unchanged,
+            });
+            paused_info = Some((idx, "abort_epoch_preempted".to_string(), token));
+            break;
+        }
+
         if idx > start_index && settle_ms > 0 {
             if step_uses_physical_pointer(tool) {
                 baseline_cursor = LAST_AGENT_CURSOR
