@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS run_steps (
     error_code          TEXT,
     screenshot_path     TEXT,
     observation_digest  TEXT,
+    timings_json        TEXT,
     PRIMARY KEY (run_id, step_idx)
 );
 
@@ -76,6 +77,30 @@ pub fn default_db_path() -> PathBuf {
     PathBuf::from("data").join("state.db")
 }
 
+/// Five-stage step latency telemetry in milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTimings {
+    pub resolve_ms: u64,
+    pub capture_ms: u64,
+    pub inject_ms: u64,
+    pub settle_ms: u64,
+    pub verify_ms: u64,
+}
+
+impl StepTimings {
+    pub fn total_ms(&self) -> u64 {
+        self.resolve_ms
+            .saturating_add(self.capture_ms)
+            .saturating_add(self.inject_ms)
+            .saturating_add(self.settle_ms)
+            .saturating_add(self.verify_ms)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
 /// A lightweight run summary matching the shape used by `list_runs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRow {
@@ -110,6 +135,8 @@ pub struct RunStepRow {
     pub error_code: Option<String>,
     pub screenshot_path: Option<String>,
     pub observation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings_json: Option<String>,
 }
 
 /// Embedded state database. Wraps a rusqlite connection behind a mutex so it
@@ -164,6 +191,7 @@ impl StateDb {
             "ALTER TABLE runs ADD COLUMN engine TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE runs ADD COLUMN pause_reason TEXT",
             "ALTER TABLE runs ADD COLUMN token_usage INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE run_steps ADD COLUMN timings_json TEXT",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -282,8 +310,8 @@ impl StateDb {
     pub fn upsert_step(&self, step: &RunStepRow) -> Result<(), rusqlite::Error> {
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO run_steps (run_id, step_idx, ts, action_type, action_json, target_desc, verdict, change_summary, error_code, screenshot_path, observation_digest)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "INSERT INTO run_steps (run_id, step_idx, ts, action_type, action_json, target_desc, verdict, change_summary, error_code, screenshot_path, observation_digest, timings_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(run_id, step_idx) DO UPDATE SET
                     ts=excluded.ts,
                     action_type=excluded.action_type,
@@ -293,7 +321,8 @@ impl StateDb {
                     change_summary=excluded.change_summary,
                     error_code=excluded.error_code,
                     screenshot_path=excluded.screenshot_path,
-                    observation_digest=excluded.observation_digest",
+                    observation_digest=excluded.observation_digest,
+                    timings_json=excluded.timings_json",
                 params![
                     step.run_id,
                     step.step_idx,
@@ -306,6 +335,7 @@ impl StateDb {
                     step.error_code,
                     step.screenshot_path,
                     step.observation_digest,
+                    step.timings_json,
                 ],
             )?;
             Ok(())
@@ -371,7 +401,7 @@ impl StateDb {
     pub fn list_steps(&self, run_id: &str) -> Result<Vec<RunStepRow>, rusqlite::Error> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT run_id, step_idx, ts, action_type, action_json, target_desc, verdict, change_summary, error_code, screenshot_path, observation_digest
+                "SELECT run_id, step_idx, ts, action_type, action_json, target_desc, verdict, change_summary, error_code, screenshot_path, observation_digest, timings_json
                  FROM run_steps WHERE run_id=?1 ORDER BY step_idx ASC",
             )?;
             let rows = stmt.query_map(params![run_id], |row| {
@@ -387,6 +417,7 @@ impl StateDb {
                     error_code: row.get(8)?,
                     screenshot_path: row.get(9)?,
                     observation_digest: row.get(10)?,
+                    timings_json: row.get(11)?,
                 })
             })?;
             rows.collect()
@@ -562,6 +593,7 @@ pub fn step_row_from_record(
         error_code: None,
         screenshot_path,
         observation_digest: None,
+        timings_json: None,
     }
 }
 
@@ -701,6 +733,7 @@ pub fn migrate_legacy_run_dir(db: &StateDb, run_dir: &Path) -> Result<bool, Stri
                 error_code: None,
                 screenshot_path: None,
                 observation_digest: None,
+                timings_json: None,
             };
             let _ = db.upsert_step(&step);
         }
@@ -959,5 +992,46 @@ mod tests {
         assert!(!is_cacheable_selector_hit("button", true, 1));
         assert!(!is_cacheable_selector_hit("button", false, 0));
         assert!(!is_cacheable_selector_hit("button", false, 2));
+    }
+
+    #[test]
+    fn step_timings_roundtrip_and_idempotent_migration() {
+        let dir = std::env::temp_dir().join(format!("cua-hub-test-timings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("state.db");
+        let db = StateDb::open(&db_path).expect("open db");
+        let timings = StepTimings {
+            resolve_ms: 4,
+            capture_ms: 5,
+            inject_ms: 12,
+            settle_ms: 15,
+            verify_ms: 2,
+        };
+        assert_eq!(timings.total_ms(), 38);
+        db.upsert_step(&RunStepRow {
+            run_id: "run-t".into(),
+            step_idx: 0,
+            ts: "2026-12-16T00:00:00Z".into(),
+            action_type: "click".into(),
+            action_json: "{}".into(),
+            target_desc: Some("Save".into()),
+            verdict: "changed".into(),
+            change_summary: None,
+            error_code: None,
+            screenshot_path: None,
+            observation_digest: None,
+            timings_json: Some(timings.to_json_string()),
+        })
+        .expect("upsert step with timings");
+
+        // Re-open to verify idempotent ALTER TABLE migration & persistence.
+        let db2 = StateDb::open(&db_path).expect("reopen db");
+        let rows = db2.list_steps("run-t").expect("list steps");
+        assert_eq!(rows.len(), 1);
+        let parsed: StepTimings =
+            serde_json::from_str(rows[0].timings_json.as_deref().expect("timings_json"))
+                .expect("valid timings json");
+        assert_eq!(parsed, timings);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

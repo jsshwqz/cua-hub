@@ -458,9 +458,12 @@ pub async fn run_flow(args: &Value) -> Value {
             }));
         }
 
+        let mut step_timings = cua_core::state::StepTimings::default();
         if idx > 0 && settle_ms > 0 {
+            let settle_start = Instant::now();
             let prev_op = steps_arr.get(idx - 1).and_then(step_op);
             settle_until_ui_ready(active_window.as_ref(), settle_ms, prev_op.as_deref()).await;
+            step_timings.settle_ms = settle_start.elapsed().as_millis() as u64;
         }
 
         let op = step_op(step).unwrap_or_default();
@@ -528,6 +531,7 @@ pub async fn run_flow(args: &Value) -> Value {
             }));
         }
 
+        let exec_start = Instant::now();
         let res = execute_flow_step(
             &op,
             step,
@@ -541,6 +545,14 @@ pub async fn run_flow(args: &Value) -> Value {
             &mut active_session,
         )
         .await;
+        let exec_ms = exec_start.elapsed().as_millis() as u64;
+        match op.as_str() {
+            "extract" | "sense" => step_timings.capture_ms = exec_ms,
+            "assert" | "wait_for" | "if_dialog" | "confirm_dialog" => {
+                step_timings.verify_ms = exec_ms;
+            }
+            _ => step_timings.inject_ms = exec_ms,
+        }
 
         let ok = !is_err(&res);
         let detail = result_text(&res);
@@ -557,6 +569,7 @@ pub async fn run_flow(args: &Value) -> Value {
             "op": op,
             "ok": ok,
             "detail": compact_detail,
+            "timings": step_timings,
         });
         if healed {
             step_entry["healed"] = json!(true);
