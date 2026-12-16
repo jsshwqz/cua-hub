@@ -497,6 +497,17 @@ pub fn compile_recorded_session(
         let mut compiled: CompiledSkill =
             skill_compiler::compile_from_flow_steps(name, &desc, &flow_steps, explicit_params)?;
         compiled.source_run = format!("demo_recorder:{}", session.session_id);
+        if let Some(app) = session.steps.iter().find_map(|step| {
+            let target = match step {
+                RecordedStep::Click { target, .. }
+                | RecordedStep::TypeText { target, .. }
+                | RecordedStep::KeyCombo { target, .. }
+                | RecordedStep::Scroll { target, .. } => target.as_ref(),
+            };
+            target.and_then(|t| (!t.app.trim().is_empty()).then(|| t.app.clone()))
+        }) {
+            compiled.target_app = app;
+        }
         compiled.defaults = defaults.clone();
         for k in defaults.keys() {
             if !compiled.params.contains(k) {

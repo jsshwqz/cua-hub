@@ -25,6 +25,12 @@ pub struct CompiledSkill {
     pub source_run: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Optional target process/application name for automatic skill recommendation in `sense(window)`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_app: String,
+    /// Optional natural-language trigger phrases for this micro-skill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
     pub params: Vec<String>,
     /// Default parameter values captured during human demonstration recording (`v0.2.4+`).
     /// Callers may omit parameters that have defaults or override them via `vars`.
@@ -170,6 +176,8 @@ pub fn compile_from_steps_jsonl(
         created_at: chrono::Utc::now().to_rfc3339(),
         source_run: run_dir.display().to_string(),
         description: String::new(),
+        target_app: String::new(),
+        triggers: Vec::new(),
         params: used_params.into_iter().collect(),
         defaults: HashMap::new(),
         steps: compiled,
@@ -205,11 +213,46 @@ pub fn compile_from_flow_steps(
         created_at: chrono::Utc::now().to_rfc3339(),
         source_run: "run_flow".to_string(),
         description: description.trim().to_string(),
+        target_app: String::new(),
+        triggers: Vec::new(),
         params: used_params.into_iter().collect(),
         defaults: HashMap::new(),
         steps: Vec::new(),
         flow_steps: compiled_flow,
     })
+}
+
+/// Find locally compiled micro-skills whose `target_app` matches the observed
+/// window process/application name or title (case-insensitive).
+pub fn find_matching_skills_for_app(app_or_title: &str) -> Vec<Value> {
+    let needle = app_or_title.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let dir = skills_dir();
+    let Ok(names) = list_skills(&dir) else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for name in names {
+        let Ok(skill) = load_skill(&dir, &name) else {
+            continue;
+        };
+        let target = skill.target_app.trim().to_ascii_lowercase();
+        if !target.is_empty() && (needle.contains(&target) || target.contains(&needle)) {
+            matched.push(serde_json::json!({
+                "name": skill.name,
+                "target_app": skill.target_app,
+                "description": skill.description,
+                "params": skill.params,
+                "triggers": skill.triggers,
+            }));
+            if matched.len() >= 8 {
+                break;
+            }
+        }
+    }
+    matched
 }
 
 fn collect_template_params(value: &Value, used_params: &mut BTreeSet<String>) {
@@ -466,6 +509,48 @@ mod tests {
             }
         );
         assert!(validate_skill_name("../bad").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_matching_skills_for_app_filters_by_target_app() {
+        let _lock = TEST_SKILL_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "cua-hub-test-matched-skills-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("CUA_HUB_SKILLS_DIR", &dir);
+
+        let mut eplan = compile_from_flow_steps(
+            "eplan_export",
+            "Export BOM from EPLAN",
+            &[serde_json::json!({"op": "key", "combo": "ctrl+e"})],
+            &[],
+        )
+        .unwrap();
+        eplan.target_app = "eplan".into();
+        eplan.triggers = vec!["导出BOM".into()];
+        save_skill(&dir, &eplan).unwrap();
+
+        let mut notepad = compile_from_flow_steps(
+            "notepad_save",
+            "Save Notepad file",
+            &[serde_json::json!({"op": "key", "combo": "ctrl+s"})],
+            &[],
+        )
+        .unwrap();
+        notepad.target_app = "notepad".into();
+        save_skill(&dir, &notepad).unwrap();
+
+        let matched = find_matching_skills_for_app("EPLAN Electric P8");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["name"], "eplan_export");
+        assert!(find_matching_skills_for_app("calculator").is_empty());
+
+        std::env::remove_var("CUA_HUB_SKILLS_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

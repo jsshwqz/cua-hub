@@ -289,7 +289,23 @@ async fn handle_sense(args: &Value) -> Value {
                 map.entry("include_text").or_insert(json!(true));
                 map.entry("interactive_only").or_insert(json!(true));
             }
-            call_tool_single_inner("window_state", &forwarded).await
+            let mut res = call_tool_single_inner("window_state", &forwarded).await;
+            if !res["isError"].as_bool().unwrap_or(false) {
+                if let Some(text) = res["content"][0]["text"].as_str() {
+                    if let Ok(mut parsed) = serde_json::from_str::<Value>(text) {
+                        let app_hint = parsed["window"]["app"]
+                            .as_str()
+                            .or_else(|| parsed["window"]["title"].as_str())
+                            .unwrap_or("");
+                        let matched = crate::skill_compiler::find_matching_skills_for_app(app_hint);
+                        if !matched.is_empty() {
+                            parsed["matched_skills"] = json!(matched);
+                            res["content"][0]["text"] = json!(parsed.to_string());
+                        }
+                    }
+                }
+            }
+            res
         }
         "browser" => {
             let mut forwarded = args.clone();
