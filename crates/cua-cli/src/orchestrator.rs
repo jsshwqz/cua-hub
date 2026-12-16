@@ -342,7 +342,7 @@ async fn execute_step(
                 model: opts.model.clone(),
                 max_edge: 1568,
                 run_dir: Some(step_dir.to_path_buf()),
-                settle_ms: 600,
+                settle_ms: 150,
                 ui_tree: access_mode,
                 ui_elements: access_mode,
                 supervise: false,
