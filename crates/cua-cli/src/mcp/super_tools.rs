@@ -287,6 +287,7 @@ async fn handle_sense(args: &Value) -> Value {
             if let Some(map) = forwarded.as_object_mut() {
                 map.entry("include_screenshot").or_insert(json!(false));
                 map.entry("include_text").or_insert(json!(true));
+                map.entry("interactive_only").or_insert(json!(true));
             }
             call_tool_single_inner("window_state", &forwarded).await
         }
