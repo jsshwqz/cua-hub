@@ -416,12 +416,17 @@ mod imp {
             // Smooth breath animation timer (70ms)
             let _ = SetTimer(Some(hwnd), 1, 70, None);
 
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // InputOnly hubs start with `visible == false`: never flash the
+            // legacy bar before the loop's first visibility transition.
+            let initially_visible = visible.load(Ordering::Relaxed);
+            if initially_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             crate::supervise::update_bar_bounds(left, top, left + BAR_WIDTH, top + BAR_HEIGHT);
             let _ = init_tx.send(true);
 
             let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-            let mut last_shown = true;
+            let mut last_shown = initially_visible;
             let mut last_transparent = false;
             'event_loop: loop {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

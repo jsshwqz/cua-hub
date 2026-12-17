@@ -209,7 +209,7 @@ pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervi
 
     #[cfg(windows)]
     {
-        let sup = create(task, max_steps);
+        let sup = create(task, max_steps, MountKind::Explicit);
         if let Ok(mut hub) = HUB.lock() {
             *hub = Some(sup.clone());
         }
@@ -222,8 +222,11 @@ pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervi
     }
 }
 
-/// Lazily mounts the standby bar & AI cursor halo before direct desktop input
-/// actions so MCP / CLI callers get the exact same interactive controls.
+/// Lazily mounts the supervision hub (hooks + hotkeys) and passive visual HUD
+/// before direct desktop input actions. The legacy full-width bar is kept
+/// dormant: ordinary desktop/MCP actions use the zero-obstruction HUD, and the
+/// bar only appears when explicitly enabled by `--supervise`, recording,
+/// `Ctrl+Alt+O`, or the tray menu.
 pub fn ensure_for_input() -> Option<Arc<Supervision>> {
     if let Some(existing) = current_hub() {
         return Some(existing);
@@ -236,7 +239,7 @@ pub fn ensure_for_input() -> Option<Arc<Supervision>> {
     }
     #[cfg(windows)]
     {
-        let sup = create("", 0);
+        let sup = create("", 0, MountKind::InputOnly);
         if let Ok(mut hub) = HUB.lock() {
             *hub = Some(sup.clone());
         }
@@ -336,7 +339,7 @@ pub fn ensure_for_recording() -> Option<Arc<Supervision>> {
     }
     #[cfg(windows)]
     {
-        let sup = create("", 0);
+        let sup = create("", 0, MountKind::Explicit);
         if let Ok(mut hub) = HUB.lock() {
             *hub = Some(sup.clone());
         }
@@ -400,7 +403,7 @@ pub fn set_bar_visible(show: bool) {
         } else {
             #[cfg(windows)]
             {
-                let sup = create("", 0);
+                let sup = create("", 0, MountKind::Explicit);
                 if let Ok(mut hub) = HUB.lock() {
                     *hub = Some(sup);
                 }
@@ -660,11 +663,30 @@ pub fn request_quit() {
 }
 
 #[cfg(windows)]
-fn create(task: &str, max_steps: usize) -> Arc<Supervision> {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MountKind {
+    /// Explicit supervision / recording / show-bar request: bar starts visible.
+    Explicit,
+    /// Implicit mount triggered by an ordinary desktop input action: keep the
+    /// legacy bar hidden so only the passive click-through HUD is shown.
+    InputOnly,
+}
+
+#[cfg(windows)]
+impl MountKind {
+    fn starts_active(self) -> bool {
+        matches!(self, Self::Explicit)
+    }
+}
+
+#[cfg(windows)]
+fn create(task: &str, max_steps: usize, mount: MountKind) -> Arc<Supervision> {
     let state = global_state().clone();
     state.set_idle_auto_resume_ms(control::current_prefs().auto_resume_ms);
-    let enabled = Arc::new(AtomicBool::new(true));
-    let visible = Arc::new(AtomicBool::new(true));
+    let initially_active = mount.starts_active();
+    // InputOnly keeps both flags false until an explicit enable/show-bar call.
+    let enabled = Arc::new(AtomicBool::new(initially_active));
+    let visible = Arc::new(AtomicBool::new(initially_active));
     let quit = Arc::new(AtomicBool::new(false));
     let action = Arc::new(AtomicBool::new(false));
     // Hooks first so the very first human keystroke is already observed when
@@ -849,6 +871,19 @@ pub fn persist_position(x: i32, y: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn implicit_input_mount_keeps_legacy_bar_dormant_until_explicit_enable() {
+        assert!(
+            !MountKind::InputOnly.starts_active(),
+            "ordinary desktop/MCP input must not auto-show the legacy long bar"
+        );
+        assert!(
+            MountKind::Explicit.starts_active(),
+            "--supervise / recording / explicit show-bar still shows it"
+        );
+    }
 
     #[test]
     fn parse_supervise_env_defaults_to_enabled() {
