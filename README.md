@@ -12,6 +12,9 @@
   <a href="https://glama.ai/mcp/servers/jsshwqz/cua-hub"><img src="https://glama.ai/mcp/servers/jsshwqz/cua-hub/badges/score.svg" alt="Glama MCP Server"></a>
 </p>
 
+> [!IMPORTANT]
+> **发布状态（2026-12-17）**：`v0.3.1` 目前仅通过 **GitHub Releases** 分发。由于维护者 npm 账号的邮箱验证码持续无法送达，这次无法登录 npm 发布；npm 注册表里的 `cua-hub` 仍是 `0.2.7`，`npx cua-hub` 不会获取 `v0.3.1`。请从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载安装包；升级到 `v0.3.1` 后，后续版本会由程序后台自动更新。
+
 <p align="center">
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#系统架构">系统架构</a> ·
@@ -272,10 +275,10 @@ cua-hub console --bind 127.0.0.1:8787
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | `x86_64` | `cua-hub-windows-x64-0.3.0.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
-| **Linux** | `x86_64` | `cua-hub-linux-x64-0.3.0.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
-| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.3.0.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
-| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.3.0.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
+| **Windows** | `x86_64` | `cua-hub-windows-x64-0.3.1.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
+| **Linux** | `x86_64` | `cua-hub-linux-x64-0.3.1.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
+| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.3.1.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
+| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.3.1.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
 
 ---
 
@@ -289,7 +292,7 @@ cua-hub console --bind 127.0.0.1:8787
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
 - 🔄 **[上游生态同步指南 (`docs/UPGRADING.md`)](docs/UPGRADING.md)** —— 依赖库与行业前沿协议跟踪准则。
 - 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD / EPLAN / PLC 等复杂工程软件的规则包与接入模板。
-- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.3.0` 及历史各版本详细变更记录。
+- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.3.1` 及历史各版本详细变更记录。
 
 ---
 

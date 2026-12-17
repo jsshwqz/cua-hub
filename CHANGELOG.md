@@ -4,10 +4,15 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
-## 未发布
+## 0.3.1 — 2026-12-17
+
+> **发布状态声明（2026-12-17）**：本版本仅通过 **GitHub Releases** 发布。npm 注册表上的 `cua-hub` 仍停留在 `0.2.7`；由于维护者 npm 账号登录所需的邮箱一次性验证码自 2026-12-17 早上起持续无法送达，本次无法登录 npm 发布。`npx cua-hub` 不会获取本版本，请改用 GitHub Releases 安装包。
+>
+> **如何获得自动更新**：`v0.3.1` 是首个内置后台自动更新的版本。正在使用 `v0.3.0` 或更早 GitHub 二进制版的用户，需先手动运行一次 `cua-hub update`（或重新下载安装包）；升级到 `v0.3.1` 后，后续版本才会由后台自动检查并更新。npm 旧入口 `0.2.7` 的用户请直接改用 GitHub Releases 安装。
 
 - **GitHub Releases 后台自动更新（不依赖 npm）**：`cua-hub serve` / `cua-hub console` 启动后由常驻后台任务定期检查 GitHub Releases 最新正式版（默认每 6 小时一次，单实例锁 + 失败限频 + 已安装 tag 去重），发现新版自动校验 `SHA256SUMS.txt` 并热替换二进制，下次启动生效；可通过 `CUA_HUB_AUTO_UPDATE=0` 关闭、`CUA_HUB_UPDATE_CHECK_INTERVAL_SECS` 调整间隔。自动更新只写 stderr，不污染 stdio MCP 协议，也不阻塞服务启动；失败仅告警并在后续周期重试。
 - **修复 npm 发布工作流“假成功”**：`publish-npm.yml` 改为仅手动触发；未配置 `NPM_TOKEN` 时直接报错退出，`npm publish` 不再用 `|| echo` 吞掉失败，已有版本显式跳过，npm 版本等待超时也会失败。`README.md` 与 `docs/USAGE.md` 以 GitHub Releases 为官方主分发渠道，npm 旧入口仅保留兼容说明。
+- **插件/技能清单适配无 npm 分发**：Claude Plugin 的 MCP 启动命令改为已安装的 `cua-hub` 二进制；随包 Skill 与 DSH 插件版本元数据同步到 `0.3.1`。
 
 ## 0.3.0 — 2026-12-16
 
