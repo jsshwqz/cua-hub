@@ -1,8 +1,11 @@
 name: Publish npm wrapper & MCP Registry
 
+# GitHub Releases is the primary, npm-free distribution channel.
+# npm publishing is intentionally manual-only: configure the repository secret
+# NPM_TOKEN before dispatching this workflow. A missing token or failed publish
+# must fail the run instead of reporting a green "skipped" release.
+
 on:
-  release:
-    types: [published]
   workflow_dispatch:
 
 jobs:
@@ -20,6 +23,15 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
+      - name: Require NPM_TOKEN repository secret
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN repository secret is not configured. Refusing to report a successful npm release. Configure NPM_TOKEN, or distribute through GitHub Releases instead."
+            exit 1
+          fi
+
       - name: Run npm wrapper unit tests
         working-directory: npm/cua-hub
         run: node --test test/wrapper.test.mjs
@@ -30,10 +42,7 @@ jobs:
           npm run check
           npm test
 
-      - name: Verify package.json, server.json, and release tag match
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+      - name: Verify package.json, server.json, and dsh-plugin versions match
         run: |
           node -e '
             const fs = require("node:fs");
@@ -49,12 +58,6 @@ jobs:
             if (srv.description.length > 100) {
               throw new Error(`server.json description exceeds 100 chars (${srv.description.length})`);
             }
-            if (process.env.EVENT_NAME === "release") {
-              const expected = process.env.RELEASE_TAG.replace(/^v/, "");
-              if (pkg.version !== expected) {
-                throw new Error(`Tag mismatch: release=${expected}, package.json=${pkg.version}`);
-              }
-            }
             console.log(`Verified cua-hub@${pkg.version} & dsh-plugin-cua-hub@${dsh.version} (${pkg.mcpName})`);
           '
 
@@ -63,16 +66,26 @@ jobs:
           (cd npm/cua-hub && npm pack --dry-run)
           (cd integrations/dsh-plugin && npm pack --dry-run)
 
-      - name: Publish npm packages to npmjs.org (when NPM_TOKEN secret is configured)
+      - name: Publish npm packages to npmjs.org
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -n "$NODE_AUTH_TOKEN" ]; then
-            (cd npm/cua-hub && npm publish --provenance --access public) || echo "cua-hub publish skipped/already exists"
-            (cd integrations/dsh-plugin && npm publish --provenance --access public) || echo "dsh-plugin-cua-hub publish skipped/already exists"
-          else
-            echo "NPM_TOKEN secret not configured; skipping npm publish."
-          fi
+          set -euo pipefail
+          publish_if_missing() {
+            local pkg_dir="$1"
+            local pkg_name="$2"
+            local version
+            version="$(node -p "require('./${pkg_dir}/package.json').version")"
+            if npm view --registry=https://registry.npmjs.org "${pkg_name}@${version}" version >/dev/null 2>&1; then
+              echo "${pkg_name}@${version} is already published; leaving the existing version untouched."
+              return 0
+            fi
+            echo "Publishing ${pkg_name}@${version}..."
+            (cd "$pkg_dir" && npm publish --provenance --access public)
+          }
+
+          publish_if_missing "npm/cua-hub" "cua-hub"
+          publish_if_missing "integrations/dsh-plugin" "dsh-plugin-cua-hub"
 
       - name: Install mcp-publisher
         run: |
@@ -82,15 +95,22 @@ jobs:
 
       - name: Wait for npmjs.org version propagation
         run: |
+          set -euo pipefail
           VER=$(node -p 'require("./server.json").version')
           echo "Waiting for cua-hub@${VER} to become visible on registry.npmjs.org..."
-          for i in $(seq 1 12); do
+          LIVE=0
+          for i in $(seq 1 24); do
             if curl -fsSL "https://registry.npmjs.org/cua-hub/${VER}" >/dev/null 2>&1; then
-              echo "cua-hub@${VER} is live on npm!"
+              LIVE=1
               break
             fi
             sleep 5
           done
+          if [ "$LIVE" -ne 1 ]; then
+            echo "::error::cua-hub@${VER} did not appear on registry.npmjs.org after 120 seconds."
+            exit 1
+          fi
+          echo "cua-hub@${VER} is live on npm!"
 
       - name: Publish to Official MCP Registry (GitHub OIDC)
         run: |

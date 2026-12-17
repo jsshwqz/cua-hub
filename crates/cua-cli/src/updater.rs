@@ -6,12 +6,17 @@
 //! files across Antigravity / Claude / Codex / Agents skill roots.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 const REPO_API_BASE: &str = "https://api.github.com/repos/jsshwqz/cua-hub";
+const AUTO_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+const AUTO_UPDATE_LOCK_STALE_SECS: u64 = 30 * 60;
 
 const SKILL_MD_EMBEDDED: &str = include_str!("../../../skills/cua-hub/SKILL.md");
 
@@ -166,18 +171,18 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub async fn run_update(
-    check_only: bool,
-    target_version: Option<String>,
-    install_skill: bool,
-) -> Result<()> {
-    let client = reqwest::Client::builder()
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .user_agent(format!("cua-hub/{}", env!("CARGO_PKG_VERSION")))
-        .build()?;
+        .build()
+        .context("build GitHub release HTTP client")
+}
+
+async fn fetch_release(client: &reqwest::Client, target_version: Option<&str>) -> Result<Value> {
     let release_url = match target_version {
-        Some(ref v) => {
+        Some(v) => {
             let tag = if v.starts_with('v') {
-                v.clone()
+                v.to_string()
             } else {
                 format!("v{v}")
             };
@@ -185,41 +190,38 @@ pub async fn run_update(
         }
         None => format!("{REPO_API_BASE}/releases/latest"),
     };
-
-    let release: Value = client
+    let release = client
         .get(&release_url)
         .header("Accept", "application/vnd.github+json")
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+        .await
+        .with_context(|| format!("fetch GitHub release from {release_url}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub release request failed for {release_url}"))?
+        .json::<Value>()
+        .await
+        .context("decode GitHub release response")?;
+    Ok(release)
+}
 
-    let tag = release["tag_name"]
+fn release_tag(release: &Value) -> Result<&str> {
+    release["tag_name"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing tag_name in release payload"))?;
-    let current = env!("CARGO_PKG_VERSION");
-    let newer = is_newer_version(current, tag);
+        .ok_or_else(|| anyhow::anyhow!("missing tag_name in release payload"))
+}
 
-    println!("current: v{current}");
-    println!("latest:  {tag}");
+struct InstalledRelease {
+    executable: PathBuf,
+    synced_skills: Vec<PathBuf>,
+}
 
-    if check_only {
-        if newer {
-            println!("update available: run `cua-hub update` to upgrade");
-        } else {
-            println!("up to date");
-        }
-        return Ok(());
-    }
-
-    if !newer && target_version.is_none() {
-        let synced =
-            sync_installed_skills(SKILL_MD_EMBEDDED.as_bytes(), &home_dir(), install_skill)?;
-        println!("already up to date (synced {} skill file(s))", synced.len());
-        return Ok(());
-    }
-
+async fn install_release(
+    client: &reqwest::Client,
+    release: &Value,
+    tag: &str,
+    install_skill: bool,
+    verbose: bool,
+) -> Result<InstalledRelease> {
     let asset_name = platform_asset_name(std::env::consts::OS, std::env::consts::ARCH, tag)?;
     let assets = release["assets"]
         .as_array()
@@ -230,7 +232,9 @@ pub async fn run_update(
         .and_then(|a| a["browser_download_url"].as_str())
         .ok_or_else(|| anyhow::anyhow!("asset `{asset_name}` not found in release {tag}"))?;
 
-    println!("downloading {asset_name}...");
+    if verbose {
+        eprintln!("downloading {asset_name}...");
+    }
     let archive_bytes = client
         .get(asset_url)
         .send()
@@ -252,10 +256,19 @@ pub async fn run_update(
             .text()
             .await?;
         verify_archive_sha256(&archive_bytes, &asset_name, &manifest)?;
-        println!("sha256 verified OK");
+        if verbose {
+            eprintln!("sha256 verified OK");
+        }
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("cua-hub-update-{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cua-hub-update-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir)?;
     let archive_path = tmp_dir.join(&asset_name);
@@ -282,18 +295,255 @@ pub async fn run_update(
     };
     let extracted_bin = extract_dir.join(bin_name);
     let current_exe = std::env::current_exe()?;
-    replace_executable_safely(&current_exe, &extracted_bin)?;
+    if let Err(error) = replace_executable_safely(&current_exe, &extracted_bin) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(error);
+    }
 
     let skill_bytes = std::fs::read(extract_dir.join("SKILL.md"))
         .unwrap_or_else(|_| SKILL_MD_EMBEDDED.as_bytes().to_vec());
-    let synced = sync_installed_skills(&skill_bytes, &home_dir(), install_skill)?;
+    let synced_skills = sync_installed_skills(&skill_bytes, &home_dir(), install_skill)?;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
-    println!("updated binary: {}", current_exe.display());
-    for p in &synced {
-        println!("synced skill:   {}", p.display());
+    Ok(InstalledRelease {
+        executable: current_exe,
+        synced_skills,
+    })
+}
+
+pub async fn run_update(
+    check_only: bool,
+    target_version: Option<String>,
+    install_skill: bool,
+) -> Result<()> {
+    let client = http_client()?;
+    let release = fetch_release(&client, target_version.as_deref()).await?;
+    let tag = release_tag(&release)?;
+    let current = env!("CARGO_PKG_VERSION");
+    let newer = is_newer_version(current, tag);
+
+    println!("current: v{current}");
+    println!("latest:  {tag}");
+
+    if check_only {
+        if newer {
+            println!("update available: run `cua-hub update` to upgrade");
+        } else {
+            println!("up to date");
+        }
+        return Ok(());
+    }
+
+    if !newer && target_version.is_none() {
+        let synced =
+            sync_installed_skills(SKILL_MD_EMBEDDED.as_bytes(), &home_dir(), install_skill)?;
+        println!("already up to date (synced {} skill file(s))", synced.len());
+        return Ok(());
+    }
+
+    let installed = install_release(&client, &release, tag, install_skill, true).await?;
+    println!("updated binary: {}", installed.executable.display());
+    for path in &installed.synced_skills {
+        println!("synced skill:   {}", path.display());
     }
     Ok(())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn auto_update_enabled() -> bool {
+    env_flag("CUA_HUB_AUTO_UPDATE", true)
+}
+
+fn auto_update_interval_secs() -> u64 {
+    std::env::var("CUA_HUB_UPDATE_CHECK_INTERVAL_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(AUTO_CHECK_INTERVAL_SECS)
+}
+
+fn auto_update_dir() -> PathBuf {
+    home_dir().join(".cua-hub")
+}
+
+fn should_auto_check(state_path: &Path, now: u64, interval_secs: u64) -> bool {
+    if interval_secs == 0 {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(state_path) else {
+        return true;
+    };
+    let Some(last_checked) = raw
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok())
+    else {
+        return true;
+    };
+    now < last_checked || now.saturating_sub(last_checked) >= interval_secs
+}
+
+fn recorded_installed_tag(state_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(state_path).ok()?;
+    raw.lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn record_auto_check(state_path: &Path, now: u64, installed_tag: Option<&str>) {
+    if let Some(parent) = state_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = match installed_tag {
+        Some(tag) => format!("{now}\n{tag}\n"),
+        None => format!("{now}\n"),
+    };
+    let _ = std::fs::write(state_path, body);
+}
+
+struct AutoUpdateLock {
+    path: PathBuf,
+}
+
+impl AutoUpdateLock {
+    fn try_acquire(dir: &Path) -> Option<Self> {
+        std::fs::create_dir_all(dir).ok()?;
+        let path = dir.join("auto-update.lock");
+        for _ in 0..2 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = write!(file, "{}", std::process::id());
+                    return Some(Self { path });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .map(|age| age.as_secs() >= AUTO_UPDATE_LOCK_STALE_SECS)
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for AutoUpdateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Background GitHub Releases updater used by long-running `serve` / `console`
+/// processes. It never writes to stdout (stdio MCP owns that channel), never
+/// blocks command startup, and never stops the server if an update fails.
+async fn auto_update_once() -> Result<()> {
+    if !auto_update_enabled() {
+        return Ok(());
+    }
+
+    let dir = auto_update_dir();
+    let state_path = dir.join("update-check.ts");
+    let now = now_unix_secs();
+    if !should_auto_check(&state_path, now, auto_update_interval_secs()) {
+        return Ok(());
+    }
+
+    let Some(_lock) = AutoUpdateLock::try_acquire(&dir) else {
+        return Ok(());
+    };
+    let client = http_client()?;
+    let release = fetch_release(&client, None).await?;
+    let tag = release_tag(&release)?;
+    let current = env!("CARGO_PKG_VERSION");
+
+    if !is_newer_version(current, tag) {
+        record_auto_check(&state_path, now, None);
+        tracing::debug!(current, tag, "cua-hub is up to date");
+        return Ok(());
+    }
+
+    // A long-running process keeps reporting its old compiled version after it
+    // has already swapped the executable on disk. Do not download the same
+    // release again on every background tick; the next process start loads it.
+    if recorded_installed_tag(&state_path).as_deref() == Some(tag) {
+        record_auto_check(&state_path, now, Some(tag));
+        return Ok(());
+    }
+
+    eprintln!(
+        "[cua-hub] new GitHub Release {tag} available (current v{current}); updating in background..."
+    );
+    match install_release(&client, &release, tag, false, false).await {
+        Ok(installed) => {
+            record_auto_check(&state_path, now, Some(tag));
+            eprintln!(
+                "[cua-hub] updated to {tag} at {}. Restart cua-hub to use the new version.",
+                installed.executable.display()
+            );
+            if !installed.synced_skills.is_empty() {
+                tracing::debug!(
+                    count = installed.synced_skills.len(),
+                    "synced installed cua-hub skill files during automatic update"
+                );
+            }
+            Ok(())
+        }
+        Err(error) => {
+            // Remember the attempt so a bad release or offline cache cannot
+            // trigger a download on every single MCP client reconnect.
+            record_auto_check(&state_path, now, None);
+            Err(error.context(format!(
+                "automatic update to {tag} failed; continuing with v{current}"
+            )))
+        }
+    }
+}
+
+/// Long-lived background worker for `cua-hub serve` / `cua-hub console`.
+pub async fn watch_for_updates() {
+    loop {
+        if let Err(error) = auto_update_once().await {
+            tracing::warn!(error = %error, "automatic update from GitHub Releases failed");
+        }
+        if !auto_update_enabled() {
+            return;
+        }
+        let configured = auto_update_interval_secs();
+        // Zero means "check on every new process start"; a resident worker still
+        // waits before polling again so it can never spin in a hot loop.
+        let wait_secs = if configured == 0 {
+            AUTO_CHECK_INTERVAL_SECS
+        } else {
+            configured.max(60)
+        };
+        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +602,38 @@ mod tests {
             std::fs::read_to_string(claude_dir.join("SKILL.md")).unwrap(),
             "updated skill"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_check_state_rate_limits_within_interval() {
+        let dir = std::env::temp_dir().join(format!("cua-auto-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("update-check.ts");
+        assert!(should_auto_check(&state, 1_000, 3_600));
+        record_auto_check(&state, 1_000, Some("v0.3.1"));
+        assert!(!should_auto_check(&state, 4_599, 3_600));
+        assert!(should_auto_check(&state, 4_600, 3_600));
+        assert!(should_auto_check(&state, 1, 3_600));
+        assert_eq!(recorded_installed_tag(&state).as_deref(), Some("v0.3.1"));
+        assert!(should_auto_check(&state, 1_000, 0));
+        record_auto_check(&state, 2_000, None);
+        assert_eq!(recorded_installed_tag(&state), None);
+        assert!(!should_auto_check(&state, 2_001, 3_600));
+        std::fs::write(&state, "not-a-timestamp").unwrap();
+        assert!(should_auto_check(&state, 1_000, 3_600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_update_lock_is_single_instance_and_reusable_after_drop() {
+        let dir = std::env::temp_dir().join(format!("cua-auto-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = AutoUpdateLock::try_acquire(&dir);
+        assert!(first.is_some());
+        assert!(AutoUpdateLock::try_acquire(&dir).is_none());
+        drop(first);
+        assert!(AutoUpdateLock::try_acquire(&dir).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

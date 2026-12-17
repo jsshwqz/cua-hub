@@ -877,6 +877,7 @@ fn main() -> Result<()> {
         }
         Command::Console { bind } => {
             let runtime = tokio::runtime::Runtime::new()?;
+            spawn_background_update(&runtime);
             runtime.block_on(console::serve(&bind))
         }
         Command::Serve {
@@ -902,6 +903,7 @@ fn main() -> Result<()> {
                 let _bar = cua_io::supervise::ensure(true, "", 0);
             }
             let runtime = tokio::runtime::Runtime::new()?;
+            spawn_background_update(&runtime);
             match http {
                 Some(bind) => runtime.block_on(mcp::serve_http_with_profile(&bind, tools)),
                 None => runtime.block_on(mcp::serve_with_profile(tools)),
@@ -929,6 +931,10 @@ fn main() -> Result<()> {
         }
         Command::Skill { action } => run_skill_cmd(action),
     }
+}
+
+fn spawn_background_update(runtime: &tokio::runtime::Runtime) {
+    drop(runtime.spawn(updater::watch_for_updates()));
 }
 
 fn doctor() -> Result<()> {

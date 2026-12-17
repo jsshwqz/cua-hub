@@ -79,21 +79,28 @@
 
 > 📘 完整配置、按需启停方案与实战范例请查阅 **[完整使用手册 (`docs/USAGE.md`)](docs/USAGE.md)**。
 
-### 1. 插件市场与一键安装（npx / Skills / Claude Plugin）
+### 1. 安装与接入（推荐 GitHub Releases，不依赖 npm）
 
-支持免手动下载二进制、直接通过 MCP / Skill 市场一键接入：
+`cua-hub` 的官方主分发渠道是 **GitHub Releases**，直接下载预编译包即可使用，不依赖 npm 登录或 npm 注册表：
 
-- **通用 MCP 一键配置（无需提前装包，首次运行自动拉取并校验 `SHA256SUMS.txt`；推荐 `--tools super` 极速省 Token）**：
+- **下载预编译包（全平台推荐）**：从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应系统的压缩包，解压后放入 `PATH`（如 `D:\Tools\cua-hub\` 或 `/usr/local/bin/`），然后自检：
+  ```bash
+  cua-hub doctor
+  ```
+- **配置 MCP 客户端（使用已安装的二进制，不走 npm）**：
   ```json
   {
     "mcpServers": {
       "cua-hub": {
-        "command": "npx",
-        "args": ["-y", "cua-hub", "serve", "--tools", "super"]
+        "command": "D:\\Tools\\cua-hub\\cua-hub.exe",
+        "args": ["serve", "--tools", "super"]
       }
     }
   }
   ```
+  也可运行 `cua-hub mcp-config --client antigravity --tools super` 生成对应客户端的配置。
+- **自动更新（GitHub Releases）**：`cua-hub serve` / `cua-hub console` 启动后会在后台定期检查最新正式版（默认每 6 小时一次），发现新版后自动下载、校验 `SHA256SUMS.txt` 并安全替换二进制，**下次启动生效**，不会阻塞 MCP 服务启动。也可手动执行 `cua-hub update --check` / `cua-hub update`。设置 `CUA_HUB_AUTO_UPDATE=0` 可关闭后台自动更新，`CUA_HUB_UPDATE_CHECK_INTERVAL_SECS` 可调整检查间隔。
+  > npm 上的 `npx cua-hub` 旧入口版本可能滞后，请以 GitHub Releases 安装包为准。
 - **跨平台 Skill 市场（Claude Code / Cursor / Codex / Antigravity / `skills.sh`）**：
   ```bash
   npx skills add jsshwqz/cua-hub
@@ -108,10 +115,7 @@
   dsh plugin --profile web add https://github.com/jsshwqz/cua-hub/tree/main/integrations/dsh-plugin
   ```
 - **Gemini 网页版通用子 Agent MCP（`integrations/gemini-web-mcp`）**：零依赖 Node.js MCP 服务端，通过本机 Chrome CDP + WSL2 防火墙免疫 IPC 通道，将已登录的 Gemini 网页版（`gemini.google.com`）接入 Antigravity、Claude Code、Codex、Cursor、Gemini CLI 等任意 MCP 客户端（详见 [gemini-web-mcp README](integrations/gemini-web-mcp/README.md)）。
-- **手动下载预编译包或源码构建**：从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应系统的预编译包并放入 `PATH`（或运行 `cargo build --release -p cua-cli --bin cua-hub` 源码构建），然后执行环境自检：
-  ```bash
-  cua-hub doctor
-  ```
+- **源码构建**：`cargo build --release -p cua-cli --bin cua-hub`。
 
 ### 2. 一键接入任意 AI Agent（推荐 Stdio 按需模式，不用即停）
 

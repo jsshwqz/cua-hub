@@ -4,6 +4,11 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 未发布
+
+- **GitHub Releases 后台自动更新（不依赖 npm）**：`cua-hub serve` / `cua-hub console` 启动后由常驻后台任务定期检查 GitHub Releases 最新正式版（默认每 6 小时一次，单实例锁 + 失败限频 + 已安装 tag 去重），发现新版自动校验 `SHA256SUMS.txt` 并热替换二进制，下次启动生效；可通过 `CUA_HUB_AUTO_UPDATE=0` 关闭、`CUA_HUB_UPDATE_CHECK_INTERVAL_SECS` 调整间隔。自动更新只写 stderr，不污染 stdio MCP 协议，也不阻塞服务启动；失败仅告警并在后续周期重试。
+- **修复 npm 发布工作流“假成功”**：`publish-npm.yml` 改为仅手动触发；未配置 `NPM_TOKEN` 时直接报错退出，`npm publish` 不再用 `|| echo` 吞掉失败，已有版本显式跳过，npm 版本等待超时也会失败。`README.md` 与 `docs/USAGE.md` 以 GitHub Releases 为官方主分发渠道，npm 旧入口仅保留兼容说明。
+
 ## 0.3.0 — 2026-12-16
 
 ### 全链路效率与架构大升级（UPG-01..UPG-12，PR #87 / Issue #86）

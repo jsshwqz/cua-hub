@@ -39,6 +39,7 @@ cua-hub update
 ```
 
 - **Windows 安全热替换**：即使当前 MCP 会话正占用旧 `cua-hub.exe`，更新器也会自动将其重命名为 `.old` 再写入新版本，下一次新会话即刻生效。
+- **后台自动更新（不依赖 npm）**：`cua-hub serve` 与 `cua-hub console` 会在后台定期检查 GitHub Releases 最新正式版（默认每 6 小时一次，单实例锁防重复下载）；发现新版后自动下载、校验 `SHA256SUMS.txt`、替换当前二进制并同步已安装的 `SKILL.md`，下次启动生效。网络或替换失败只记录到 stderr，不会影响当前服务，并在后续周期重试；设置环境变量 `CUA_HUB_AUTO_UPDATE=0` 可关闭，`CUA_HUB_UPDATE_CHECK_INTERVAL_SECS` 可调整检查间隔（秒，常驻进程最低按 60 秒执行）。
 - **跨平台标准 Skill 目录**：仓库根目录内置标准 `skills/cua-hub/SKILL.md` 与 `.claude-plugin/plugin.json`；执行 `cua-hub update` 时会自动同步更新 `~/.gemini/config/skills/cua-hub/`、`~/.claude/skills/cua-hub/`、`~/.codex/skills/cua-hub/` 与 `~/.agents/skills/cua-hub/` 中已安装的技能文件。
 
 ### 方式 B：源码编译（Rust 1.85+）
