@@ -4,6 +4,14 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.3 — 2026-12-21
+
+> **分发状态**：GitHub Releases 与 npm（`cua-hub` / `dsh-plugin-cua-hub`）同步发布。
+
+- **skill 动态发现 discover/invoke**：`--tools super` 仍只有 8 个入口，AI 可经 `skill` 的 `discover` 按关键词搜索全部 52 个原子工具（返回说明与完整 schema），再经 `invoke` 按名调用，走同一安全裁决；功能不藏、上下文不堆。
+- **工具预算守卫**：三档封顶 super 8 / core 18 / all 60，schema 字符预算 super ≤ 9000、core ≤ 32000、all ≤ 100000，一进一出写入 AGENTS.md。
+- **Agent Plugins 1.1.0 清单**：根目录 `plugin.json` / `mcp.json`（仅 cua-hub stdio，无第三方端点与密钥）+ 零依赖校验脚本 `scripts/validate-a7s-manifests.mjs`。
+
 ## 0.3.2 — 2026-12-17
 
 > **分发状态**：仍仅通过 **GitHub Releases** 发布；npm 注册表上的 `cua-hub` 仍为 `0.2.7`，`npx cua-hub` 不会获取本版本。已安装 `v0.3.1` 的用户会由后台自动更新到 `v0.3.2`，重启服务后生效（也可手动 `cua-hub update` 后重启）。
