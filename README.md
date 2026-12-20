@@ -13,7 +13,7 @@
 </p>
 
 > [!IMPORTANT]
-> **发布状态（2026-12-17）**：`v0.3.2` 目前仅通过 **GitHub Releases** 分发。由于维护者 npm 账号的邮箱验证码持续无法送达，npm 发布仍不可用；npm 注册表里的 `cua-hub` 仍是 `0.2.7`，`npx cua-hub` 不会获取 `v0.3.2`。请从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载安装包；已安装 `v0.3.1` 的用户会由程序后台自动更新到 `v0.3.2`，重启服务后生效。
+> **发布状态（2026-12-20）**：`v0.3.2` 现已同步发布至 **GitHub Releases**、**npm**（`cua-hub@0.3.2`、`dsh-plugin-cua-hub@0.3.2`，均附 SLSA provenance 签名）以及 **Official MCP Registry**（`io.github.jsshwqz/cua-hub@0.3.2`）。官方仍推荐从 [GitHub Releases](https://github.com/jsshwqz/cua-hub/releases/latest) 下载预编译包；已安装 `v0.3.1` 的用户会由程序后台自动更新到 `v0.3.2`，重启服务后生效。
 
 <p align="center">
   <a href="#核心亮点">核心亮点</a> ·

@@ -2,7 +2,7 @@
 
 本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
-> **发布状态声明（2026-12-17）**：`v0.3.2` 仅通过 GitHub Releases 分发。npm 注册表上的 `cua-hub` 仍是 `0.2.7`（维护者 npm 登录邮箱验证码持续无法送达，npm 发布仍不可用），因此 `npx cua-hub` 不会获得 `v0.3.2`，请使用下方 GitHub Releases 预编译包或源码构建。`v0.3.0` 及更早的二进制用户需先手动执行一次 `cua-hub update` 或重新下载安装包；已安装 `v0.3.1` 的用户会由后台自动更新到 `v0.3.2`，重启后生效。
+> **发布状态声明（2026-12-20）**：`v0.3.2` 现已同步发布至 GitHub Releases、npm（`cua-hub@0.3.2`、`dsh-plugin-cua-hub@0.3.2`）及 Official MCP Registry（`io.github.jsshwqz/cua-hub@0.3.2`）；仍推荐优先使用下方 GitHub Releases 预编译包或源码构建。`v0.3.0` 及更早的二进制用户需先手动执行一次 `cua-hub update` 或重新下载安装包；已安装 `v0.3.1` 的用户会由后台自动更新到 `v0.3.2`，重启后生效。
 
 ---
 
