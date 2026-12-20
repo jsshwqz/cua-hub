@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "cua-hub",
+  "displayName": "CUA Hub",
+  "version": "0.3.2",
+  "description": "Native Rust multi-engine computer use operating system for AI agents (Vision, 4-mode CDP Browser, Windows UIA / Linux AT-SPI2, Security Guardrails & Antigravity HITL).",
+  "author": {
+    "name": "jsshwqz",
+    "url": "https://github.com/jsshwqz"
+  },
+  "homepage": "https://github.com/jsshwqz/cua-hub#readme",
+  "repository": "https://github.com/jsshwqz/cua-hub",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "agent",
+    "browser",
+    "cdp",
+    "uia",
+    "at-spi2",
+    "automation",
+    "hitl",
+    "rust"
+  ]
+}
