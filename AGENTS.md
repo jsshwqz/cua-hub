@@ -54,3 +54,9 @@ change can click, type, or leak on a user's machine.
 
   It must exit 0. A red validator blocks the release; fix the manifest,
   do not relax the check.
+
+## 工具数量管控（2026-12-20 用户拍板）
+
+- 三档预算：`super` ≤ 8 工具、`core` ≤ 18、`all` ≤ 60；schema 字符预算 super ≤ 9000、core ≤ 32000、all ≤ 100000（实测 0.3.2：7524 / 26649 / 88210 字符，all 档约 2.2 万 token 上下文）。
+- 新增工具准入：先证明现有 super/raw 入口做不到；突破预算必须合并或下线旧工具（一进一出），或在 PR 中说明理由并同步上调 `tool_budget_guard_counts_and_schema_size` 守卫，禁止悄悄堆工具。
+- 默认推荐 super；all 只在明确需要细粒度原子工具时开启。
