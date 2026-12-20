@@ -1389,6 +1389,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_budget_guard_counts_and_schema_size() {
+        // 管控：工具只许合并/替换，不许无上限堆。新增工具突破任一上限时，
+        // 必须先合并或下线旧工具，或在 PR 中说明并同步上调本守卫。
+        for (profile, max_tools, max_schema_chars) in [
+            (ToolProfile::Super, 8usize, 9_000usize),
+            (ToolProfile::Core, 18, 32_000),
+            (ToolProfile::All, 60, 100_000),
+        ] {
+            let resp = handle_request_with_profile(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                profile,
+            )
+            .await
+            .unwrap();
+            let tools = resp["result"]["tools"].as_array().unwrap();
+            assert!(
+                tools.len() <= max_tools,
+                "{profile:?} exposes {} tools, budget is {max_tools}",
+                tools.len()
+            );
+            let schema_chars = serde_json::to_string(tools).unwrap().len();
+            assert!(
+                schema_chars <= max_schema_chars,
+                "{profile:?} schema is {schema_chars} chars, budget is {max_schema_chars}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn stop_on_unchanged_halts_chain_on_unchanged_step() {
         let _guard = TEST_GLOBAL_LOCK.lock().await;
         reset_concurrency_state();

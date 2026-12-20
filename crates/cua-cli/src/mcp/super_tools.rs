@@ -143,11 +143,14 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Zero-LLM parameterized micro-skills & human demo recorder (`data/skills/`): `list`, `inspect`, `compile`, `run`, `delete`, `record_start`, `record_stop`, `record_status`.",
+            "description": "Micro-skills, demo recorder, and dynamic tool discovery: `discover` searches all 60 tools by keyword, `invoke` calls one by name; plus `list`/`inspect`/`compile`/`run`/`delete`/`record_*`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status"] },
+                    "action": { "type": "string", "enum": ["discover", "invoke", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status"] },
+                    "query": { "type": "string" },
+                    "tool": { "type": "string" },
+                    "args": { "type": "object" },
                     "name": { "type": "string" },
                     "description": { "type": "string" },
                     "run_dir": { "type": "string" },
@@ -394,6 +397,45 @@ async fn handle_skill(args: &Value) -> Value {
     let dir = skill_compiler::skills_dir();
 
     match action.as_str() {
+        "discover" => {
+            // 动态发现：平时只暴露 8 个超级工具省上下文，需要细粒度能力时
+            // 按关键词搜全部工具目录，命中才返回完整 schema。
+            let query = args["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 60) as usize;
+            let defs = super::protocol::tool_defs();
+            let mut hits = Vec::new();
+            if let Some(items) = defs.as_array() {
+                for item in items {
+                    let name = item["name"].as_str().unwrap_or("");
+                    if SUPER_TOOL_NAMES.contains(&name) { continue; }
+                    let desc = item["description"].as_str().unwrap_or("");
+                    if query.is_empty() {
+                        hits.push(json!({"name": name, "description": desc}));
+                    } else if name.to_ascii_lowercase().contains(&query)
+                        || desc.to_ascii_lowercase().contains(&query) {
+                        hits.push(json!({"name": name, "description": desc, "inputSchema": item["inputSchema"]}));
+                    }
+                    if hits.len() >= limit { break; }
+                }
+            }
+            tool_ok(json!({"ok": true, "action": "discover", "query": query, "count": hits.len(), "tools": hits,
+                "hint": "Call skill(action=\"invoke\", tool=\"<name>\", args={...}) to run one."}))
+        }
+        "invoke" => {
+            let Some(tool) = args["tool"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return tool_err("`skill invoke` requires `tool` (find names via action=\"discover\")");
+            };
+            if SUPER_TOOL_NAMES.contains(&tool) {
+                return tool_err("invoke only calls atomic tools; call super tools directly");
+            }
+            let known = super::protocol::tool_defs().as_array()
+                .is_some_and(|items| items.iter().any(|i| i["name"].as_str() == Some(tool)));
+            if !known {
+                return tool_err(format!("unknown tool `{tool}`; search via skill(action=\"discover\", query=\"...\")"));
+            }
+            let tool_args = if args["args"].is_object() { args["args"].clone() } else { json!({}) };
+            call_tool_single_inner(tool, &tool_args).await
+        }
         "record_start" => {
             crate::demo_recorder::ensure_resolver_registered();
             let name = args["name"].as_str();
@@ -706,6 +748,26 @@ mod tests {
             "super schema too large: {} bytes",
             serialized.len()
         );
+    }
+
+    #[tokio::test]
+    async fn skill_discover_searches_catalog_and_invoke_rejects_unknown() {
+        let found = handle_skill(&json!({"action": "discover", "query": "clipboard"})).await;
+        let text = found["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("clipboard"),
+            "discover should find clipboard tools: {text}"
+        );
+        let catalog = handle_skill(&json!({"action": "discover", "limit": 60})).await;
+        let catalog_text = catalog["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            catalog_text.contains("\"count\":52"),
+            "catalog should list 52 atomic tools: {catalog_text}"
+        );
+        let unknown = handle_skill(&json!({"action": "invoke", "tool": "no_such_tool_xyz"})).await;
+        assert_eq!(unknown["isError"], true);
+        let recursive = handle_skill(&json!({"action": "invoke", "tool": "skill"})).await;
+        assert_eq!(recursive["isError"], true);
     }
 
     #[tokio::test]
