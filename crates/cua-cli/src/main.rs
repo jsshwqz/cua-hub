@@ -520,12 +520,46 @@ enum DesktopCtlCmd {
     Type { text: String },
     /// Send a key chord.
     Key { combo: String },
-    /// Add an application to the persistent `app-approvals.json` store.
-    ApproveApp { app: String },
+    /// Add an application to the persistent `app-approvals.json` store with optional capability tier & TTL.
+    ApproveApp {
+        app: String,
+        /// Capability tier: `full`, `click_only`, or `read_only`.
+        #[arg(long, default_value = "full")]
+        access: String,
+        /// Optional approval lifetime in seconds (omitted = persistent).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
     /// Remove an application from `app-approvals.json`.
     RevokeApp { app: String },
-    /// List approved applications.
+    /// List approved applications and active capability policies.
     ListApprovedApps,
+    /// Manage safe repeatable dialog auto-handling rules (`data/dialog-rules.json`).
+    DialogRule {
+        /// Action: `list`, `add`, or `remove`.
+        action: String,
+        /// Rule identifier (required for `add` and `remove`).
+        #[arg(long)]
+        id: Option<String>,
+        /// Target process/app name (required for `add`).
+        #[arg(long)]
+        app: Option<String>,
+        /// Substring required in dialog title (required for `add`).
+        #[arg(long)]
+        title_contains: Option<String>,
+        /// Optional substring required in dialog body text.
+        #[arg(long)]
+        text_contains: Option<String>,
+        /// Keyboard chord to send on match (default: `Return`; mutually exclusive with `--selector`).
+        #[arg(long)]
+        combo: Option<String>,
+        /// Semantic button selector to invoke on match (e.g. `name:OK`).
+        #[arg(long)]
+        selector: Option<String>,
+        /// Optional rule lifetime in seconds.
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
     /// Inspect or switch Human/AI control ownership and visual teach-mode pointer settings.
     Control {
         /// Action: status, acquire, release, toggle, or configure
@@ -1303,10 +1337,24 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
         DesktopCtlCmd::Key { combo } => {
             invoke_mcp_cli("key", serde_json::json!({ "combo": combo }))
         }
-        DesktopCtlCmd::ApproveApp { app } => {
+        DesktopCtlCmd::ApproveApp {
+            app,
+            access,
+            ttl_secs,
+        } => {
+            let tier = cua_core::security::AppAccessTier::parse(&access)?;
             let store = cua_core::security::AppApprovalStore::open_default();
-            store.approve(&app)?;
-            println!("approved `{app}` in {}", store.path().display());
+            let policy = store.approve_with_policy(&app, tier, ttl_secs)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "app": app,
+                    "access": policy.access,
+                    "expires_at": policy.expires_at,
+                    "path": store.path(),
+                }))?
+            );
             Ok(())
         }
         DesktopCtlCmd::RevokeApp { app } => {
@@ -1322,9 +1370,85 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "path": store.path(),
                     "approved_apps": store.list()?,
+                    "policies": store.list_policies()?,
                 }))?
             );
             Ok(())
+        }
+        DesktopCtlCmd::DialogRule {
+            action,
+            id,
+            app,
+            title_contains,
+            text_contains,
+            combo,
+            selector,
+            ttl_secs,
+        } => {
+            let store = cua_core::security::DialogRuleStore::open_default();
+            match action.trim().to_ascii_lowercase().as_str() {
+                "list" => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "path": store.path(),
+                            "rules": store.list()?,
+                        }))?
+                    );
+                    Ok(())
+                }
+                "add" => {
+                    let id = id.ok_or_else(|| anyhow::anyhow!("`add` requires `--id`"))?;
+                    let app = app.ok_or_else(|| anyhow::anyhow!("`add` requires `--app`"))?;
+                    let title_contains = title_contains
+                        .ok_or_else(|| anyhow::anyhow!("`add` requires `--title-contains`"))?;
+                    let auto_action = match (selector, combo) {
+                        (Some(_), Some(_)) => {
+                            anyhow::bail!("pass either `--combo` or `--selector`, not both")
+                        }
+                        (Some(sel), None) => {
+                            cua_core::security::DialogAutoAction::ClickSelector { selector: sel }
+                        }
+                        (None, combo) => cua_core::security::DialogAutoAction::Key {
+                            combo: combo.unwrap_or_else(|| "Return".to_string()),
+                        },
+                    };
+                    let rule = store.add_rule(
+                        &id,
+                        &app,
+                        &title_contains,
+                        text_contains.as_deref(),
+                        auto_action,
+                        ttl_secs,
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "rule": rule,
+                            "path": store.path(),
+                        }))?
+                    );
+                    Ok(())
+                }
+                "remove" | "delete" | "rm" => {
+                    let id = id.ok_or_else(|| anyhow::anyhow!("`remove` requires `--id`"))?;
+                    let removed = store.remove_rule(&id)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "id": id,
+                            "removed": removed,
+                            "path": store.path(),
+                        }))?
+                    );
+                    Ok(())
+                }
+                other => anyhow::bail!(
+                    "unsupported dialog-rule action `{other}`; expected `list`, `add`, or `remove`"
+                ),
+            }
         }
         DesktopCtlCmd::Control {
             action,

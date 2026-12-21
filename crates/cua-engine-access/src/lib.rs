@@ -668,13 +668,22 @@ impl UiSnapshot {
             out.push_str(&"  ".repeat(n.depth));
             out.push_str(&n.control_type);
             if !n.name.is_empty() {
-                out.push_str(&format!(" \"{}\"", truncate(&n.name, 80)));
+                let clean = cua_core::security::sanitize_untrusted_line(&n.name);
+                if !clean.is_empty() {
+                    out.push_str(&format!(" \"{}\"", truncate(&clean, 80)));
+                }
             }
             if !n.automation_id.is_empty() {
-                out.push_str(&format!(" #{}", n.automation_id));
+                let clean_id = cua_core::security::sanitize_untrusted_line(&n.automation_id);
+                if !clean_id.is_empty() {
+                    out.push_str(&format!(" #{clean_id}"));
+                }
             }
             if !n.value.is_empty() && n.value != n.name {
-                out.push_str(&format!(" value=\"{}\"", truncate(&n.value, 60)));
+                let clean_val = cua_core::security::sanitize_untrusted_line(&n.value);
+                if !clean_val.is_empty() {
+                    out.push_str(&format!(" value=\"{}\"", truncate(&clean_val, 60)));
+                }
             }
             if n.focused {
                 out.push_str(" FOCUSED");
