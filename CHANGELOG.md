@@ -4,6 +4,30 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.6 — 2026-12-21
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本实现零新增 MCP 工具（仍保持 `8 Super / 18 Core / 60 All` 预算），对齐 2026 年底主流厂商 CUA 核心能力并落地四项高频工程增效。
+
+- **安全基座加固：Unicode Bidi 净化、浏览器域名/HTTPS 策略、分级应用授权与安全弹窗规则（PR #106）**：
+  - `cua-core::security` 新增 `sanitize_untrusted_line()`，在桌面窗口标题、UIA/AT-SPI 控件树、浏览器 AX 树与页面摘要入口统一剥离零宽与 Unicode Bidi 控制符（防不可见提示词注入）。
+  - 浏览器引擎新增 `BrowserUrlPolicy`（`CUA_HUB_BROWSER_ALLOW_DOMAINS` 域名白名单、`CUA_HUB_BROWSER_ENFORCE_HTTPS` 强制 HTTPS、严格 `reqwest::Url::host_str()` 解析，且在 CDP `navigate` 重定向后二次校验）。
+  - `AppApprovalStore` 升级为分级授权与可选过期时间（`AppAccessTier`: `full` / `click_only` / `read_only`，`--ttl-secs`），`resolve_indexed_node` / `window_input` / `invoke_control` 均强制校验；新增 `DialogRuleStore`（`data/dialog-rules.json`）与 `is_high_risk_dialog()` 防火墙，CLI 同步扩展 `desktop-ctl approve-app --access/--ttl-secs` 与 `desktop-ctl dialog-rule list|add|remove`。
+- **浏览器非消耗 `state_changes` 侧信道与子树范围感知（PR #107）**：
+  - 浏览器 CDP 层自动非阻塞关闭安全 JS 弹窗（`alert`/`confirm`/`prompt` 默认 `accept: false`），并同时监听页面级 `Page.windowOpen` 与浏览器级 `Target.targetCreated` 及下载启动事件，在 `browser_navigate`/`browser_state`/`browser_click`/`browser_type`/`browser_fill_form` 仅当非空时附带 `"state_changes"`（零冗余噪音）。
+  - `browser_state`、`sense(target="browser")` 与 `browser(action="state")` 新增可选 `root_ref`（局部子树锚定）与 `query`（关键词过滤，适配 Chrome BFS 级序 AX 树且不误拼跨分支 `StaticText`），经真实 headless Chrome 端到端回归验证通过。
+- **零等待安全重复弹窗快通与本地 System 1 快脑解封（PR #108）**：
+  - `run_flow` 新增 `auto_dialogs`（`true`/`false`/内联规则数组）并与持久 `DialogRuleStore` 联动：在变更型桌面步骤后自动检测已知安全重复弹窗，前置校验 `FORBIDDEN_APPS` 与 `is_high_risk_dialog()`、二次校验弹窗标题与浅层 AX 正文后毫秒级回车/点按钮，零等待且跨 `pause_for_human` / `resume_flow` 持久保留。
+  - `cua-engine-browser::system1` 新增 `is_loopback_base_url()`，允许本机 Ollama / LM Studio（`localhost` / `127.0.0.1` / `[::1]`）免 API Key 直接作为 System 1 快脑运行，并省略空 `Authorization` 头；`run_flow` `super` schema 补全 `sub_goal` / step `goal` / `auto_dialogs`（保持在 `< 8000` 字节紧凑预算内）。
+- **原生 `Action::Zoom`、Anthropic `computer_20260801`、OpenAI Responses API 与 Google Gemini GA 适配器（PR #109）**：
+  - 全链路新增原生无副作用只读动作 `Action::Zoom { x, y, width, height }`（`cua_io::crop_region_jpeg` 全分辨率局部裁剪观测回传），适配小字/密集表格/CAD 细粒度按钮。
+  - Anthropic 视觉适配器默认升级至 `computer_20260801`（`anthropic-beta: computer-use-2026-08-01`、`enable_zoom: true`、默认模型 `claude-sonnet-4-6`，批次遇错立即中止后续动作；可通过 `CUA_HUB_ANTHROPIC_COMPUTER_BETA=20250124` 回退旧协议）。
+  - OpenAI 视觉适配器新增 `CUA_HUB_OPENAI_API_MODE=responses` 模式（支持批量 `computer_call`、`zoom` 及 `pending_safety_checks` 自动升级 `Action::CallUser`）。
+  - 新增 Google Gemini GA `computer_use` 原生引擎（`--provider gemini`，`ENVIRONMENT_DESKTOP`/`ENVIRONMENT_BROWSER`、`enable_prompt_injection_detection: true`、`0..=1000` 坐标反归一化、`zoom_region` 与 `safety_decision: require_confirmation` 升级人工确认）。
+- **有界 SQLite 自动裁剪与零 LLM Token 本地复盘（PR #110）**：
+  - `StateDb::prune_stale(max_age_days, max_cache_entries, max_runs)` 按时间与容量上限自动清理过期 `element_cache` 与旧完结 `runs`/`run_steps`，严格保留 `running` 与 `paused_human` 现场；`cua-hub serve` 启动时执行一次轻量保守清理（可通过 `CUA_HUB_AUTO_PRUNE=0` 关闭）。
+  - `StateDb::retro_report(limit_runs)` 基于 SQLite 历史运行与五段式 `timings_json` **0 LLM tokens** 聚合输出：成功率/暂停率、耗时热点、脆弱目标（≥2 次 `unchanged`/`failed`）、可编译为微技能的高频重复目标与可执行优化建议。
+  - 零新增 MCP 工具：通过 `skill(action="retro")` / `skill(action="prune")` 与 CLI `cua-hub retro [--limit N] [--json] [--prune]` 即可一键调用。
+
 ## 0.3.5 — 2026-12-21
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。
