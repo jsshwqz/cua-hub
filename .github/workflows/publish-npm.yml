@@ -99,7 +99,7 @@ jobs:
           VER=$(node -p 'require("./server.json").version')
           echo "Waiting for cua-hub@${VER} to become visible on registry.npmjs.org..."
           LIVE=0
-          for i in $(seq 1 24); do
+          for i in $(seq 1 48); do
             if curl -fsSL "https://registry.npmjs.org/cua-hub/${VER}" >/dev/null 2>&1; then
               LIVE=1
               break
@@ -107,7 +107,7 @@ jobs:
             sleep 5
           done
           if [ "$LIVE" -ne 1 ]; then
-            echo "::error::cua-hub@${VER} did not appear on registry.npmjs.org after 120 seconds."
+            echo "::error::cua-hub@${VER} did not appear on registry.npmjs.org after 240 seconds."
             exit 1
           fi
           echo "cua-hub@${VER} is live on npm!"

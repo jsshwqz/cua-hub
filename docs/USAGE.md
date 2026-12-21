@@ -95,14 +95,15 @@ cua-hub mcp-config --client codex --tools core
 }
 ```
 
-### 2.2 `--tools core` 与 `--tools all` 工具集选择
+### 2.2 `--tools super` / `--tools core` / `--tools all` 工具集选择
 
 | 参数 | 暴露工具数量 | 适用场景 |
 | :--- | :--- | :--- |
-| `--tools core` | **17 个核心高频工具** | `run_task` / `start_task` / `task_status` / `task_cancel` / `browser_task` / `resume_task` / `capture_screen` / `window_state` / `invoke_element` / `set_element_value` / `browser_open` / `browser_state` / `browser_click` / `browser_type` / `browser_fill_form` / `browser_extract` / `browser_close`。显著节省大模型上下文 Token，推荐日常 Agent 使用。 |
-| `--tools all`（默认） | **全部 51 个工具** | 需要细粒度像素操作（`drag`、`mouse_down`、`window_input`）、多 URL 并发提取（`browser_batch_extract`）、网络/控制台环形日志或历史回放时启用。 |
+| `--tools super`（推荐默认） | **8 个统一超级工具** | `sense` / `run_flow` / `extract` / `browser` / `skill` / `human` / `app_fast` / `raw`（schema ≤ 9000 字符），最低上下文开销，推荐日常 Agent 默认开启。 |
+| `--tools core` | **18 个核心高频工具** | `run_task` / `start_task` / `task_status` / `task_cancel` / `browser_task` / `resume_task` / `capture_screen` / `window_state` / `invoke_element` / `set_element_value` / `browser_open` / `browser_state` / `browser_click` / `browser_type` / `browser_fill_form` / `browser_extract` / `browser_close` / `pointer_control`。 |
+| `--tools all`（CLI 默认） | **全部 60 个工具** | 仅在需要细粒度像素/原子工具（`drag`、`mouse_down`、`window_input`）、多标签顺序批量提取（`browser_batch_extract`）、网络/控制台环形日志或历史回放时启用。 |
 
-也可通过环境变量 `CUA_HUB_TOOLS=core` 覆盖默认值。
+也可通过环境变量 `CUA_HUB_TOOLS=super`（或 `core` / `all`）覆盖默认值。
 
 ### 2.3 HTTP 共享模式（多 Agent 复用同一端点）
 
