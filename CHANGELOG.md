@@ -4,6 +4,19 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.7 — 2026-12-21
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本彻底根治多 Agent 自动更新互锁、Windows 解压/热替换失败、GitHub API 限流及无可见更新提示等 6 项缺陷（PR #112，零新增 MCP 工具）。
+
+- **多 Agent 路径隔离与即时协同更新（`updater.rs`）**：状态文件升级为 `~/.cua-hub/update-state.json`，按规范化可执行文件路径分别记录当前版本、检测到的最新版本、已热替换待重启版本与错误详情，锁文件同步改为按路径隔离（`auto-update-<hash>.lock`），彻底杜绝一个 Agent 更新后阻塞本机其他 Agent 二进制（`PATH` / `npx` 缓存 / DSH 缓存）的问题；同时共享 15 分钟 `cached_latest_tag` 缓存，让同机多个 Agent 立即各自完成升级而不重复打 GitHub。
+- **Windows 解压与连续热替换修复**：Windows `.zip` 优先调用 `%SystemRoot%\System32\tar.exe` 并在失败时回退至 PowerShell `Expand-Archive`（杜绝 Git Bash GNU `tar` 解压 `.zip` 静默失败）；热替换改用唯一 `<exe>.old.<pid>.<ms>` 备份名并顺手清理已解锁旧 `.old*`，避免连续后台升级因旧进程占用 `.old` 而失败。
+- **零 API 限流发现、强超时与强 SHA-256 校验**：默认通过免限流的 `GET /releases/latest` 302 `Location` 重定向发现最新标签并直下产物，仅在必要时回退 `api.github.com`（支持 `GITHUB_TOKEN`/`GH_TOKEN`）；为探测（20s）与下载（120s）加上硬超时，强制校验 `SHA256SUMS.txt`（缺失即拒）；成功检查周期改为 1 小时，失败重试退避缩短至 15 分钟（不再因一次网络抖动罚站 6 小时）。
+- **全链路可见更新通知（MCP + `doctor` + Windows 托盘）**：
+  - MCP `initialize` `instructions` 及会话内首次 `tools/call`（每目标版本仅附带一次 `_cua_hub_update_notice`，无更新时零开销）向所有 MCP Agent 明确汇报新版可用或已下载校验待重启；
+  - `cua-hub doctor` 新增输出当前 `exe` 路径与持久化更新诊断状态；
+  - Windows 系统托盘提示显示当前版本号与 `[已更新 vX.Y.Z 待重启]` / `[发现新版 vX.Y.Z]` 徽标；
+  - `sync_installed_skills` 同步扩展覆盖 `~/.cursor/skills/cua-hub/SKILL.md`。
+
 ## 0.3.6 — 2026-12-21
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本实现零新增 MCP 工具（仍保持 `8 Super / 18 Core / 60 All` 预算），对齐 2026 年底主流厂商 CUA 核心能力并落地四项高频工程增效。
