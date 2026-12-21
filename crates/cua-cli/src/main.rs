@@ -342,6 +342,27 @@ enum Command {
         #[command(subcommand)]
         action: SkillCmd,
     },
+    /// Zero-LLM-token retrospective diagnostics over SQLite run history, with optional stale cache/run pruning.
+    Retro {
+        /// Number of most recent runs to analyze (1..=500).
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Emit machine-readable JSON instead of a formatted report.
+        #[arg(long)]
+        json: bool,
+        /// Prune stale `element_cache` entries and old finished `runs`/`run_steps` (never deletes active or paused runs).
+        #[arg(long)]
+        prune: bool,
+        /// Age cutoff in days when `--prune` is passed.
+        #[arg(long, default_value_t = 30)]
+        max_age_days: u32,
+        /// Maximum hot `element_cache` entries kept when `--prune` is passed.
+        #[arg(long, default_value_t = 2000)]
+        max_cache: usize,
+        /// Maximum finished runs kept when `--prune` is passed.
+        #[arg(long, default_value_t = 500)]
+        max_runs: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -952,6 +973,11 @@ fn main() -> Result<()> {
                 let _bar = cua_io::supervise::ensure(true, "", 0);
             }
             let runtime = tokio::runtime::Runtime::new()?;
+            if std::env::var("CUA_HUB_AUTO_PRUNE").as_deref() != Ok("0") {
+                if let Some(db) = cua_core::state::global_db() {
+                    let _ = db.prune_stale(30, 2000, 500);
+                }
+            }
             spawn_background_update(&runtime);
             match http {
                 Some(bind) => runtime.block_on(mcp::serve_http_with_profile(&bind, tools)),
@@ -979,6 +1005,14 @@ fn main() -> Result<()> {
             runtime.block_on(updater::run_update(check, version, install_skill))
         }
         Command::Skill { action } => run_skill_cmd(action),
+        Command::Retro {
+            limit,
+            json,
+            prune,
+            max_age_days,
+            max_cache,
+            max_runs,
+        } => cmd_retro(limit, json, prune, max_age_days, max_cache, max_runs),
     }
 }
 
@@ -1793,6 +1827,101 @@ fn cmd_bench(rounds: usize, json_out: bool) -> Result<()> {
                 row["max_ms"].as_f64().unwrap_or(0.0),
             );
         }
+    }
+    Ok(())
+}
+
+fn cmd_retro(
+    limit: usize,
+    json_out: bool,
+    prune: bool,
+    max_age_days: u32,
+    max_cache: usize,
+    max_runs: usize,
+) -> Result<()> {
+    let db_path = cua_core::state::default_db_path();
+    let db = cua_core::state::open_at(&db_path)
+        .with_context(|| format!("open state db at {}", db_path.display()))?;
+    let report = db.retro_report(limit).context("build retro report")?;
+    let pruned = if prune {
+        Some(
+            db.prune_stale(max_age_days, max_cache, max_runs)
+                .context("prune stale state")?,
+        )
+    } else {
+        None
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "db_path": db_path.display().to_string(),
+                "llm_tokens": 0,
+                "report": report,
+                "pruned": pruned,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "CUA-Hub Retrospective (0 LLM tokens) — {} runs analyzed (ok={} failed={} paused={})",
+        report.runs_analyzed, report.succeeded, report.failed, report.paused
+    );
+    println!(
+        "Steps: total={} unchanged={} failed={} avg_latency={}ms",
+        report.total_steps, report.unchanged_steps, report.failed_steps, report.avg_step_ms
+    );
+    if !report.slow_steps.is_empty() {
+        println!("\nLatency hotspots:");
+        for s in &report.slow_steps {
+            println!(
+                "  - {} {}  avg={}ms max={}ms (resolve={}ms settle={}ms inject={}ms, n={})",
+                s.action_type,
+                s.target_desc,
+                s.avg_total_ms,
+                s.max_total_ms,
+                s.avg_resolve_ms,
+                s.avg_settle_ms,
+                s.avg_inject_ms,
+                s.samples
+            );
+        }
+    }
+    if !report.fragile_targets.is_empty() {
+        println!("\nFragile targets:");
+        for f in &report.fragile_targets {
+            println!(
+                "  - {} {}  bad={}/{} [{}]",
+                f.action_type,
+                f.target_desc,
+                f.unchanged_or_failed,
+                f.total,
+                f.error_codes.join(", ")
+            );
+        }
+    }
+    if !report.repeated_goals.is_empty() {
+        println!("\nRepeated goals (micro-skill candidates):");
+        for g in &report.repeated_goals {
+            println!(
+                "  - {:?}  runs={} success={}%",
+                g.goal, g.count, g.success_rate_pct
+            );
+        }
+    }
+    if !report.suggestions.is_empty() {
+        println!("\nSuggestions:");
+        for tip in &report.suggestions {
+            println!("  * {tip}");
+        }
+    }
+    if let Some(p) = pruned {
+        println!(
+            "\nPruned (age>{max_age_days}d, cache<={max_cache}, runs<={max_runs}): element_cache={} runs={} run_steps={}",
+            p.element_cache_deleted, p.runs_deleted, p.run_steps_deleted
+        );
     }
     Ok(())
 }

@@ -511,6 +511,349 @@ impl StateDb {
             .optional()
         })
     }
+
+    /// Prune stale `element_cache` entries and old finished `runs` / `run_steps`
+    /// by age (`max_age_days`) and count caps (`max_cache_entries`, `max_runs`).
+    /// Active (`running`) and HITL-paused (`paused_human`) runs are never pruned.
+    pub fn prune_stale(
+        &self,
+        max_age_days: u32,
+        max_cache_entries: usize,
+        max_runs: usize,
+    ) -> Result<PruneReport, rusqlite::Error> {
+        let cutoff =
+            (chrono::Utc::now() - chrono::Duration::days(max_age_days as i64)).to_rfc3339();
+        self.with_conn(|conn| {
+            let mut cache_del = conn.execute(
+                "DELETE FROM element_cache WHERE last_seen_at < ?1",
+                params![cutoff],
+            )?;
+            if max_cache_entries > 0 {
+                cache_del += conn.execute(
+                    "DELETE FROM element_cache WHERE rowid NOT IN (
+                        SELECT rowid FROM element_cache
+                        ORDER BY last_seen_at DESC, hit_count DESC
+                        LIMIT ?1
+                    )",
+                    params![max_cache_entries as i64],
+                )?;
+            }
+
+            let mut old_run_ids: Vec<String> = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id FROM runs
+                     WHERE status NOT IN ('running', 'paused_human')
+                       AND COALESCE(ended_at, started_at) < ?1",
+                )?;
+                let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+                for id in rows.flatten() {
+                    old_run_ids.push(id);
+                }
+            }
+            if max_runs > 0 {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id FROM runs
+                     WHERE status NOT IN ('running', 'paused_human')
+                       AND run_id NOT IN (
+                           SELECT run_id FROM runs ORDER BY started_at DESC LIMIT ?1
+                       )",
+                )?;
+                let rows = stmt.query_map(params![max_runs as i64], |r| r.get::<_, String>(0))?;
+                for id in rows.flatten() {
+                    if !old_run_ids.contains(&id) {
+                        old_run_ids.push(id);
+                    }
+                }
+            }
+
+            let mut steps_del = 0usize;
+            let mut runs_del = 0usize;
+            for rid in &old_run_ids {
+                steps_del += conn.execute("DELETE FROM run_steps WHERE run_id=?1", params![rid])?;
+                runs_del += conn.execute("DELETE FROM runs WHERE run_id=?1", params![rid])?;
+            }
+            Ok(PruneReport {
+                element_cache_deleted: cache_del,
+                runs_deleted: runs_del,
+                run_steps_deleted: steps_del,
+            })
+        })
+    }
+
+    /// Compute a zero-LLM-token deterministic retrospective digest over the most
+    /// recent `limit_runs` runs (clamped 1..=500): latency hotspots, fragile targets,
+    /// repeated goals eligible for micro-skill compilation, and concrete suggestions.
+    pub fn retro_report(&self, limit_runs: usize) -> Result<RetroReport, rusqlite::Error> {
+        let cap = limit_runs.clamp(1, 500);
+        let runs = self.list_runs(cap)?;
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut paused = 0usize;
+        let mut goal_stats: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+
+        for r in &runs {
+            let st = r.status.to_ascii_lowercase();
+            let is_ok = matches!(st.as_str(), "done" | "completed" | "success" | "ok");
+            if is_ok {
+                succeeded += 1;
+            } else if st == "paused_human" {
+                paused += 1;
+            } else if st != "running" {
+                failed += 1;
+            }
+            let norm_goal = r.goal.trim().to_string();
+            if !norm_goal.is_empty() {
+                let entry = goal_stats.entry(norm_goal).or_insert((0, 0));
+                entry.0 += 1;
+                if is_ok {
+                    entry.1 += 1;
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct TimingAcc {
+            samples: usize,
+            total_ms: u64,
+            max_ms: u64,
+            resolve_ms: u64,
+            settle_ms: u64,
+            inject_ms: u64,
+        }
+        #[derive(Default)]
+        struct FragileAcc {
+            total: usize,
+            bad: usize,
+            errors: std::collections::BTreeSet<String>,
+        }
+
+        let mut total_steps = 0usize;
+        let mut unchanged_steps = 0usize;
+        let mut failed_steps = 0usize;
+        let mut timed_steps = 0usize;
+        let mut sum_step_ms = 0u64;
+        let mut timing_map: std::collections::BTreeMap<(String, String), TimingAcc> =
+            std::collections::BTreeMap::new();
+        let mut fragile_map: std::collections::BTreeMap<(String, String), FragileAcc> =
+            std::collections::BTreeMap::new();
+
+        for run in &runs {
+            let steps = self.list_steps(&run.run_id)?;
+            for s in steps {
+                total_steps += 1;
+                let verdict_l = s.verdict.to_ascii_lowercase();
+                let is_unchanged = verdict_l == "unchanged";
+                let is_failed = verdict_l == "failed"
+                    || verdict_l == "error"
+                    || s.error_code
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty());
+                if is_unchanged {
+                    unchanged_steps += 1;
+                }
+                if is_failed {
+                    failed_steps += 1;
+                }
+                let target_key = s
+                    .target_desc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("(unspecified)")
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                let key = (s.action_type.clone(), target_key);
+
+                let fa = fragile_map.entry(key.clone()).or_default();
+                fa.total += 1;
+                if is_unchanged || is_failed {
+                    fa.bad += 1;
+                    if let Some(ec) = s.error_code.as_deref().filter(|e| !e.trim().is_empty()) {
+                        fa.errors.insert(ec.to_string());
+                    } else if is_unchanged {
+                        fa.errors.insert("unchanged".into());
+                    }
+                }
+
+                if let Some(raw_t) = s.timings_json.as_deref() {
+                    if let Ok(t) = serde_json::from_str::<StepTimings>(raw_t) {
+                        let tot = t.total_ms();
+                        if tot > 0 {
+                            timed_steps += 1;
+                            sum_step_ms = sum_step_ms.saturating_add(tot);
+                            let ta = timing_map.entry(key).or_default();
+                            ta.samples += 1;
+                            ta.total_ms = ta.total_ms.saturating_add(tot);
+                            ta.max_ms = ta.max_ms.max(tot);
+                            ta.resolve_ms = ta.resolve_ms.saturating_add(t.resolve_ms);
+                            ta.settle_ms = ta.settle_ms.saturating_add(t.settle_ms);
+                            ta.inject_ms = ta.inject_ms.saturating_add(t.inject_ms);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut slow_steps: Vec<SlowStepStat> = timing_map
+            .into_iter()
+            .filter(|(_, acc)| acc.samples > 0)
+            .map(|((action_type, target_desc), acc)| {
+                let n = acc.samples as u64;
+                SlowStepStat {
+                    action_type,
+                    target_desc,
+                    samples: acc.samples,
+                    avg_total_ms: acc.total_ms / n,
+                    max_total_ms: acc.max_ms,
+                    avg_resolve_ms: acc.resolve_ms / n,
+                    avg_settle_ms: acc.settle_ms / n,
+                    avg_inject_ms: acc.inject_ms / n,
+                }
+            })
+            .collect();
+        slow_steps.sort_by(|a, b| {
+            b.avg_total_ms
+                .cmp(&a.avg_total_ms)
+                .then_with(|| b.max_total_ms.cmp(&a.max_total_ms))
+        });
+        slow_steps.truncate(5);
+
+        let mut fragile_targets: Vec<FragileTargetStat> = fragile_map
+            .into_iter()
+            .filter(|(_, acc)| acc.bad >= 2)
+            .map(|((action_type, target_desc), acc)| FragileTargetStat {
+                action_type,
+                target_desc,
+                total: acc.total,
+                unchanged_or_failed: acc.bad,
+                error_codes: acc.errors.into_iter().collect(),
+            })
+            .collect();
+        fragile_targets.sort_by(|a, b| {
+            b.unchanged_or_failed
+                .cmp(&a.unchanged_or_failed)
+                .then_with(|| b.total.cmp(&a.total))
+        });
+        fragile_targets.truncate(5);
+
+        let mut repeated_goals: Vec<RepeatedGoalStat> = goal_stats
+            .into_iter()
+            .filter(|(_, (count, _))| *count >= 2)
+            .map(|(goal, (count, ok_count))| RepeatedGoalStat {
+                goal,
+                count,
+                success_rate_pct: ((ok_count * 100) / count.max(1)) as u8,
+            })
+            .collect();
+        repeated_goals.sort_by_key(|a| std::cmp::Reverse(a.count));
+        repeated_goals.truncate(5);
+
+        let mut suggestions = Vec::new();
+        if let Some(top_rep) = repeated_goals.first() {
+            suggestions.push(format!(
+                "Goal {:?} ran {} times ({}% success) — consider compiling it into a 0-token micro-skill via `skill(action=\"compile\")` or Ctrl+Alt+R.",
+                top_rep.goal, top_rep.count, top_rep.success_rate_pct
+            ));
+        }
+        if let Some(top_frag) = fragile_targets.first() {
+            suggestions.push(format!(
+                "Fragile target `{} {}` hit unchanged/failed {}/{} times ({}) — prefer automation_id/ref_id selectors or add a safe `auto_dialogs` rule if a modal is blocking it.",
+                top_frag.action_type,
+                top_frag.target_desc,
+                top_frag.unchanged_or_failed,
+                top_frag.total,
+                top_frag.error_codes.join(",")
+            ));
+        }
+        if let Some(top_slow) = slow_steps.first() {
+            if top_slow.avg_total_ms >= 400 {
+                suggestions.push(format!(
+                    "Latency hotspot `{} {}` averages {}ms (resolve={}ms, settle={}ms, inject={}ms) — consider caching selectors, reducing `settle_ms`, or scoping `browser_state` with `root_ref`/`query`.",
+                    top_slow.action_type,
+                    top_slow.target_desc,
+                    top_slow.avg_total_ms,
+                    top_slow.avg_resolve_ms,
+                    top_slow.avg_settle_ms,
+                    top_slow.avg_inject_ms
+                ));
+            }
+        }
+
+        Ok(RetroReport {
+            runs_analyzed: runs.len(),
+            succeeded,
+            failed,
+            paused,
+            total_steps,
+            unchanged_steps,
+            failed_steps,
+            avg_step_ms: if timed_steps > 0 {
+                sum_step_ms / timed_steps as u64
+            } else {
+                0
+            },
+            slow_steps,
+            fragile_targets,
+            repeated_goals,
+            suggestions,
+        })
+    }
+}
+
+/// Counts deleted by [`StateDb::prune_stale`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneReport {
+    pub element_cache_deleted: usize,
+    pub runs_deleted: usize,
+    pub run_steps_deleted: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlowStepStat {
+    pub action_type: String,
+    pub target_desc: String,
+    pub samples: usize,
+    pub avg_total_ms: u64,
+    pub max_total_ms: u64,
+    pub avg_resolve_ms: u64,
+    pub avg_settle_ms: u64,
+    pub avg_inject_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FragileTargetStat {
+    pub action_type: String,
+    pub target_desc: String,
+    pub total: usize,
+    pub unchanged_or_failed: usize,
+    pub error_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepeatedGoalStat {
+    pub goal: String,
+    pub count: usize,
+    pub success_rate_pct: u8,
+}
+
+/// Zero-LLM-token retrospective diagnostics aggregated from SQLite `runs` and `run_steps`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetroReport {
+    pub runs_analyzed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub paused: usize,
+    pub total_steps: usize,
+    pub unchanged_steps: usize,
+    pub failed_steps: usize,
+    pub avg_step_ms: u64,
+    pub slow_steps: Vec<SlowStepStat>,
+    pub fragile_targets: Vec<FragileTargetStat>,
+    pub repeated_goals: Vec<RepeatedGoalStat>,
+    pub suggestions: Vec<String>,
 }
 
 /// Classify an action into a stable short type string for storage.
@@ -1045,6 +1388,145 @@ mod tests {
             serde_json::from_str(rows[0].timings_json.as_deref().expect("timings_json"))
                 .expect("valid timings json");
         assert_eq!(parsed, timings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_stale_evicts_old_cache_and_finished_runs_but_keeps_paused_and_hot_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "cua-hub-test-prune-{}-{}",
+            std::process::id(),
+            crate::security::csprng_hex_128()
+        ));
+        let db = StateDb::open(&dir.join("state.db")).expect("open db");
+
+        // Insert 3 element_cache rows: 1 ancient, 2 recent.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO element_cache (scope_key, element_ref, selector_hint, last_seen_at, hit_count)
+                 VALUES ('app', 'old', 's0', '2020-01-01T00:00:00Z', 1),
+                        ('app', 'k1', 's1', '2099-01-01T00:00:00Z', 1),
+                        ('app', 'k2', 's2', '2099-01-02T00:00:00Z', 5)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Insert 1 old finished run, 1 old paused_human run (must survive!), and 1 recent finished run.
+        for (id, status, ts) in [
+            ("old-done", "done", "2020-01-01T00:00:00Z"),
+            ("old-paused", "paused_human", "2020-01-01T00:00:00Z"),
+            ("new-done", "done", "2099-01-01T00:00:00Z"),
+        ] {
+            db.upsert_run(&RunRow {
+                run_id: id.into(),
+                goal: "sync".into(),
+                status: status.into(),
+                entry_point: "cli".into(),
+                engine: "access".into(),
+                pause_reason: None,
+                token_usage: 0,
+                started_at: ts.into(),
+                ended_at: Some(ts.into()),
+                final_verdict: None,
+                summary: None,
+                step_count: 1,
+            })
+            .unwrap();
+            db.upsert_step(&RunStepRow {
+                run_id: id.into(),
+                step_idx: 0,
+                ts: ts.into(),
+                action_type: "click".into(),
+                action_json: "{}".into(),
+                target_desc: Some("OK".into()),
+                verdict: "changed".into(),
+                change_summary: None,
+                error_code: None,
+                screenshot_path: None,
+                observation_digest: None,
+                timings_json: None,
+            })
+            .unwrap();
+        }
+
+        let report = db.prune_stale(30, 1, 10).unwrap();
+        assert_eq!(report.element_cache_deleted, 2);
+        assert_eq!(report.runs_deleted, 1);
+        assert_eq!(report.run_steps_deleted, 1);
+        assert!(db.element_cache_get("app", "k2").unwrap().is_some());
+        assert!(db.element_cache_get("app", "old").unwrap().is_none());
+        assert!(db.get_run("old-done").unwrap().is_none());
+        assert!(db.get_run("old-paused").unwrap().is_some());
+        assert!(db.get_run("new-done").unwrap().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retro_report_surfaces_slow_hotspots_fragile_targets_and_repeated_goals() {
+        let dir = std::env::temp_dir().join(format!(
+            "cua-hub-test-retro-{}-{}",
+            std::process::id(),
+            crate::security::csprng_hex_128()
+        ));
+        let db = StateDb::open(&dir.join("state.db")).expect("open db");
+
+        for (i, status) in ["done", "failed"].iter().enumerate() {
+            let rid = format!("run-{i}");
+            db.upsert_run(&RunRow {
+                run_id: rid.clone(),
+                goal: "Export daily BOM".into(),
+                status: (*status).into(),
+                entry_point: "mcp".into(),
+                engine: "access".into(),
+                pause_reason: None,
+                token_usage: 0,
+                started_at: format!("2026-12-21T0{i}:00:00Z"),
+                ended_at: Some(format!("2026-12-21T0{i}:01:00Z")),
+                final_verdict: None,
+                summary: None,
+                step_count: 2,
+            })
+            .unwrap();
+            let slow = StepTimings {
+                resolve_ms: 120,
+                capture_ms: 50,
+                inject_ms: 30,
+                settle_ms: 400,
+                verify_ms: 20,
+            };
+            db.upsert_step(&RunStepRow {
+                run_id: rid.clone(),
+                step_idx: 0,
+                ts: "2026-12-21T00:00:01Z".into(),
+                action_type: "click".into(),
+                action_json: "{}".into(),
+                target_desc: Some("Export CSV".into()),
+                verdict: "unchanged".into(),
+                change_summary: None,
+                error_code: None,
+                screenshot_path: None,
+                observation_digest: None,
+                timings_json: Some(slow.to_json_string()),
+            })
+            .unwrap();
+        }
+
+        let retro = db.retro_report(20).unwrap();
+        assert_eq!(retro.runs_analyzed, 2);
+        assert_eq!(retro.succeeded, 1);
+        assert_eq!(retro.failed, 1);
+        assert_eq!(retro.unchanged_steps, 2);
+        assert_eq!(retro.avg_step_ms, 620);
+        assert_eq!(retro.repeated_goals[0].goal, "Export daily BOM");
+        assert_eq!(retro.repeated_goals[0].count, 2);
+        assert_eq!(retro.fragile_targets[0].target_desc, "Export CSV");
+        assert_eq!(retro.fragile_targets[0].unchanged_or_failed, 2);
+        assert_eq!(retro.slow_steps[0].avg_total_ms, 620);
+        assert_eq!(retro.suggestions.len(), 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
