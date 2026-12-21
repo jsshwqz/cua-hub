@@ -1409,9 +1409,7 @@ impl BrowserSession {
             .eval("({ url: location.href, title: document.title })")
             .await?;
         Ok((
-            cua_core::security::sanitize_untrusted_line(
-                value["url"].as_str().unwrap_or_default(),
-            ),
+            cua_core::security::sanitize_untrusted_line(value["url"].as_str().unwrap_or_default()),
             cua_core::security::sanitize_untrusted_line(
                 value["title"].as_str().unwrap_or_default(),
             ),

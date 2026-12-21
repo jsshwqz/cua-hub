@@ -140,9 +140,7 @@ pub fn validate_browser_url_with_policy(
                 );
             }
             if !policy.host_allowed(host) {
-                bail!(
-                    "blocked URL host `{host}`: not in CUA_HUB_BROWSER_ALLOW_DOMAINS allowlist"
-                );
+                bail!("blocked URL host `{host}`: not in CUA_HUB_BROWSER_ALLOW_DOMAINS allowlist");
             }
             Ok(())
         }
@@ -151,9 +149,7 @@ pub fn validate_browser_url_with_policy(
         }
         "file" | "chrome" | "data" => {
             if policy.enforce_https {
-                bail!(
-                    "blocked `{scheme}:` URL while CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled"
-                );
+                bail!("blocked `{scheme}:` URL while CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled");
             }
             if allow_unsafe_schemes {
                 Ok(())
@@ -165,9 +161,7 @@ pub fn validate_browser_url_with_policy(
         }
         other => {
             if policy.enforce_https {
-                bail!(
-                    "blocked `{other}:` URL while CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled"
-                );
+                bail!("blocked `{other}:` URL while CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled");
             }
             if allow_unsafe_schemes && !other.is_empty() {
                 Ok(())

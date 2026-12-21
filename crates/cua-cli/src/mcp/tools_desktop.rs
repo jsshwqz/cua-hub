@@ -2284,10 +2284,11 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     return e;
                 }
             }
-            let win_id = resolved_win
-                .as_ref()
-                .map(|w| w.id)
-                .or_else(|| args.get("window").filter(|v| !v.is_null()).and_then(window_arg_id));
+            let win_id = resolved_win.as_ref().map(|w| w.id).or_else(|| {
+                args.get("window")
+                    .filter(|v| !v.is_null())
+                    .and_then(window_arg_id)
+            });
             // Prefer the accessibility action: no pointer movement and immune to
             // overlapping windows.
             let (max_nodes, max_depth) = action_limits(args);
