@@ -176,18 +176,29 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             }
             session.drain_events().await;
             let loc = session.page_location().await.ok();
-            tool_ok(json!({
+            let mut payload = json!({
                 "ok": true,
                 "session_id": sid,
                 "url": loc.as_ref().map(|(u, _)| u.as_str()).unwrap_or(&url),
                 "title": loc.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
-            }))
+            });
+            attach_state_changes(&mut payload, &mut session);
+            tool_ok(payload)
         }
         "browser_state" => {
             let sid = sid_arg.unwrap_or("default");
             let max_ax = args["max_ax"].as_u64().unwrap_or(100) as usize;
             let include_shot = args["include_screenshot"].as_bool().unwrap_or(false);
             let include_candidates = args["include_candidates"].as_bool().unwrap_or(false);
+            let root_ref = args["root_ref"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let query = args["query"]
+                .as_str()
+                .or_else(|| args["filter"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let shared = match get_browser_session(sid) {
                 Ok(s) => s,
                 Err(e) => return e,
@@ -198,8 +209,10 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                 Ok(v) => v,
                 Err(e) => return tool_err(e),
             };
-            let (candidates, ax_text) =
-                session.ax_snapshot(max_ax, 8_000).await.unwrap_or_default();
+            let (candidates, ax_text) = session
+                .ax_snapshot_scoped(max_ax, 8_000, root_ref, query)
+                .await
+                .unwrap_or_default();
             let spill =
                 super::snapshot_spill::maybe_spill_snapshot(&format!("browser_{sid}"), &ax_text);
             let mut payload = json!({
@@ -222,6 +235,7 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                     map.insert("candidates".into(), json!(candidates));
                 }
             }
+            attach_state_changes(&mut payload, &mut session);
             let mut parts = vec![json!({
                 "type": "text",
                 "text": payload.to_string()
@@ -259,7 +273,11 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             };
             session.drain_events().await;
             match res {
-                Ok(note) => tool_ok(json!({ "ok": true, "note": note })),
+                Ok(note) => {
+                    let mut payload = json!({ "ok": true, "note": note });
+                    attach_state_changes(&mut payload, &mut session);
+                    tool_ok(payload)
+                }
                 Err(e) => tool_err(e),
             }
         }
@@ -305,7 +323,9 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                     } else {
                         note
                     };
-                    tool_ok(json!({ "ok": true, "note": display }))
+                    let mut out = json!({ "ok": true, "note": display });
+                    attach_state_changes(&mut out, &mut session);
+                    tool_ok(out)
                 }
                 Err(e) => {
                     if is_secret {
@@ -395,7 +415,9 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                 })
                 .collect();
             let all_ok = sanitized.iter().all(|v| v["ok"].as_bool() == Some(true));
-            tool_ok(json!({ "ok": all_ok, "count": sanitized.len(), "results": sanitized }))
+            let mut out = json!({ "ok": all_ok, "count": sanitized.len(), "results": sanitized });
+            attach_state_changes(&mut out, &mut session);
+            tool_ok(out)
         }
         "browser_extract" => {
             let sid = sid_arg.unwrap_or("default");
@@ -440,6 +462,13 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             }
         }
         _ => tool_err(format!("unknown browser tool `{name}`")),
+    }
+}
+
+fn attach_state_changes(payload: &mut Value, session: &mut cua_engine_browser::BrowserSession) {
+    let changes = session.take_state_changes();
+    if !changes.is_empty() {
+        payload["state_changes"] = json!(changes);
     }
 }
 

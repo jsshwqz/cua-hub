@@ -24,6 +24,7 @@ pub use cdp::{
 };
 pub use system1::System1Config;
 pub use telemetry::{
-    parse_devtools_active_port_contents, validate_browser_url, validate_browser_url_with_policy,
-    AxCandidate, BrowserUrlPolicy, ConsoleEntry, NetworkEntry, BLOCKER_AT_JS, VISIBLE_JS,
+    format_ax_candidates, format_ax_candidates_scoped, parse_devtools_active_port_contents,
+    validate_browser_url, validate_browser_url_with_policy, AxCandidate, BrowserStateChange,
+    BrowserUrlPolicy, ConsoleEntry, NetworkEntry, BLOCKER_AT_JS, VISIBLE_JS,
 };
