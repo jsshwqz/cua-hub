@@ -92,8 +92,8 @@
   MCP 的 `run_task`、`start_task`、`orchestrate` 不再默认 `yes: true`，编排路径接上确认通道；
   绕过例子（`rd /s /q`、`Remove-Item -Force -Recurse`、双空格、`curl … | bash`、`-EncodedCommand`）
   全部成为测试，并用旧二进制做过逐格对照
-- [ ] 风险分级仍基于形状而非意图：`allow_high` 是一把大开关，一旦给出就不区分具体命令；
-  下一步可做成按命令前缀的点名预批准（对齐四档模型里的"点名预批准"那一档）
+- [x] 风险分级仍基于形状而非意图：`allow_high` 是一把大开关，一旦给出就不区分具体命令；
+  已补齐按命令前缀的点名预批准（`--allow-prefix` / `CUA_HUB_ALLOW_PREFIXES`，PR #99：完整 token 边界、拒元字符/穿越/包装器与思维链来源，对齐四档模型里的"点名预批准"那一档）
 - [x] `window_input` 的窗口相对坐标补上门禁（issue #12 第 3 项）：`x`/`y` 以前只做 `as i32`
   截断 + `saturating_add` 就注入，越界等于点到屏幕任意位置，而答复照样声称落在那个窗口里、
   工具自述"绝不落到无关应用"。现在必须在窗口自身矩形内，越界回 `offset_outside_window`，
@@ -129,7 +129,7 @@
   `window_input` 据此回 `code:"unsupported"` + `retry:false` + 下一步提示。
   **还剩**：给 X11 实现窗口激活（`_NET_ACTIVE_WINDOW`），或让 `window_input` 在无聚焦能力时
   降级成"不聚焦、只按坐标注入"并说明——那是补能力，不在这条契约里。
-  `cua-io/apps.rs` 的 `launch_app` 有同一处误标，本次没动（不属这条契约，单独提）。
+  `cua-io/apps.rs` 的 `launch_app` 同族误标已在 PR #98 修复（返回 `Error::Unsupported` 与 `code:"unsupported", retry:false`）。
 - [x] 浏览器 click / type 给回读裁决，富文本走 insertText（急件契约三项，issue #12 评论 6396246834）：
   click 读元素自己的 `checked`/`selected`/`aria-expanded`/`disabled`/`value` 前后对比 →
   `changed`/`unchanged`，元素什么都不发布时退 viewport 像素对比，再不行 `unverifiable` ——

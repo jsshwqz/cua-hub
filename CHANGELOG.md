@@ -4,6 +4,15 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.4 — 2026-12-21
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。
+
+- **按命令前缀的点名预批准（PR #99）**：`cua-core::policy` 新增 `parse_allow_prefixes`（仅逗号分隔）、`command_matches_prefix`、`confirm_with_prefixes`，CLI `run` / `orchestrate` / `replay` 新增可重复 `--allow-prefix` 并合并 `CUA_HUB_ALLOW_PREFIXES`（MCP 端仅读环境变量、不扩充 schema）；严格按完整 token 边界匹配，拒绝 shell 元字符（`; | & < > \` $ ( ) { } \r \n \0 \x1b`）、`..` 穿越、包装器/解释器命令头、内联/编码执行参数，且永不放行 `from_reasoning: true` 命令。
+- **视觉解析溢出防护与截图失败熔断（PR #100）**：Anthropic 与 OpenAI 视觉解析器中坐标、`scroll_amount`/`dy`、`window_id`、`index` 改用 `try_from` + `saturating_mul`，杜绝 `as i32`/`as u32` 静默回绕；`wait` 上限钳制 `60_000ms`；`runner.rs` 视觉循环增加连续截图失败重试与熔断（`MAX_SNAPSHOT_ERRORS = 5`，250ms 间隔），持续失败时以 `Outcome::Failed` 正常落盘审计账本。
+- **非 Windows `launch_app` 错误语义修正（PR #98）**：`cua-io/src/apps.rs` 从 `Error::InvalidAction` 改为 `Error::Unsupported`，`tools_desktop.rs` 输出结构化 `code: "unsupported", retry: false`。
+- **CI、依赖与文档同步（PR #89 / #96 / #97）**：升级 `xcap` `0.9.11 → 0.10.1`、3 个 workflow 的 `actions/setup-node@v4 → @v7`，在 `ci.yml` 新增 `manifests` 守卫任务（清单校验 + `npm/cua-hub` + `dsh-plugin` 测试），同步 `integrations/upstreams.json` 基线（`xcap 0.10.1`、`tokio 1.54.2`），并同步 `docs/ECOSYSTEM_SUBMISSIONS.md`、`docs/VERSIONS.md` 及 `0.3.2` 补发备注。
+
 ## 0.3.3 — 2026-12-21
 
 > **分发状态**：GitHub Releases 与 npm（`cua-hub` / `dsh-plugin-cua-hub`）同步发布。
