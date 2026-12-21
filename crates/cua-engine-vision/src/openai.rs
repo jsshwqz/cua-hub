@@ -313,15 +313,27 @@ pub fn parse_action(content: &str) -> Result<Action> {
         .ok_or_else(|| Error::InvalidAction("missing action field".into()))?
         .to_ascii_lowercase();
 
-    let coord = |x: &str, y: &str| -> Result<Point> {
-        Ok(Point::new(
-            value[x]
-                .as_i64()
-                .ok_or_else(|| Error::InvalidAction(format!("missing {x}")))? as i32,
-            value[y]
-                .as_i64()
-                .ok_or_else(|| Error::InvalidAction(format!("missing {y}")))? as i32,
-        ))
+    let i32_field = |k: &str| -> Result<i32> {
+        let v = value[k]
+            .as_i64()
+            .ok_or_else(|| Error::InvalidAction(format!("missing {k}")))?;
+        i32::try_from(v).map_err(|_| Error::InvalidAction(format!("{k} out of i32 range: {v}")))
+    };
+    let coord =
+        |x: &str, y: &str| -> Result<Point> { Ok(Point::new(i32_field(x)?, i32_field(y)?)) };
+    let u32_field = |action_name: &str, k: &str| -> Result<u32> {
+        let v = value[k]
+            .as_u64()
+            .ok_or_else(|| Error::InvalidAction(format!("{action_name} missing {k}")))?;
+        u32::try_from(v)
+            .map_err(|_| Error::InvalidAction(format!("{action_name} {k} out of u32 range: {v}")))
+    };
+    let usize_field = |action_name: &str, k: &str| -> Result<usize> {
+        let v = value[k]
+            .as_u64()
+            .ok_or_else(|| Error::InvalidAction(format!("{action_name} missing {k}")))?;
+        usize::try_from(v)
+            .map_err(|_| Error::InvalidAction(format!("{action_name} {k} out of usize range: {v}")))
     };
 
     Ok(match action.as_str() {
@@ -361,34 +373,26 @@ pub fn parse_action(content: &str) -> Result<Action> {
         },
         "scroll" => Action::Scroll {
             at: Point::new(
-                value["x"].as_i64().unwrap_or(0) as i32,
-                value["y"].as_i64().unwrap_or(0) as i32,
+                i32::try_from(value["x"].as_i64().unwrap_or(0))
+                    .map_err(|_| Error::InvalidAction("scroll x out of i32 range".into()))?,
+                i32::try_from(value["y"].as_i64().unwrap_or(0))
+                    .map_err(|_| Error::InvalidAction("scroll y out of i32 range".into()))?,
             ),
             dx: 0,
-            dy: value["dy"].as_i64().unwrap_or(3) as i32 * 3,
+            dy: i32::try_from(value["dy"].as_i64().unwrap_or(3))
+                .map_err(|_| Error::InvalidAction("scroll dy out of i32 range".into()))?
+                .saturating_mul(3),
         },
         "wait" => Action::Wait {
-            ms: value["ms"].as_u64().unwrap_or(500),
+            ms: value["ms"].as_u64().unwrap_or(500).min(60_000),
         },
         "invoke_element" => Action::InvokeElement {
-            window_id: value["window_id"]
-                .as_u64()
-                .ok_or_else(|| Error::InvalidAction("invoke_element missing window_id".into()))?
-                as u32,
-            index: value["index"]
-                .as_u64()
-                .ok_or_else(|| Error::InvalidAction("invoke_element missing index".into()))?
-                as usize,
+            window_id: u32_field("invoke_element", "window_id")?,
+            index: usize_field("invoke_element", "index")?,
         },
         "set_element_value" => Action::SetElementValue {
-            window_id: value["window_id"]
-                .as_u64()
-                .ok_or_else(|| Error::InvalidAction("set_element_value missing window_id".into()))?
-                as u32,
-            index: value["index"]
-                .as_u64()
-                .ok_or_else(|| Error::InvalidAction("set_element_value missing index".into()))?
-                as usize,
+            window_id: u32_field("set_element_value", "window_id")?,
+            index: usize_field("set_element_value", "index")?,
             text: value["text"]
                 .as_str()
                 .ok_or_else(|| Error::InvalidAction("set_element_value missing text".into()))?
@@ -608,6 +612,26 @@ mod tests {
                 window_id: 1,
                 index: 2
             }
+        );
+    }
+
+    #[test]
+    fn rejects_overflowing_fields_and_clamps_wait() {
+        let wrap_i32 = (1i64 << 32) + 50;
+        let wrap_u32 = (1u64 << 32) + 1;
+        assert!(parse_action(&format!(r#"{{"action":"click","x":{wrap_i32},"y":20}}"#)).is_err());
+        assert!(parse_action(&format!(
+            r#"{{"action":"invoke_element","window_id":{wrap_u32},"index":1}}"#
+        ))
+        .is_err());
+        assert!(parse_action(&format!(
+            r#"{{"action":"set_element_value","window_id":{wrap_u32},"index":1,"text":"hi"}}"#
+        ))
+        .is_err());
+        assert!(parse_action(&format!(r#"{{"action":"scroll","dy":{wrap_i32}}}"#)).is_err());
+        assert_eq!(
+            parse_action(r#"{"action":"wait","ms":999999}"#).unwrap(),
+            Action::Wait { ms: 60_000 }
         );
     }
 }
