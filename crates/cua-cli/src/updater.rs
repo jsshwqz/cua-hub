@@ -421,9 +421,37 @@ pub fn replace_executable_safely(current_exe: &Path, new_bin: &Path) -> Result<(
     Ok(())
 }
 
+/// Execute an archive extraction command with detached `stdin`/`stdout` (never
+/// leaking bytes into stdio MCP JSON-RPC streams) and `CREATE_NO_WINDOW` on
+/// Windows so background auto-updates never flash a console window.
+fn run_extract_cmd(cmd: &mut std::process::Command, label: &str) -> Result<()> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .with_context(|| format!("invoke {label} to extract release archive"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let snippet: String = stderr.trim().chars().take(240).collect();
+    if snippet.is_empty() {
+        bail!("{label} exited with status {}", output.status);
+    }
+    bail!("{label} failed ({}): {snippet}", output.status);
+}
+
 /// Extract `.tar.gz` or `.zip` archive reliably across Linux, macOS, and Windows
 /// (avoiding Git Bash GNU `tar` failure on `.zip` by preferring `%SystemRoot%\System32\tar.exe`
-/// and falling back to PowerShell `Expand-Archive`).
+/// and falling back to PowerShell `Expand-Archive`, never writing to inherited stdout).
 fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     let is_zip = archive_path
         .extension()
@@ -432,41 +460,38 @@ fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
 
     #[cfg(windows)]
     if is_zip {
+        let mut tar_err: Option<anyhow::Error> = None;
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let sys_tar = PathBuf::from(&system_root).join("System32").join("tar.exe");
         if sys_tar.exists() {
-            if let Ok(status) = std::process::Command::new(&sys_tar)
-                .arg("-xf")
-                .arg(archive_path)
-                .arg("-C")
-                .arg(extract_dir)
-                .status()
-            {
-                if status.success() {
-                    return Ok(());
-                }
+            let mut cmd = std::process::Command::new(&sys_tar);
+            cmd.arg("-xf").arg(archive_path).arg("-C").arg(extract_dir);
+            match run_extract_cmd(&mut cmd, "System32 tar.exe") {
+                Ok(()) => return Ok(()),
+                Err(e) => tar_err = Some(e),
             }
         }
         let escaped_archive = archive_path.to_string_lossy().replace('\'', "''");
         let escaped_dest = extract_dir.to_string_lossy().replace('\'', "''");
-        let status = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Expand-Archive -LiteralPath '{escaped_archive}' -DestinationPath '{escaped_dest}' -Force"
+        let mut ps = std::process::Command::new("powershell.exe");
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Expand-Archive -LiteralPath '{escaped_archive}' -DestinationPath '{escaped_dest}' -Force"
+            ),
+        ]);
+        if let Err(ps_err) = run_extract_cmd(&mut ps, "PowerShell Expand-Archive") {
+            match tar_err {
+                Some(te) => bail!(
+                    "failed to extract `{}`: {te}; fallback failed: {ps_err}",
+                    archive_path.display()
                 ),
-            ])
-            .status()
-            .context("invoke PowerShell Expand-Archive to extract Windows release zip")?;
-        if status.success() {
-            return Ok(());
+                None => bail!("failed to extract `{}`: {ps_err}", archive_path.display()),
+            }
         }
-        bail!(
-            "failed to extract `{}` via System32 tar.exe and PowerShell Expand-Archive",
-            archive_path.display()
-        );
+        return Ok(());
     }
 
     let mut cmd = std::process::Command::new("tar");
@@ -475,16 +500,9 @@ fn extract_archive(archive_path: &Path, extract_dir: &Path) -> Result<()> {
     } else {
         cmd.arg("-xzf");
     }
-    let status = cmd
-        .arg(archive_path)
-        .arg("-C")
-        .arg(extract_dir)
-        .status()
-        .context("invoke `tar` to extract release archive")?;
-    if !status.success() {
-        bail!("failed to extract `{}` via tar", archive_path.display());
-    }
-    Ok(())
+    cmd.arg(archive_path).arg("-C").arg(extract_dir);
+    run_extract_cmd(&mut cmd, "tar")
+        .with_context(|| format!("failed to extract `{}`", archive_path.display()))
 }
 
 /// Sync `SKILL.md` across existing installed Agent skill directories under `home`
@@ -1504,6 +1522,70 @@ mod tests {
         replace_executable_safely(&cur, &new_bin).unwrap();
         assert_eq!(std::fs::read(&cur).unwrap(), b"new-bin");
         assert!(!stale_old.exists(), "unlocked stale .old should be swept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_archive_unpacks_release_bundle_silently() {
+        let dir = std::env::temp_dir().join(format!("cua-extract-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "cua-hub.exe"
+        } else {
+            "cua-hub"
+        };
+        std::fs::write(src.join(bin_name), b"binary-payload-v0.3.9").unwrap();
+        std::fs::write(src.join("SKILL.md"), b"# cua-hub skill v0.3.9\n").unwrap();
+
+        #[cfg(windows)]
+        let archive = {
+            let zip_path = dir.join("cua-hub-windows-x64-0.3.9.zip");
+            let escaped_src = src.to_string_lossy().replace('\'', "''");
+            let escaped_zip = zip_path.to_string_lossy().replace('\'', "''");
+            let status = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "Compress-Archive -Path '{escaped_src}\\*' -DestinationPath '{escaped_zip}' -Force"
+                    ),
+                ])
+                .status()
+                .expect("run powershell Compress-Archive");
+            assert!(status.success(), "Compress-Archive failed");
+            zip_path
+        };
+
+        #[cfg(not(windows))]
+        let archive = {
+            let tgz_path = dir.join("cua-hub-linux-x64-0.3.9.tar.gz");
+            let status = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(&tgz_path)
+                .arg("-C")
+                .arg(&src)
+                .arg(".")
+                .status()
+                .expect("run tar -czf");
+            assert!(status.success(), "tar -czf failed");
+            tgz_path
+        };
+
+        extract_archive(&archive, &out).expect("extract_archive must succeed");
+        assert_eq!(
+            std::fs::read(out.join(bin_name)).unwrap(),
+            b"binary-payload-v0.3.9"
+        );
+        assert_eq!(
+            std::fs::read(out.join("SKILL.md")).unwrap(),
+            b"# cua-hub skill v0.3.9\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
