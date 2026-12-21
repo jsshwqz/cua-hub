@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-10-21",
+  "checked_at": "2026-12-21",
   "github": [
     { "repo": "modelcontextprotocol/modelcontextprotocol", "tag": "2026-07-28", "affects": "MCP 协议、工具 schema、传输" },
     { "repo": "xlang-ai/OpenCUA", "tag": "main", "affects": "本地视觉 Agent 与轨迹规范参考实现（替代已归档 UI-TARS-desktop）" },
@@ -11,13 +11,13 @@
     { "repo": "anthropics/anthropic-sdk-python", "tag": "v1.17.0", "affects": "Anthropic Computer Use 工具 schema/beta" }
   ],
   "crates": [
-    { "name": "xcap", "version": "0.9.8", "affects": "屏幕捕获" },
+    { "name": "xcap", "version": "0.10.1", "affects": "屏幕捕获" },
     { "name": "enigo", "version": "0.6.1", "affects": "鼠标键盘注入" },
     { "name": "zbus", "version": "5.19.0", "affects": "Linux AT-SPI" },
     { "name": "arboard", "version": "3.7.0", "affects": "剪贴板" },
     { "name": "axum", "version": "0.8.9", "affects": "MCP HTTP / 控制台" },
     { "name": "reqwest", "version": "0.13.5", "affects": "模型与 CDP HTTP" },
-    { "name": "tokio", "version": "1.54.1", "affects": "异步运行时" },
+    { "name": "tokio", "version": "1.54.2", "affects": "异步运行时" },
     { "name": "image", "version": "0.25.10", "affects": "截图编码" },
     { "name": "tokio-tungstenite", "version": "0.30.0", "affects": "CDP WebSocket" }
   ]
