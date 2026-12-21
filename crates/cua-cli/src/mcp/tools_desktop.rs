@@ -1614,10 +1614,6 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                         let mut acc = json!({
                             "mode": view.mode.as_str(),
                             "tree": spill.text,
-                            "spilled": spill.spilled,
-                            "snapshot_path": spill.path.as_ref().map(|p| p.display().to_string()),
-                            "total_bytes": spill.total_bytes,
-                            "omitted_lines": spill.omitted_lines,
                             "node_count": view.node_count,
                             "changed_lines": view.changed_lines,
                             "truncated": truncated,
@@ -1626,6 +1622,17 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             "related": related_titles,
                             "notice": view.notice,
                         });
+                        if spill.spilled {
+                            if let Some(map) = acc.as_object_mut() {
+                                map.insert("spilled".into(), json!(true));
+                                map.insert(
+                                    "snapshot_path".into(),
+                                    json!(spill.path.as_ref().map(|p| p.display().to_string())),
+                                );
+                                map.insert("total_bytes".into(), json!(spill.total_bytes));
+                                map.insert("omitted_lines".into(), json!(spill.omitted_lines));
+                            }
+                        }
                         if let Some(note) = cua_engine_access::unreadable_note(&unreadable) {
                             if let Some(map) = acc.as_object_mut() {
                                 map.insert("unreadable".to_string(), json!(note.trim_end()));
@@ -1679,6 +1686,10 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             });
             let observation_id = recorded;
 
+            let include_usage = matches!(
+                accessibility["mode"].as_str(),
+                Some("full") | Some("baseline_reset") | Some("coordinate-only") | None
+            );
             let mut meta = json!({
                 "ok": true,
                 "observation_id": observation_id,
@@ -1691,8 +1702,15 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     "rect": { "x": node.rect.0, "y": node.rect.1, "w": node.rect.2, "h": node.rect.3 },
                 })),
                 "accessibility": accessibility,
-                "usage": "element_index and x/y are only valid with this observation_id. accessibility.tree is a unified diff against your previous observation of this window unless mode is full or baseline_reset: keep the mapping you have, apply the diff, and treat any index on a '-' line as retired. After acting, re-read this window.",
             });
+            if include_usage {
+                if let Some(map) = meta.as_object_mut() {
+                    map.insert(
+                        "usage".to_string(),
+                        json!("element_index and x/y are only valid with this observation_id. accessibility.tree is a unified diff against your previous observation of this window unless mode is full or baseline_reset: keep the mapping you have, apply the diff, and treat any index on a '-' line as retired. After acting, re-read this window."),
+                    );
+                }
+            }
             if let Some(note) = focus_note {
                 if let Some(map) = meta.as_object_mut() {
                     map.insert("focused_element_note".to_string(), json!(note));

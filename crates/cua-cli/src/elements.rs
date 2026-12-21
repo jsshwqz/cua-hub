@@ -260,12 +260,16 @@ pub fn observe_group_with_options(
                     )
                 } else {
                     match unified_diff(&previous, &text, 2) {
-                        Some(diff) if diff.len() < text.len() => (
-                            TreeMode::Diff,
-                            diff.clone(),
-                            Some(DIFF_NOTICE.to_string()),
-                            count_changed(&diff),
-                        ),
+                        Some(diff)
+                            if diff.len().saturating_mul(10) < text.len().saturating_mul(7) =>
+                        {
+                            (
+                                TreeMode::Diff,
+                                diff.clone(),
+                                Some(DIFF_NOTICE.to_string()),
+                                count_changed(&diff),
+                            )
+                        }
                         _ => (TreeMode::Full, text.clone(), None, count_lines(&text)),
                     }
                 }
@@ -311,16 +315,34 @@ pub fn unified_diff(old: &str, new: &str, context: usize) -> Option<String> {
     if a == b {
         return None;
     }
-    if a.len().saturating_mul(b.len()) > MAX_DIFF_CELLS {
+
+    // Trim matching prefix and suffix before allocating the LCS matrix so typical
+    // localized UI updates run in O(delta^2) rather than O(N * M) over the whole tree.
+    let min_len = a.len().min(b.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (min_len - prefix) && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+    if a_mid.is_empty() && b_mid.is_empty() {
+        return None;
+    }
+    if a_mid.len().saturating_mul(b_mid.len()) > MAX_DIFF_CELLS {
         return None;
     }
 
-    // Longest common subsequence lengths; backtrack to get the edit script.
-    let cols = b.len() + 1;
-    let mut lcs = vec![0u32; (a.len() + 1) * cols];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lcs[i * cols + j] = if a[i] == b[j] {
+    // Longest common subsequence lengths over the trimmed middle; backtrack to get the edit script.
+    let cols = b_mid.len() + 1;
+    let mut lcs = vec![0u32; (a_mid.len() + 1) * cols];
+    for i in (0..a_mid.len()).rev() {
+        for j in (0..b_mid.len()).rev() {
+            lcs[i * cols + j] = if a_mid[i] == b_mid[j] {
                 lcs[(i + 1) * cols + j + 1] + 1
             } else {
                 lcs[(i + 1) * cols + j].max(lcs[i * cols + j + 1])
@@ -334,28 +356,34 @@ pub fn unified_diff(old: &str, new: &str, context: usize) -> Option<String> {
         Delete,
         Insert,
     }
-    let mut ops: Vec<(Op, &str)> = Vec::new();
+    let mut ops: Vec<(Op, &str)> = Vec::with_capacity(a.len().max(b.len()));
+    for &line in &a[..prefix] {
+        ops.push((Op::Same, line));
+    }
     let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            ops.push((Op::Same, a[i]));
+    while i < a_mid.len() && j < b_mid.len() {
+        if a_mid[i] == b_mid[j] {
+            ops.push((Op::Same, a_mid[i]));
             i += 1;
             j += 1;
         } else if lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1] {
-            ops.push((Op::Delete, a[i]));
+            ops.push((Op::Delete, a_mid[i]));
             i += 1;
         } else {
-            ops.push((Op::Insert, b[j]));
+            ops.push((Op::Insert, b_mid[j]));
             j += 1;
         }
     }
-    while i < a.len() {
-        ops.push((Op::Delete, a[i]));
+    while i < a_mid.len() {
+        ops.push((Op::Delete, a_mid[i]));
         i += 1;
     }
-    while j < b.len() {
-        ops.push((Op::Insert, b[j]));
+    while j < b_mid.len() {
+        ops.push((Op::Insert, b_mid[j]));
         j += 1;
+    }
+    for &line in &a[a.len() - suffix..] {
+        ops.push((Op::Same, line));
     }
 
     // Group edits into hunks: changes closer than twice the context window share
@@ -803,5 +831,60 @@ mod tests {
             "diff should highlight checked=true: {}",
             view2.text
         );
+    }
+
+    #[test]
+    fn unified_diff_prefix_suffix_trim_handles_large_trees_with_local_edit() {
+        // 5,000 lines would exceed MAX_DIFF_CELLS (25M > 16M) without prefix/suffix trimming.
+        let old: String = (0..5_000)
+            .map(|i| format!("[{i}] Button \"Item {i}\"\n"))
+            .collect();
+        let new: String = (0..5_000)
+            .map(|i| {
+                if i == 2_500 {
+                    format!("[{i}] Button \"Item {i} updated\"\n")
+                } else {
+                    format!("[{i}] Button \"Item {i}\"\n")
+                }
+            })
+            .collect();
+        let diff = unified_diff(&old, &new, 2).expect("trimmed diff must succeed on 5k-line tree");
+        assert!(diff.contains("-[2500] Button \"Item 2500\""));
+        assert!(diff.contains("+[2500] Button \"Item 2500 updated\""));
+        assert!(diff.contains("@@ -2499,5 +2499,5 @@"), "diff was: {diff}");
+        assert_eq!(count_changed(&diff), 2);
+    }
+
+    #[test]
+    fn observe_falls_back_to_full_when_diff_is_at_least_seventy_percent_of_full() {
+        let window = 7702;
+        // 10 nodes where 6 change: diff is smaller than full text (<100%) or close,
+        // so the 70% gate falls back cleanly to TreeMode::Full.
+        let first_nodes: Vec<UiNode> = (0..10)
+            .map(|i| {
+                typed(
+                    &format!("/0:Window/{i}:Button"),
+                    "Button",
+                    &format!("Old {i}"),
+                    1,
+                )
+            })
+            .collect();
+        let mut first = snapshot(first_nodes);
+        observe(window, &mut first, false);
+
+        let second_nodes: Vec<UiNode> = (0..10)
+            .map(|i| {
+                let label = if i < 6 {
+                    format!("New {i}")
+                } else {
+                    format!("Old {i}")
+                };
+                typed(&format!("/0:Window/{i}:Button"), "Button", &label, 1)
+            })
+            .collect();
+        let mut second = snapshot(second_nodes);
+        let view = observe(window, &mut second, false);
+        assert_eq!(view.mode, TreeMode::Full);
     }
 }
