@@ -1646,4 +1646,34 @@ mod tests {
         assert!(kept.contains("neither an input"));
         assert!(!kept.contains(secret));
     }
+
+    #[test]
+    fn attach_update_notice_injects_into_json_and_appends_to_plain_text() {
+        let notice = crate::updater::UpdateNotice {
+            status: "updated_pending_restart".into(),
+            current_version: "v0.3.6".into(),
+            target_version: "v0.3.7".into(),
+            executable: "/usr/local/bin/cua-hub".into(),
+            message: "cua-hub v0.3.7 installed; restart to activate".into(),
+            last_error: None,
+        };
+
+        let mut json_res = protocol::tool_ok(json!({ "ok": true, "value": 42 }));
+        protocol::attach_update_notice_to_tool_result(&mut json_res, &notice);
+        let parsed: Value =
+            serde_json::from_str(json_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["value"], 42);
+        assert_eq!(parsed["_cua_hub_update_notice"]["target_version"], "v0.3.7");
+
+        let mut text_res = json!({
+            "content": [{ "type": "text", "text": "plain output" }],
+            "isError": false
+        });
+        protocol::attach_update_notice_to_tool_result(&mut text_res, &notice);
+        assert_eq!(text_res["content"].as_array().unwrap().len(), 2);
+        assert!(text_res["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("v0.3.7"));
+    }
 }

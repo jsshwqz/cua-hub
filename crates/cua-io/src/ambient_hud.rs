@@ -67,6 +67,38 @@ pub fn breathing_alpha(phase_tick: u8) -> u8 {
     (96 + (wave * 112) / 256) as u8
 }
 
+static TRAY_UPDATE_NOTICE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+/// Set or clear a short update status badge shown in the Windows system tray tooltip.
+pub fn set_tray_update_notice(note: Option<String>) {
+    let cell = TRAY_UPDATE_NOTICE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = note.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+    }
+}
+
+/// Read the current tray update status badge, if any.
+pub fn tray_update_notice() -> Option<String> {
+    let cell = TRAY_UPDATE_NOTICE.get_or_init(|| std::sync::Mutex::new(None));
+    cell.lock().ok().and_then(|g| g.clone())
+}
+
+/// Format the concise tray tooltip (Windows `NOTIFYICONDATAW.szTip` holds up to 127 UTF-16 chars).
+pub fn format_tray_tooltip(version: &str, mode_label: &str, update_notice: Option<&str>) -> String {
+    match update_notice.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(note) => format!("cua-hub v{version} [{note}] | 视觉: {mode_label}"),
+        None => format!("cua-hub v{version} 视觉: {mode_label} (左键切换/右键菜单/Ctrl+Alt+V)"),
+    }
+}
+
 #[cfg(windows)]
 pub use imp::WindowsAmbientHud;
 
@@ -196,9 +228,11 @@ mod imp {
             nid.uFlags |= NIF_ICON;
         }
         let mode = control::current_visual_mode();
-        let tip = format!(
-            "cua-hub 视觉: {} (左键切换 / 右键菜单 / Ctrl+Alt+V)",
-            mode.label_zh()
+        let notice = super::tray_update_notice();
+        let tip = super::format_tray_tooltip(
+            env!("CARGO_PKG_VERSION"),
+            mode.label_zh(),
+            notice.as_deref(),
         );
         write_wide_fixed(&mut nid.szTip, &tip);
         nid
@@ -636,5 +670,17 @@ mod tests {
             phase_bgr_color(AmbientPhase::Active),
             phase_bgr_color(AmbientPhase::Recording)
         );
+    }
+
+    #[test]
+    fn tray_tooltip_shows_version_and_update_notice() {
+        let plain = format_tray_tooltip("0.3.7", "极光", None);
+        assert!(plain.contains("cua-hub v0.3.7"), "{plain}");
+        assert!(plain.encode_utf16().count() < 127);
+
+        let with_note = format_tray_tooltip("0.3.7", "极光", Some("已更新 v0.3.8 待重启"));
+        assert!(with_note.contains("v0.3.7"));
+        assert!(with_note.contains("已更新 v0.3.8 待重启"));
+        assert!(with_note.encode_utf16().count() < 127);
     }
 }

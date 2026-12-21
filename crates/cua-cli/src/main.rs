@@ -1017,11 +1017,16 @@ fn main() -> Result<()> {
 }
 
 fn spawn_background_update(runtime: &tokio::runtime::Runtime) {
+    updater::init_notice_from_disk();
     drop(runtime.spawn(updater::watch_for_updates()));
 }
 
 fn doctor() -> Result<()> {
     println!("cua-hub {}", env!("CARGO_PKG_VERSION"));
+    if let Ok(exe) = std::env::current_exe() {
+        println!("exe: {}", exe.display());
+    }
+    println!("update: {}", updater::doctor_summary());
     println!("os: {} {}", std::env::consts::OS, std::env::consts::ARCH);
 
     match cua_io::primary_display_metrics() {
