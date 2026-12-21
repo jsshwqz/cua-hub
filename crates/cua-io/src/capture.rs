@@ -742,6 +742,50 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Crop a full-resolution rectangular region (`x, y, width, height` in model-space
+/// coordinates scaled by `scale` to physical pixels) from `image` and encode it
+/// as a JPEG without downscaling, returning `(jpeg_bytes, crop_w, crop_h)`.
+pub fn crop_region_jpeg(
+    image: &RgbaImage,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    jpeg_quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let img_w = image.width();
+    let img_h = image.height();
+    if img_w == 0 || img_h == 0 || width == 0 || height == 0 {
+        return Err(Error::Capture(
+            "zoom region or source image has zero dimension".into(),
+        ));
+    }
+    let eff_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let px = ((x.max(0) as f32) * eff_scale).round() as u32;
+    let py = ((y.max(0) as f32) * eff_scale).round() as u32;
+    let pw = ((width as f32) * eff_scale).round().max(1.0) as u32;
+    let ph = ((height as f32) * eff_scale).round().max(1.0) as u32;
+
+    let clamped_x = px.min(img_w.saturating_sub(1));
+    let clamped_y = py.min(img_h.saturating_sub(1));
+    let clamped_w = pw.min(img_w.saturating_sub(clamped_x)).max(1);
+    let clamped_h = ph.min(img_h.saturating_sub(clamped_y)).max(1);
+
+    let sub =
+        image::imageops::crop_imm(image, clamped_x, clamped_y, clamped_w, clamped_h).to_image();
+    let rgb = image::DynamicImage::ImageRgba8(sub).to_rgb8();
+    let mut bytes = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut bytes, jpeg_quality);
+    enc.encode_image(&rgb)
+        .map_err(|e| Error::Capture(format!("zoom jpeg encode: {e}")))?;
+    Ok((bytes, clamped_w, clamped_h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +831,21 @@ mod tests {
         assert!(!observed.observation.image.is_empty());
         let sample = RgbaImage::from_pixel(64, 48, Rgba([12, 34, 56, 255]));
         assert_eq!(average_hash(&sample), image_hash(&sample));
+    }
+
+    #[test]
+    fn crop_region_jpeg_scales_clamps_and_encodes_full_res_crop() {
+        let image = RgbaImage::from_pixel(200, 100, Rgba([40, 80, 120, 255]));
+        let (bytes, w, h) = crop_region_jpeg(&image, 10, 20, 40, 30, 2.0, 85).unwrap();
+        assert_eq!((w, h), (80, 60));
+        assert!(
+            bytes.starts_with(&[0xFF, 0xD8]),
+            "expected valid JPEG header"
+        );
+
+        // Out-of-bounds region clamps safely inside image dimensions.
+        let (_, cw, ch) = crop_region_jpeg(&image, 90, 40, 200, 200, 2.0, 85).unwrap();
+        assert_eq!((cw, ch), (20, 20));
+        assert!(crop_region_jpeg(&image, 0, 0, 0, 10, 1.0, 85).is_err());
     }
 }

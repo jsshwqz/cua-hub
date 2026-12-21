@@ -43,6 +43,14 @@ pub enum ShellKind {
 pub enum Action {
     /// Capture a fresh screenshot. Normally implicit between steps.
     Screenshot,
+    /// Crop a full-resolution region of the screen (`x, y, width, height` in model screenshot
+    /// coordinates) for close inspection of tiny UI/CAD text without changing machine state.
+    Zoom {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
     /// Click at a point.
     Click {
         at: Point,
@@ -116,6 +124,7 @@ impl Action {
         !matches!(
             self,
             Action::Screenshot
+                | Action::Zoom { .. }
                 | Action::Move { .. }
                 | Action::Wait { .. }
                 | Action::Done { .. }
@@ -127,7 +136,10 @@ impl Action {
     /// Coarse risk label used by the runner's confirmation gate.
     pub fn risk(&self) -> Risk {
         match self {
-            Action::Screenshot | Action::Move { .. } | Action::Wait { .. } => Risk::Safe,
+            Action::Screenshot
+            | Action::Zoom { .. }
+            | Action::Move { .. }
+            | Action::Wait { .. } => Risk::Safe,
             Action::Done { .. } | Action::Fail { .. } | Action::CallUser { .. } => Risk::None,
             Action::Click { .. } | Action::Scroll { .. } | Action::InvokeElement { .. } => {
                 Risk::Low

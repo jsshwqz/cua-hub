@@ -9,7 +9,10 @@ use clap::ValueEnum;
 use cua_core::state::{self, RunRow, StateDb};
 use cua_core::{Action, Engine, EngineKind, StepRecord};
 use cua_engine_code::CodeEngine;
-use cua_engine_vision::{AnthropicConfig, OpenAiConfig, OpenAiVisionEngine, VisionEngine};
+use cua_engine_vision::{
+    AnthropicConfig, GeminiConfig, GeminiVisionEngine, OpenAiConfig, OpenAiVisionEngine,
+    VisionEngine,
+};
 use cua_router::{Router, RuleRouter};
 use tracing::{info, warn};
 
@@ -81,12 +84,14 @@ impl From<EngineArg> for EngineKind {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ProviderArg {
-    /// Anthropic if its key is set, otherwise any OpenAI-compatible gateway.
+    /// Anthropic if its key is set, otherwise OpenAI-compatible or Gemini.
     Auto,
-    /// Anthropic Computer Use (native tool protocol).
+    /// Anthropic Computer Use (native `computer_20260801` / `computer_20250124`).
     Anthropic,
-    /// OpenAI / OpenRouter / Ollama / vLLM chat completions.
+    /// OpenAI / OpenRouter / Ollama / vLLM (Chat Completions or Responses API).
     Openai,
+    /// Google Gemini GA `computer_use` (`GEMINI_API_KEY` / `GOOGLE_API_KEY`).
+    Gemini,
 }
 
 #[derive(Clone)]
@@ -548,6 +553,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
     };
 
     let mut cached_next_frame: Option<(cua_io::Frame, u64)> = None;
+    let mut pending_zoom_obs: Option<cua_core::Observation> = None;
     let mut consecutive_snapshot_errors: u32 = 0;
     const MAX_SNAPSHOT_ERRORS: u32 = 5;
     for index in 0..opts.max_steps {
@@ -572,7 +578,8 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         }
         let mut step_timings = state::StepTimings::default();
         let capture_start = std::time::Instant::now();
-        let (frame, step_before_hash, shot_path_str) = if vision_engine {
+        let zoomed_turn = pending_zoom_obs.take();
+        let (frame, step_before_hash, shot_path_str) = if vision_engine && zoomed_turn.is_none() {
             let pair = match cached_next_frame.take() {
                 Some(pair) => {
                     consecutive_snapshot_errors = 0;
@@ -613,10 +620,12 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         } else {
             (None, None, None)
         };
-        let mut observation = frame
-            .as_ref()
-            .map(|f| f.observation.clone())
-            .unwrap_or_else(cua_core::Observation::empty);
+        let mut observation = zoomed_turn.unwrap_or_else(|| {
+            frame
+                .as_ref()
+                .map(|f| f.observation.clone())
+                .unwrap_or_else(cua_core::Observation::empty)
+        });
         if want_ui_tree && vision_engine {
             // Depth 1 keeps the per-step COM cost under a second; deeper trees
             // are available through `cua-hub tree` for debugging.
@@ -745,6 +754,42 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
                     &run_id,
                     &record,
                     "screenshot",
+                    shot_path_str.clone(),
+                    Some(&step_timings),
+                );
+                continue;
+            }
+            Action::Zoom {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let scale = frame.as_ref().map(|f| f.scale).unwrap_or(1.0);
+                match cua_io::capture_primary().and_then(|cap| {
+                    cua_io::crop_region_jpeg(&cap.image, x, y, width, height, scale, 88)
+                }) {
+                    Ok((bytes, cw, ch)) => {
+                        let zoom_path = run_dir.join(format!("step-{index:02}-zoom.jpg"));
+                        let _ = std::fs::write(&zoom_path, &bytes);
+                        pending_zoom_obs =
+                            Some(cua_core::Observation::new(bytes, "image/jpeg", cw, ch));
+                        record.note = Some(format!(
+                            "zoomed region ({x},{y},{width}x{height}) at full resolution ({cw}x{ch}px)"
+                        ));
+                        engine.on_action_result(&record).await;
+                    }
+                    Err(e) => {
+                        record.note = Some(format!("zoom failed: {e}"));
+                        engine.on_action_result(&record).await;
+                    }
+                }
+                write_record(&mut log_file, &record)?;
+                persist_step_to_db(
+                    state_db,
+                    &run_id,
+                    &record,
+                    "zoom",
                     shot_path_str.clone(),
                     Some(&step_timings),
                 );
@@ -1009,7 +1054,12 @@ fn resolve_provider(requested: ProviderArg) -> Result<ProviderArg> {
     if std::env::var("OPENAI_API_KEY").is_ok() || std::env::var("OPENROUTER_API_KEY").is_ok() {
         return Ok(ProviderArg::Openai);
     }
-    bail!("no model credentials: set ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY")
+    if std::env::var("GEMINI_API_KEY").is_ok() || std::env::var("GOOGLE_API_KEY").is_ok() {
+        return Ok(ProviderArg::Gemini);
+    }
+    bail!(
+        "no model credentials: set ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY"
+    )
 }
 
 fn build_engine(
@@ -1031,6 +1081,11 @@ fn build_engine(
             }
             eprintln!("provider: anthropic model={}", config.model);
             Ok(Box::new(VisionEngine::new(config)))
+        }
+        ProviderArg::Gemini => {
+            let config = GeminiConfig::from_env()?.with_model(model);
+            eprintln!("provider: gemini-computer-use model={}", config.model);
+            Ok(Box::new(GeminiVisionEngine::new(config)))
         }
         ProviderArg::Openai | ProviderArg::Auto => {
             let config = OpenAiConfig::from_env()?.with_model(model);
@@ -1066,6 +1121,12 @@ fn persist_step_to_db(
 pub fn describe(action: &Action) -> String {
     match action {
         Action::Screenshot => "screenshot".into(),
+        Action::Zoom {
+            x,
+            y,
+            width,
+            height,
+        } => format!("zoom ({x},{y},{width}x{height})"),
         Action::Click { at, button, double } => format!(
             "{}{}click at ({}, {})",
             if *double { "double " } else { "" },
