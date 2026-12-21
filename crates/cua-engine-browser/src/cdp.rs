@@ -15,8 +15,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::telemetry::{
-    format_ax_candidates, parse_devtools_active_port_contents, validate_browser_url, AxCandidate,
-    ConsoleEntry, EventBuffer, NetworkEntry, FIND_ELEMENT_DEEP_JS,
+    format_ax_candidates_scoped, parse_devtools_active_port_contents, validate_browser_url,
+    AxCandidate, BrowserStateChange, ConsoleEntry, EventBuffer, NetworkEntry, FIND_ELEMENT_DEEP_JS,
 };
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -1171,6 +1171,21 @@ impl BrowserSession {
         }
     }
 
+    async fn flush_pending_dialog_dismiss(&mut self) {
+        if !self.events.take_pending_dialog_dismiss() {
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = build_cdp_message(
+            id,
+            "Page.handleJavaScriptDialog",
+            json!({ "accept": false }),
+            self.session_id.as_deref(),
+        );
+        let _ = self.ws.send(Message::Text(msg.to_string().into())).await;
+    }
+
     async fn send(&mut self, method: &str, params: Value) -> Result<Value> {
         let sid = self.session_id.clone();
         self.send_with_session(method, params, sid.as_deref()).await
@@ -1206,6 +1221,7 @@ impl BrowserSession {
                         return Ok(value["result"].clone());
                     }
                     self.handle_incoming_event(&value);
+                    self.flush_pending_dialog_dismiss().await;
                 }
                 Message::Ping(payload) => {
                     let _ = self.ws.send(Message::Pong(payload)).await;
@@ -1216,11 +1232,16 @@ impl BrowserSession {
         }
     }
 
-    /// Enable Runtime/Network/Page telemetry events and flattened OOPIF auto-attach.
+    /// Enable Runtime/Network/Page telemetry events, tab discovery, and flattened OOPIF auto-attach.
     pub async fn enable_telemetry(&mut self) -> Result<()> {
+        self.events.set_self_target_id(self.target_id.clone());
         let _ = self.send("Page.enable", json!({})).await;
         let _ = self.send("Runtime.enable", json!({})).await;
         let _ = self.send("Network.enable", json!({})).await;
+        let _ = self
+            .send("Target.setDiscoverTargets", json!({ "discover": true }))
+            .await;
+        self.events.enable_tab_change_tracking();
         let _ = self
             .send(
                 "Target.setAutoAttach",
@@ -1234,13 +1255,14 @@ impl BrowserSession {
         Ok(())
     }
 
-    /// Drain any queued CDP Runtime/Network events already sitting on the WebSocket.
+    /// Drain any queued CDP Runtime/Network/Page events already sitting on the WebSocket.
     pub async fn drain_events(&mut self) {
         for _ in 0..64 {
             match tokio::time::timeout(Duration::from_millis(10), self.ws.next()).await {
                 Ok(Some(Ok(Message::Text(text)))) => {
                     if let Ok(value) = serde_json::from_str::<Value>(&text) {
                         self.handle_incoming_event(&value);
+                        self.flush_pending_dialog_dismiss().await;
                     }
                 }
                 Ok(Some(Ok(Message::Ping(payload)))) => {
@@ -1249,6 +1271,12 @@ impl BrowserSession {
                 _ => break,
             }
         }
+    }
+
+    /// Drain buffered side-channel state changes (JS dialogs dismissed, new tabs opened,
+    /// downloads started) observed since the previous call.
+    pub fn take_state_changes(&mut self) -> Vec<BrowserStateChange> {
+        self.events.take_state_changes()
     }
 
     /// Snapshot buffered console/exception entries from the last 3 navigations.
@@ -1445,10 +1473,32 @@ impl BrowserSession {
         max_items: usize,
         max_bytes: usize,
     ) -> Result<(Vec<AxCandidate>, String)> {
+        self.ax_snapshot_scoped(max_items, max_bytes, None, None)
+            .await
+    }
+
+    /// Like [`Self::ax_snapshot`], optionally scoping the AX tree to the subtree rooted
+    /// at `root_ref` (e.g. `f0-42`) and/or filtering nodes by semantic `query` tokens.
+    pub async fn ax_snapshot_scoped(
+        &mut self,
+        max_items: usize,
+        max_bytes: usize,
+        root_ref: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<(Vec<AxCandidate>, String)> {
         if max_items == 0 || max_bytes == 0 {
             return Ok((Vec::new(), String::new()));
         }
-        self.collect_ax_with_text(max_items, max_bytes).await
+        let parsed_root = root_ref
+            .and_then(strip_ax_ref)
+            .filter(|s| !s.is_empty())
+            .and_then(|r| {
+                let (prefix, id_str) = r.split_once('-')?;
+                let bid = id_str.parse::<i64>().ok()?;
+                Some((prefix.to_string(), bid))
+            });
+        self.collect_ax_with_text(max_items, max_bytes, parsed_root.as_ref(), query)
+            .await
     }
 
     /// Return structured compact accessibility candidates (`<frame>-<backendNodeId>`)
@@ -1462,16 +1512,39 @@ impl BrowserSession {
         &mut self,
         max_items: usize,
         max_bytes: usize,
+        root_scope: Option<&(String, i64)>,
+        query: Option<&str>,
     ) -> Result<(Vec<AxCandidate>, String)> {
-        let main = self.send("Accessibility.getFullAXTree", json!({})).await?;
-        let main_nodes = main["nodes"].as_array().cloned().unwrap_or_default();
-        let (mut all_cands, mut combined) =
-            format_ax_candidates(&main_nodes, "f0", max_items, max_bytes);
+        let mut all_cands = Vec::new();
+        let mut combined = String::new();
+
+        let include_main = root_scope.is_none_or(|(p, _)| p == "f0");
+        if include_main {
+            let main = self.send("Accessibility.getFullAXTree", json!({})).await?;
+            let main_nodes = main["nodes"].as_array().cloned().unwrap_or_default();
+            let main_root = root_scope.and_then(|(p, bid)| (p == "f0").then_some(*bid));
+            let (cands, text) = format_ax_candidates_scoped(
+                &main_nodes,
+                "f0",
+                max_items,
+                max_bytes,
+                main_root,
+                query,
+            );
+            all_cands.extend(cands);
+            combined.push_str(&text);
+        }
 
         let child_sessions = self.child_sessions.clone();
         for (idx, (child_sid, _tid)) in child_sessions.iter().enumerate() {
             if all_cands.len() >= max_items || combined.len() >= max_bytes {
                 break;
+            }
+            let prefix = format!("f{}", idx + 1);
+            if let Some((target_prefix, _)) = root_scope {
+                if target_prefix != &prefix {
+                    continue;
+                }
             }
             if let Ok(sub) = self
                 .send_with_session(
@@ -1482,12 +1555,14 @@ impl BrowserSession {
                 .await
             {
                 let sub_nodes = sub["nodes"].as_array().cloned().unwrap_or_default();
-                let prefix = format!("f{}", idx + 1);
-                let (cands, text) = format_ax_candidates(
+                let sub_root = root_scope.and_then(|(p, bid)| (p == &prefix).then_some(*bid));
+                let (cands, text) = format_ax_candidates_scoped(
                     &sub_nodes,
                     &prefix,
                     max_items.saturating_sub(all_cands.len()),
                     max_bytes.saturating_sub(combined.len()),
+                    sub_root,
+                    query,
                 );
                 all_cands.extend(cands);
                 combined.push_str(&text);
@@ -1498,7 +1573,7 @@ impl BrowserSession {
 
     /// Flatten the CDP accessibility tree into compact ref-addressed lines (`<frame>-<backendNodeId>`).
     pub async fn ax_summary(&mut self) -> Result<String> {
-        let (_, text) = self.collect_ax_with_text(120, 5000).await?;
+        let (_, text) = self.collect_ax_with_text(120, 5000, None, None).await?;
         Ok(text)
     }
 
@@ -4502,6 +4577,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(btn_text.as_str(), Some("Save Draft"));
+
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "launches a real headless browser"]
+    async fn state_changes_and_scoped_ax_snapshot_on_real_chrome() {
+        let Some(binary) = find_browser() else {
+            eprintln!("no Chrome/Edge installed; skipping");
+            return;
+        };
+        let html = "<!doctype html><meta charset=utf-8><title>StateChanges Fixture</title>\
+            <section aria-label='Order Panel' id='panel'>\
+              <button id='alertbtn' onclick=\"alert('Order Confirmed!')\">Trigger Alert</button>\
+              <button id='popupbtn' onclick=\"window.open('about:blank', '_blank')\">Open Popup</button>\
+            </section>\
+            <aside aria-label='Sidebar'>\
+              <button id='sidebtn'>Sidebar Action</button>\
+            </aside>";
+        let file = std::env::temp_dir().join("cua-state-changes-fixture.html");
+        std::fs::write(&file, html).unwrap();
+        let url = format!("file:///{}", file.display().to_string().replace('\\', "/"));
+
+        let mut session = launch_with(
+            &binary,
+            LaunchOptions {
+                allow_unsafe_schemes: true,
+                ..Default::default()
+            },
+            80,
+        )
+        .await
+        .expect("launch a real browser");
+        session.navigate(&url).await.unwrap();
+        session.drain_events().await;
+        let _ = session.take_state_changes();
+
+        // 1. Query-scoped snapshot finds only the matching button without sidebar noise.
+        let (q_cands, q_text) = session
+            .ax_snapshot_scoped(50, 8_000, None, Some("trigger alert"))
+            .await
+            .unwrap();
+        assert_eq!(q_cands.len(), 1, "got:\n{q_text}");
+        assert!(q_text.contains("Trigger Alert"), "{q_text}");
+        assert!(!q_text.contains("Sidebar Action"), "{q_text}");
+        let alert_ref = q_cands[0].ref_id.clone();
+
+        // 2. Subtree-scoped snapshot via `root_ref` (Order Panel section) omits Sidebar.
+        let (all_cands, _) = session.ax_snapshot(50, 8_000).await.unwrap();
+        let panel_ref = all_cands
+            .iter()
+            .find(|c| c.name == "Order Panel")
+            .expect("Order Panel landmark")
+            .ref_id
+            .clone();
+        let (_, panel_text) = session
+            .ax_snapshot_scoped(50, 8_000, Some(&panel_ref), None)
+            .await
+            .unwrap();
+        assert!(panel_text.contains("Trigger Alert"), "{panel_text}");
+        assert!(panel_text.contains("Open Popup"), "{panel_text}");
+        assert!(!panel_text.contains("Sidebar Action"), "{panel_text}");
+
+        // 3. Clicking alert button must auto-dismiss without hanging and report DialogDismissed.
+        let clicked = session.click_ref(&alert_ref).await.unwrap();
+        assert!(!clicked.is_empty());
+        session.drain_events().await;
+        let changes = session.take_state_changes();
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                BrowserStateChange::DialogDismissed { dialog_type, message, .. }
+                if dialog_type == "alert" && message.contains("Order Confirmed!")
+            )),
+            "expected DialogDismissed in {changes:?}"
+        );
+
+        // 4. Clicking window.open button reports TabOpened in state_changes.
+        let popup_ref = all_cands
+            .iter()
+            .find(|c| c.name == "Open Popup")
+            .expect("Open Popup button")
+            .ref_id
+            .clone();
+        let _ = session.click_ref(&popup_ref).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        session.drain_events().await;
+        let popup_changes = session.take_state_changes();
+        assert!(
+            popup_changes
+                .iter()
+                .any(|c| matches!(c, BrowserStateChange::TabOpened { .. })),
+            "expected TabOpened in {popup_changes:?}"
+        );
 
         let _ = session.close().await;
     }

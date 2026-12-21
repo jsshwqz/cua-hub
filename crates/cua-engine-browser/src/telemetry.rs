@@ -354,6 +354,67 @@ fn extract_ax_prop(node: &Value, prop_name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Restrict a flat CDP `Accessibility.getFullAXTree` node slice to the subtree rooted
+/// at `root_backend_node_id` (DFS order using each node's `childIds`).
+pub fn filter_ax_subtree(nodes: &[Value], root_backend_node_id: i64) -> Vec<Value> {
+    let mut by_node_id: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut root_idx: Option<usize> = None;
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(nid) = node["nodeId"].as_str() {
+            by_node_id.insert(nid, idx);
+        }
+        if root_idx.is_none() && node["backendDOMNodeId"].as_i64() == Some(root_backend_node_id) {
+            root_idx = Some(idx);
+        }
+    }
+    let Some(start) = root_idx else {
+        return Vec::new();
+    };
+    let mut visited = vec![false; nodes.len()];
+    let mut stack = vec![start];
+    let mut out = Vec::new();
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let node = &nodes[idx];
+        out.push(node.clone());
+        if let Some(children) = node["childIds"].as_array() {
+            for cid in children.iter().rev() {
+                if let Some(cid_str) = cid.as_str() {
+                    if let Some(&child_idx) = by_node_id.get(cid_str) {
+                        if !visited[child_idx] {
+                            stack.push(child_idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ax_matches_query(
+    query_tokens: &[String],
+    ref_id: &str,
+    role: &str,
+    name: &str,
+    value: Option<&str>,
+) -> bool {
+    if query_tokens.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {} {}",
+        ref_id.to_ascii_lowercase(),
+        role.to_ascii_lowercase(),
+        name.to_ascii_lowercase(),
+        value.unwrap_or("").to_ascii_lowercase()
+    );
+    query_tokens.iter().all(|tok| hay.contains(tok.as_str()))
+}
+
 /// Convert raw CDP `Accessibility.getFullAXTree` `nodes` into compact [`AxCandidate`] entries
 /// and prompt text:
 /// - Prunes `generic` / `none` / `InlineTextBox` / ignored noise.
@@ -365,6 +426,35 @@ pub fn format_ax_candidates(
     max_lines: usize,
     max_bytes: usize,
 ) -> (Vec<AxCandidate>, String) {
+    format_ax_candidates_scoped(nodes, frame_prefix, max_lines, max_bytes, None, None)
+}
+
+/// Like [`format_ax_candidates`], with optional subtree scoping (`root_backend_node_id`)
+/// and case-insensitive multi-token semantic filtering (`query`).
+pub fn format_ax_candidates_scoped(
+    nodes: &[Value],
+    frame_prefix: &str,
+    max_lines: usize,
+    max_bytes: usize,
+    root_backend_node_id: Option<i64>,
+    query: Option<&str>,
+) -> (Vec<AxCandidate>, String) {
+    let scoped_storage;
+    let slice: &[Value] = if let Some(root_bid) = root_backend_node_id {
+        scoped_storage = filter_ax_subtree(nodes, root_bid);
+        &scoped_storage
+    } else {
+        nodes
+    };
+    let query_tokens: Vec<String> = query
+        .map(|q| {
+            q.split_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut candidates = Vec::new();
     let mut out = String::new();
     let mut pending_text: Option<(String, Option<i64>)> = None;
@@ -384,6 +474,9 @@ pub fn format_ax_candidates(
         let ref_id = bid
             .map(|id| format!("{frame_prefix}-{id}"))
             .unwrap_or_else(|| format!("{frame_prefix}-text"));
+        if !ax_matches_query(&query_tokens, &ref_id, "text", &clipped, None) {
+            return true;
+        }
         let line = format!("[{ref_id}] text: {clipped}\n");
         if out.len() + line.len() > max_bytes || candidates.len() >= max_lines {
             return false;
@@ -400,7 +493,7 @@ pub fn format_ax_candidates(
         true
     };
 
-    for node in nodes {
+    for node in slice {
         if node["ignored"].as_bool().unwrap_or(true) {
             continue;
         }
@@ -419,6 +512,21 @@ pub fn format_ax_candidates(
 
         if role == "StaticText" {
             if name.is_empty() {
+                continue;
+            }
+            if !query_tokens.is_empty() {
+                // Chrome emits getFullAXTree in BFS level order, so consecutive StaticText
+                // nodes often belong to unrelated buttons/sections. Keep them separate in
+                // query mode and skip child text already represented by an emitted control.
+                let already_covered = candidates
+                    .iter()
+                    .any(|c: &AxCandidate| c.role != "text" && c.name.eq_ignore_ascii_case(&name));
+                if !already_covered {
+                    pending_text = Some((name, bid));
+                    if !flush_text(&mut pending_text, &mut candidates, &mut out) {
+                        return (candidates, out);
+                    }
+                }
                 continue;
             }
             match &mut pending_text {
@@ -451,7 +559,10 @@ pub fn format_ax_candidates(
         let Some(node_id) = bid else {
             // Non-text controls without a backendDOMNodeId have no actionable DOM target;
             // still surface headings if named cleanly.
-            if role == "heading" && !name.is_empty() {
+            if role == "heading"
+                && !name.is_empty()
+                && ax_matches_query(&query_tokens, "", role, &name, value.as_deref())
+            {
                 let line = format!("- heading: {}\n", truncate_chars(&name, 120));
                 if out.len() + line.len() > max_bytes || candidates.len() >= max_lines {
                     return (candidates, out);
@@ -462,6 +573,9 @@ pub fn format_ax_candidates(
         };
 
         let ref_id = format!("{frame_prefix}-{node_id}");
+        if !ax_matches_query(&query_tokens, &ref_id, role, &name, value.as_deref()) {
+            continue;
+        }
         let mut details = String::new();
         if !name.is_empty() {
             details.push_str(&format!(" \"{}\"", truncate_chars(&name, 100)));
@@ -537,7 +651,32 @@ pub struct NetworkEntry {
     pub request_headers: Vec<(String, String)>,
 }
 
-/// Bounded ring buffer holding CDP Runtime/Network events across the last
+/// Non-consuming side-channel state change observed during a browser action
+/// (unexpected JS modal dialog, newly spawned tab/popup, or file download).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowserStateChange {
+    DialogDismissed {
+        dialog_type: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    TabOpened {
+        target_id: String,
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    DownloadStarted {
+        filename: String,
+        url: String,
+    },
+}
+
+const MAX_STATE_CHANGES: usize = 32;
+
+/// Bounded ring buffer holding CDP Runtime/Network/Page events across the last
 /// [`MAX_TELEMETRY_NAVIGATIONS`] top-level navigations.
 #[derive(Debug, Default)]
 pub struct EventBuffer {
@@ -545,11 +684,40 @@ pub struct EventBuffer {
     console: VecDeque<ConsoleEntry>,
     network: VecDeque<NetworkEntry>,
     network_index: HashMap<String, usize>,
+    state_changes: VecDeque<BrowserStateChange>,
+    self_target_id: Option<String>,
+    track_new_tabs: bool,
+    pending_dialog_dismiss: bool,
 }
 
 impl EventBuffer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_self_target_id(&mut self, target_id: impl Into<String>) {
+        self.self_target_id = Some(target_id.into());
+    }
+
+    /// Enable recording `Target.targetCreated` as `TabOpened` once initial
+    /// target discovery completes.
+    pub fn enable_tab_change_tracking(&mut self) {
+        self.track_new_tabs = true;
+    }
+
+    pub fn record_state_change(&mut self, change: BrowserStateChange) {
+        if self.state_changes.len() >= MAX_STATE_CHANGES {
+            self.state_changes.pop_front();
+        }
+        self.state_changes.push_back(change);
+    }
+
+    pub fn take_state_changes(&mut self) -> Vec<BrowserStateChange> {
+        self.state_changes.drain(..).collect()
+    }
+
+    pub fn take_pending_dialog_dismiss(&mut self) -> bool {
+        std::mem::take(&mut self.pending_dialog_dismiss)
     }
 
     /// Advance top-level navigation epoch and evict events older than the last
@@ -758,6 +926,87 @@ impl EventBuffer {
                         .to_string();
                     self.record_network_failed(req_id, err);
                 }
+            }
+            "Page.javascriptDialogOpening" => {
+                let dialog_type = cua_core::security::sanitize_untrusted_line(
+                    params["type"].as_str().unwrap_or("alert"),
+                );
+                let message = truncate_chars(
+                    &cua_core::security::sanitize_untrusted_line(
+                        params["message"].as_str().unwrap_or_default(),
+                    ),
+                    240,
+                );
+                let url = params["url"]
+                    .as_str()
+                    .map(cua_core::security::sanitize_untrusted_line)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| truncate_chars(&u, MAX_TELEMETRY_URL_CHARS));
+                self.pending_dialog_dismiss = true;
+                self.record_state_change(BrowserStateChange::DialogDismissed {
+                    dialog_type,
+                    message,
+                    url,
+                });
+            }
+            "Page.windowOpen" => {
+                let url = truncate_chars(
+                    &cua_core::security::sanitize_untrusted_line(
+                        params["url"].as_str().unwrap_or_default(),
+                    ),
+                    MAX_TELEMETRY_URL_CHARS,
+                );
+                let title = params["windowName"]
+                    .as_str()
+                    .map(cua_core::security::sanitize_untrusted_line)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| truncate_chars(&t, 120));
+                self.record_state_change(BrowserStateChange::TabOpened {
+                    target_id: String::new(),
+                    url,
+                    title,
+                });
+            }
+            "Target.targetCreated" => {
+                if self.track_new_tabs {
+                    let info = &params["targetInfo"];
+                    let kind = info["type"].as_str().unwrap_or_default();
+                    let tid = info["targetId"].as_str().unwrap_or_default();
+                    let is_self = self.self_target_id.as_deref() == Some(tid);
+                    if kind == "page" && !tid.is_empty() && !is_self {
+                        let url = truncate_chars(
+                            &cua_core::security::sanitize_untrusted_line(
+                                info["url"].as_str().unwrap_or_default(),
+                            ),
+                            MAX_TELEMETRY_URL_CHARS,
+                        );
+                        let title = info["title"]
+                            .as_str()
+                            .map(cua_core::security::sanitize_untrusted_line)
+                            .filter(|s| !s.is_empty())
+                            .map(|t| truncate_chars(&t, 120));
+                        self.record_state_change(BrowserStateChange::TabOpened {
+                            target_id: tid.to_string(),
+                            url,
+                            title,
+                        });
+                    }
+                }
+            }
+            "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
+                let filename = truncate_chars(
+                    &cua_core::security::sanitize_untrusted_line(
+                        params["suggestedFilename"].as_str().unwrap_or_default(),
+                    ),
+                    160,
+                );
+                let url = truncate_chars(
+                    &cua_core::security::sanitize_untrusted_line(
+                        params["url"].as_str().unwrap_or_default(),
+                    ),
+                    MAX_TELEMETRY_URL_CHARS,
+                );
+                self.record_state_change(BrowserStateChange::DownloadStarted { filename, url });
             }
             "Target.attachedToTarget" => {
                 let sid = params["sessionId"].as_str()?;
@@ -970,5 +1219,103 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].text, "nav1");
         assert!(buf.network_logs(10).is_empty());
+    }
+
+    #[test]
+    fn scoped_ax_candidates_filters_subtree_and_query_tokens() {
+        let nodes = vec![
+            json!({ "nodeId": "1", "ignored": false, "role": { "value": "RootWebArea" }, "childIds": ["2", "5"], "backendDOMNodeId": 100 }),
+            json!({ "nodeId": "2", "ignored": false, "role": { "value": "form" }, "name": { "value": "Checkout Form" }, "childIds": ["3", "4"], "backendDOMNodeId": 200 }),
+            json!({ "nodeId": "3", "ignored": false, "role": { "value": "textbox" }, "name": { "value": "Coupon Code" }, "backendDOMNodeId": 201 }),
+            json!({ "nodeId": "4", "ignored": false, "role": { "value": "button" }, "name": { "value": "Submit Order" }, "backendDOMNodeId": 202 }),
+            json!({ "nodeId": "5", "ignored": false, "role": { "value": "navigation" }, "name": { "value": "Footer Nav" }, "childIds": ["6"], "backendDOMNodeId": 300 }),
+            json!({ "nodeId": "6", "ignored": false, "role": { "value": "link" }, "name": { "value": "Privacy Policy" }, "backendDOMNodeId": 301 }),
+        ];
+
+        // Subtree scoping to form (backendDOMNodeId = 200) excludes Footer Nav / Privacy Policy.
+        let (sub_cands, sub_text) =
+            format_ax_candidates_scoped(&nodes, "f0", 50, 4000, Some(200), None);
+        assert!(
+            sub_text.contains("[f0-201] textbox \"Coupon Code\""),
+            "{sub_text}"
+        );
+        assert!(
+            sub_text.contains("[f0-202] button \"Submit Order\""),
+            "{sub_text}"
+        );
+        assert!(!sub_text.contains("Privacy Policy"), "{sub_text}");
+        assert_eq!(sub_cands.len(), 3);
+
+        // Multi-token semantic query matches across role + name.
+        let (q_cands, q_text) =
+            format_ax_candidates_scoped(&nodes, "f0", 50, 4000, None, Some("button order"));
+        assert_eq!(q_cands.len(), 1);
+        assert_eq!(q_cands[0].ref_id, "f0-202");
+        assert!(
+            q_text.contains("[f0-202] button \"Submit Order\""),
+            "{q_text}"
+        );
+    }
+
+    #[test]
+    fn event_buffer_records_state_changes_and_ignores_initial_tabs() {
+        let mut buf = EventBuffer::new();
+        buf.set_self_target_id("tab-self");
+
+        // Pre-existing tab discovered before enable_tab_change_tracking() is ignored.
+        buf.ingest_cdp_event(&json!({
+            "method": "Target.targetCreated",
+            "params": { "targetInfo": { "targetId": "tab-old", "type": "page", "url": "https://old.test" } }
+        }));
+        assert!(buf.take_state_changes().is_empty());
+
+        buf.enable_tab_change_tracking();
+        // Self target is ignored; genuinely new popup tab is recorded.
+        buf.ingest_cdp_event(&json!({
+            "method": "Target.targetCreated",
+            "params": { "targetInfo": { "targetId": "tab-self", "type": "page", "url": "https://self.test" } }
+        }));
+        buf.ingest_cdp_event(&json!({
+            "method": "Target.targetCreated",
+            "params": { "targetInfo": { "targetId": "tab-new", "type": "page", "url": "https://new.test", "title": "Popup\u{202E}" } }
+        }));
+        buf.ingest_cdp_event(&json!({
+            "method": "Page.javascriptDialogOpening",
+            "params": { "type": "confirm", "message": "Saved!\nOK", "url": "https://self.test" }
+        }));
+        buf.ingest_cdp_event(&json!({
+            "method": "Page.downloadWillBegin",
+            "params": { "suggestedFilename": "report.pdf", "url": "https://self.test/dl" }
+        }));
+
+        assert!(buf.take_pending_dialog_dismiss());
+        assert!(!buf.take_pending_dialog_dismiss());
+
+        let changes = buf.take_state_changes();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes[0],
+            BrowserStateChange::TabOpened {
+                target_id: "tab-new".into(),
+                url: "https://new.test".into(),
+                title: Some("Popup".into()),
+            }
+        );
+        assert_eq!(
+            changes[1],
+            BrowserStateChange::DialogDismissed {
+                dialog_type: "confirm".into(),
+                message: "Saved! OK".into(),
+                url: Some("https://self.test".into()),
+            }
+        );
+        assert_eq!(
+            changes[2],
+            BrowserStateChange::DownloadStarted {
+                filename: "report.pdf".into(),
+                url: "https://self.test/dl".into(),
+            }
+        );
+        assert!(buf.take_state_changes().is_empty());
     }
 }

@@ -1077,13 +1077,15 @@ pub(super) fn tool_defs() -> Value {
         },
         {
             "name": "browser_state",
-            "description": "Inspect the active browser tab: URL, title, compact accessibility tree (`<frame>-<backendNodeId>` refs), and optional JPEG screenshot.",
+            "description": "Inspect the active browser tab: URL, title, compact accessibility tree (`<frame>-<backendNodeId>` refs, optionally scoped by `root_ref` or `query`), and optional JPEG screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string", "default": "default" },
                     "include_screenshot": { "type": "boolean", "default": false },
-                    "max_ax": { "type": "integer", "default": 100 }
+                    "max_ax": { "type": "integer", "default": 100 },
+                    "root_ref": { "type": "string" },
+                    "query": { "type": "string" }
                 }
             }
         },
