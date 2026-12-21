@@ -1,6 +1,6 @@
 # 仓库内的版本对照与演进历史
 
-本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.1.7` 的核心版本演进里程碑。
+本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.3` 的核心版本演进里程碑。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 版本 | 分支 / 路径 | 定位 | 主要特征 |
 | :--- | :--- | :--- | :--- |
-| **cua-hub** | `main` | **主力生产实现（持续演进）** | 五大引擎全栈编排、失败重试与动态重规划、MCP 38 原语工具集（stdio + HTTP）、确定性回放、Windows / Ubuntu 双平台 CI 自动化构建。 |
+| **cua-hub** | `main` | **主力生产实现（持续演进）** | 五大引擎全栈编排、失败重试与动态重规划、三档按需 MCP 工具面（`8 Super / 18 Core / 60 All`，支持 `skill discover/invoke` 动态发现；stdio + HTTP）、确定性回放、Windows / Ubuntu 双平台 CI 自动化构建。 |
 | **cua-mcp** | `muse-vm-phase0-1` | 独立谱系原型运行时 | 探索了常驻剪贴板、键鼠保持与释放、`screen_info`、坐标越界校验等原语，技术成果已被 `main` 完全吸收。 |
 | **CUA-Forge** | `cua-forge/` | 探索性轻量单文件原型 | 基于 xcap + enigo 的微型原型，仅提供基础 move/click/type 原语，用于快速验证极简无头场景。 |
 
@@ -22,6 +22,18 @@
 
 | 版本 | 发布日期 | 核心技术里程碑与重大特性 |
 | :--- | :--- | :--- |
+| **v0.3.3** | 2026-12-21 | **`skill` 动态发现、工具预算守卫与 Agent Plugins 1.1.0**：`--tools super` 保持 8 入口，新增 `discover`/`invoke` 按需搜索并调用全部 52 个原子工具；三档封顶 `8 / 18 / 60` 与 schema 字符预算守卫；新增根目录 `plugin.json`/`mcp.json` 与 `scripts/validate-a7s-manifests.mjs`。GitHub Releases、npm 与 Official MCP Registry 同步发布。 |
+| **v0.3.2** | 2026-12-17 | **修复旧版监督条复现**：普通 `InputOnly` 挂载只启用热键/抢占钩子与穿透极光 HUD，旧版顶部控制条保持休眠不闪烁，仅显式 `--supervise`/录制/`Ctrl+Alt+O` 时弹出。（2026-12-20 补发 npm 与 MCP Registry，现已被 `v0.3.3` 覆盖。） |
+| **v0.3.1** | 2026-12-17 | **GitHub Releases 后台自动更新**：`serve` / `console` 常驻定期校验 `SHA256SUMS.txt` 并热替换；修复 `publish-npm.yml` “假成功”逻辑，改为仅手动触发且缺 `NPM_TOKEN` 必报错。 |
+| **v0.3.0** | 2026-12-16 | **全链路效率与架构大升级（UPG-01..UPG-12，PR #87）**：事件驱动低级钩子泵、O(1) 三级 UIA 解析与窗口见证、异步 160ms 飞线光标、常驻 WGC 热池、15ms 早退探测、五段式耗时遥测与 `cua-hub bench`、零模型直通宏、统一 System 1 快脑及穿透防截屏批注覆盖层。 |
+| **v0.2.7** | 2026-12-15 | **零依赖 `gemini-web-mcp` 集成与依赖升级（PR #85）**：新增纯 Node 22+ 通用 Gemini Web MCP（含 Windows-WSL2 文件 IPC 中继与六矩阵 CI）；加固 `ai-code-review.yml` 并批量升级核心依赖。 |
+| **v0.2.6** | 2026-12-08 | **极光 HUD、托盘单实例开关与 `if_dialog`**：四边 `4px` 穿透极光边线与原创第 2 虚拟指针；Windows 托盘全局单实例互斥与跨进程 400ms 热同步；新增条件弹窗安全键盘原语 `if_dialog` 及通用应用发现扩展（PR #81）。 |
+| **v0.2.5** | 2026-12-06 | **生态规范与实战范式包**：打磨 `SKILL.md` / `README.md` 四大端到端实战剧本，对齐 `8 Super / 18 Core / 60 All` 工具全景表，并新增 `docs/ECOSYSTEM_SUBMISSIONS.md`。 |
+| **v0.2.4** | 2026-12-06 | **人类演示录制微技能与零 Token 自愈**：新增 `cua_io::recorder` / `demo_recorder`（`Ctrl+Alt+R` → 参数化 `run_flow` 微技能，密码框自动转 `secret_env`）与 `run_flow` 三级零 Token 本地自愈；加固 `publish-npm.yml` 传播轮询与重试。 |
+| **v0.2.3** | 2026-12-06 | **8 工具 Super MCP 与声明式 `run_flow`**：推出 `--tools super`（< 1.8k Tokens）及 `snapshot_spill` 大树落盘，新增 1–30 步混合工作流引擎 `run_flow`，强化剪贴板重试、UIA 防卡死与 DSH 插件（14 工具）。 |
+| **v0.2.2** | 2026-12-03 | **人机控制权开关与教学光标**：新增平滑弧线光标、捕获隐形 AI 状态光环、`manual_hold` / `Ctrl+Alt+M` 防抢锁与核心工具 `pointer_control`（MCP 52 工具 / Core 18 工具）。 |
+| **v0.2.1** | 2026-12-01 | **极速热路径、System 1/2 与一键自更新**：零像素显示指标、截屏 3→1 去重、UIA 线程复用、批量 `SendInput`、浏览器 `ref_id` 与多动作预测、批量表单/8-URL 并发提取、轨迹微技能编译、标准 `SKILL.md` 与 `cua-hub update`。 |
+| **v0.2.0** | 2026-11-30 | **安全基座、HITL 与 4 模式 CDP 内核**：`HostGuard` / `FORBIDDEN_APPS` / `SecretVault` / Nonce 反注入隔离，`paused_human` + `resume_task`，CDP 4 模式（`ephemeral`/`persistent`/`cdp_attach`/`steel_api`）及模块化 MCP 与原子 CLI。 |
 | **v0.1.8** | 2026-11-04 | **桌面监督模式与人机安全闭环**：<br>· 新增交互式监督控制条（`--supervise`）：开=控制条+接管钩子全开，关=纯后台；支持 ⏻（纯后台）、✕（优雅结束）、拖拽与坐标跨进程持久化恢复。<br>· 截屏隐形保留（`WDA_EXCLUDEFROMCAPTURE`），agent 执行输入瞬间动态临时穿透，避免误触控制条。<br>· 人工接管（Takeover）：低级输入钩子识别物理输入，触动即暂停；2.5s 空闲自续，带 `Ctrl+Alt+H/X/O` 全局热键。<br>· 崩溃键鼠无条件释放（D1）：任务起点自动清扫按键泄漏（`release_stuck`），`InputGuard` RAII 防死锁。<br>· `find_control` 与 `control_state` 接入动态遍历限额（`max_nodes`/`max_depth`）与未达截断诊断。 |
 | **v0.1.7** | 2026-11-02 | **读动编号归一与视觉解析收官**：<br>· 新增 `cua-engine-perception` 感知引擎：SoM 标注、包含感知 IoU 几何去重、双后端 OCR 支持。<br>· 读动编号彻底归一：感知注册表编号与 `window_state` `element_index` 严格同源对齐。<br>· 浏览器引擎模型错误有界重试与 `Failed` 终态审计保全。<br>· `window_state` 装死窗口降级保留 `unreadable` 审计账本（#54）。 |
 | **v0.1.6** | 2026-10-25 | **精准身份寻址与动作回读裁决**：<br>· `target` 严格身份寻址（支持正则与 AutomationId，歧义强制阻断）。<br>· 动作效果回读裁决机制（`changed` / `unchanged` / `unverifiable`）。<br>· 物理按键保持泄漏双重防御（意图登记 + OS 状态扫描对账）。<br>· 浏览器 CDP 增强：内联滚动自动化、同源 iframe 深度穿透与光标移动指示。 |
