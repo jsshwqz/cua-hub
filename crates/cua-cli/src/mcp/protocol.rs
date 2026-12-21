@@ -271,7 +271,7 @@ pub async fn handle_request_with_profile(request: Value, profile: ToolProfile) -
 
     Some(match method {
         "initialize" => {
-            let mut instructions = "Tools to see and control this desktop. Prefer accessibility_tree + invoke_control for precise work; use run_task for natural-language goals. Read a window with window_state, then act on the element_index values it returned. Several deterministic actions can be sent at once with then:[{\"do\":\"<tool>\"}]: the chain stops at the first failure and returns one trace plus one fresh observation instead of a round trip per action.".to_string();
+            let mut instructions = "Tools to see and control this desktop. Prefer accessibility_tree + invoke_control for precise work; use run_task for natural-language goals. Read a window with window_state, then act on the element_index values it returned. Several deterministic actions can be sent at once with then:[{\"do\":\"<tool>\"}]: the chain stops at the first failure and returns one trace plus one fresh observation instead of a round trip per action. Check or install updates anytime via skill(action=\"update\") (dry_run:true to check only).".to_string();
             if let Some(notice) = crate::updater::current_update_notice() {
                 instructions.push_str("\n[cua-hub update] ");
                 instructions.push_str(&notice.message);

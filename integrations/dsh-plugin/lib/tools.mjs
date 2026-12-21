@@ -472,7 +472,7 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
     {
       name: "cua_hub_skill",
       description:
-        "Manage, record from human desktop demos, and replay zero-LLM parameterized micro-skills (list, inspect, compile, run, delete, record_start, record_stop, record_status) stored under data/skills/.",
+        "Manage/record/replay zero-LLM micro-skills, run zero-token retro/prune, or check/install cua-hub updates (list, inspect, compile, run, delete, record_start, record_stop, record_status, retro, prune, update).",
       parameters: {
         action: {
           type: "string",
@@ -486,8 +486,11 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
             "record_start",
             "record_stop",
             "record_status",
+            "retro",
+            "prune",
+            "update",
           ],
-          description: "Skill or demo-recorder operation.",
+          description: "Skill, recorder, retro/prune, or self-update operation.",
         },
         name: {
           type: "string",
@@ -517,7 +520,8 @@ export function buildToolSpecs(bridge, { timeoutMs = 60000 } = {}) {
         },
         dry_run: {
           type: "boolean",
-          description: "Preview steps without executing when action=run.",
+          description:
+            "Preview steps without executing when action=run, or check only without installing when action=update.",
         },
       },
       output: OUTPUT_SCHEMA,

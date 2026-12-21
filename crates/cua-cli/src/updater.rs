@@ -696,11 +696,29 @@ async fn install_release_by_tag(
     })
 }
 
-pub async fn run_update(
+/// Structured outcome returned by [`run_update_structured`] for both CLI and MCP callers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    /// `"up_to_date"`, `"update_available"`, `"updated_pending_restart"`.
+    pub status: String,
+    pub binary: String,
+    pub current_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub restart_required: bool,
+    pub sha256_verified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synced_skills: Vec<String>,
+    pub message: String,
+}
+
+/// Perform a manual check (`check_only = true`) or check + SHA-256-verified hot-swap
+/// (`check_only = false`) without writing to stdout (safe for stdio MCP tool handlers).
+pub async fn run_update_structured(
     check_only: bool,
     target_version: Option<String>,
     install_skill: bool,
-) -> Result<()> {
+) -> Result<UpdateOutcome> {
     let tag = match target_version.as_deref() {
         Some(v) => normalize_tag(v),
         None => discover_latest_tag().await?,
@@ -709,56 +727,220 @@ pub async fn run_update(
     let newer = is_newer_version(current, &tag);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cua-hub"));
     let exe_key = canonical_exe_key(&exe);
-
-    println!("binary:  {exe_key}");
-    println!("current: v{current}");
-    println!("latest:  {tag}");
-
     let state_path = update_state_path(&auto_update_dir());
     let now = now_unix_secs();
 
+    let prev = load_state_file(&state_path);
+    let already_installed_pending_restart = newer
+        && prev
+            .executables
+            .get(&exe_key)
+            .and_then(|e| e.installed_tag.as_deref())
+            == Some(tag.as_str());
+
     if check_only {
-        let mut file = load_state_file(&state_path);
+        let mut file = prev;
         file.cached_latest_tag = Some(tag.clone());
         file.cached_latest_at = now;
-        let entry = file.executables.entry(exe_key).or_default();
+        let entry = file.executables.entry(exe_key.clone()).or_default();
         entry.current_version = current.to_string();
         entry.latest_tag = Some(tag.clone());
         entry.last_checked_at = now;
         entry.last_ok = true;
         entry.last_error = None;
+        let notice = build_notice_from_entry(current, &exe_key, entry);
         save_state_file(&state_path, &file);
-        if newer {
-            println!("update available: run `cua-hub update` to upgrade");
+        publish_live_notice(notice);
+
+        let (status, restart_required, message) = if already_installed_pending_restart {
+            (
+                "updated_pending_restart",
+                true,
+                format!(
+                    "cua-hub {tag} is already downloaded and installed at {exe_key} (running v{current}). Restart this Agent/MCP server to activate {tag}."
+                ),
+            )
+        } else if newer {
+            (
+                "update_available",
+                false,
+                format!(
+                    "Newer cua-hub {tag} is available (running v{current} at {exe_key}). Call `skill(action=\"update\")` or run `cua-hub update` to install it."
+                ),
+            )
         } else {
-            println!("up to date");
-        }
-        return Ok(());
+            (
+                "up_to_date",
+                false,
+                format!("cua-hub is up to date at v{current} (latest {tag})."),
+            )
+        };
+        return Ok(UpdateOutcome {
+            status: status.into(),
+            binary: exe_key,
+            current_version: format!("v{current}"),
+            latest_tag: tag,
+            update_available: newer,
+            restart_required,
+            sha256_verified: already_installed_pending_restart,
+            synced_skills: Vec::new(),
+            message,
+        });
     }
 
     if !newer && target_version.is_none() {
         let synced =
             sync_installed_skills(SKILL_MD_EMBEDDED.as_bytes(), &home_dir(), install_skill)?;
-        println!("already up to date (synced {} skill file(s))", synced.len());
-        return Ok(());
+        let mut file = prev;
+        file.cached_latest_tag = Some(tag.clone());
+        file.cached_latest_at = now;
+        let entry = file.executables.entry(exe_key.clone()).or_default();
+        entry.current_version = current.to_string();
+        entry.latest_tag = Some(tag.clone());
+        entry.installed_tag = None;
+        entry.last_checked_at = now;
+        entry.last_ok = true;
+        entry.last_error = None;
+        save_state_file(&state_path, &file);
+        publish_live_notice(None);
+
+        let synced_str: Vec<String> = synced.iter().map(|p| p.display().to_string()).collect();
+        return Ok(UpdateOutcome {
+            status: "up_to_date".into(),
+            binary: exe_key,
+            current_version: format!("v{current}"),
+            latest_tag: tag,
+            update_available: false,
+            restart_required: false,
+            sha256_verified: false,
+            message: format!(
+                "cua-hub is already up to date at v{current} (synced {} skill file(s)).",
+                synced_str.len()
+            ),
+            synced_skills: synced_str,
+        });
     }
 
-    let installed = install_release_by_tag(&tag, install_skill, true).await?;
+    if already_installed_pending_restart {
+        let synced =
+            sync_installed_skills(SKILL_MD_EMBEDDED.as_bytes(), &home_dir(), install_skill)?;
+        let synced_str: Vec<String> = synced.iter().map(|p| p.display().to_string()).collect();
+        let notice = prev
+            .executables
+            .get(&exe_key)
+            .and_then(|entry| build_notice_from_entry(current, &exe_key, entry));
+        publish_live_notice(notice);
+        return Ok(UpdateOutcome {
+            status: "updated_pending_restart".into(),
+            binary: exe_key.clone(),
+            current_version: format!("v{current}"),
+            latest_tag: tag.clone(),
+            update_available: true,
+            restart_required: true,
+            sha256_verified: true,
+            synced_skills: synced_str,
+            message: format!(
+                "cua-hub {tag} is already downloaded, SHA-256 verified, and installed at {exe_key}. Restart this Agent/MCP server to activate {tag}."
+            ),
+        });
+    }
+
+    let Some(_lock) = AutoUpdateLock::try_acquire(&auto_update_dir(), &exe_key) else {
+        bail!("another update is already in progress for {exe_key}; retry shortly");
+    };
+
+    let installed = match install_release_by_tag(&tag, install_skill, false).await {
+        Ok(res) => res,
+        Err(error) => {
+            let mut file = load_state_file(&state_path);
+            file.cached_latest_tag = Some(tag.clone());
+            file.cached_latest_at = now;
+            let entry = file.executables.entry(exe_key.clone()).or_default();
+            entry.current_version = current.to_string();
+            entry.latest_tag = Some(tag.clone());
+            entry.last_checked_at = now;
+            entry.last_ok = false;
+            entry.last_error = Some(error.to_string());
+            let notice = build_notice_from_entry(current, &exe_key, entry);
+            save_state_file(&state_path, &file);
+            publish_live_notice(notice);
+            return Err(error);
+        }
+    };
+
     let mut file = load_state_file(&state_path);
     file.cached_latest_tag = Some(tag.clone());
     file.cached_latest_at = now;
-    let entry = file.executables.entry(exe_key).or_default();
+    let entry = file.executables.entry(exe_key.clone()).or_default();
     entry.current_version = current.to_string();
     entry.latest_tag = Some(tag.clone());
-    entry.installed_tag = Some(tag);
+    entry.installed_tag = Some(tag.clone());
     entry.last_checked_at = now;
     entry.last_ok = true;
     entry.last_error = None;
+    let notice = build_notice_from_entry(current, &exe_key, entry);
     save_state_file(&state_path, &file);
+    publish_live_notice(notice);
 
-    println!("updated binary: {}", installed.executable.display());
-    for path in &installed.synced_skills {
-        println!("synced skill:   {}", path.display());
+    let synced_str: Vec<String> = installed
+        .synced_skills
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Ok(UpdateOutcome {
+        status: "updated_pending_restart".into(),
+        binary: installed.executable.display().to_string(),
+        current_version: format!("v{current}"),
+        latest_tag: tag.clone(),
+        update_available: true,
+        restart_required: true,
+        sha256_verified: true,
+        message: format!(
+            "Updated cua-hub from v{current} to {tag} (SHA-256 verified) at {}. Synced {} skill file(s). Restart this Agent/MCP server to activate {tag}.",
+            installed.executable.display(),
+            synced_str.len()
+        ),
+        synced_skills: synced_str,
+    })
+}
+
+pub async fn run_update(
+    check_only: bool,
+    target_version: Option<String>,
+    install_skill: bool,
+) -> Result<()> {
+    let outcome = run_update_structured(check_only, target_version, install_skill).await?;
+    println!("binary:  {}", outcome.binary);
+    println!("current: {}", outcome.current_version);
+    println!("latest:  {}", outcome.latest_tag);
+    match outcome.status.as_str() {
+        "up_to_date" => {
+            if check_only {
+                println!("up to date");
+            } else {
+                println!(
+                    "already up to date (synced {} skill file(s))",
+                    outcome.synced_skills.len()
+                );
+            }
+        }
+        "update_available" => {
+            println!("update available: run `cua-hub update` to upgrade");
+        }
+        "updated_pending_restart" => {
+            if outcome.sha256_verified {
+                println!("sha256 verified OK");
+            }
+            println!("updated binary: {}", outcome.binary);
+            for path in &outcome.synced_skills {
+                println!("synced skill:   {path}");
+            }
+            println!(
+                "restart any running MCP server/Agent to activate {}",
+                outcome.latest_tag
+            );
+        }
+        _ => println!("{}", outcome.message),
     }
     Ok(())
 }
