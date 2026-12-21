@@ -27,12 +27,91 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "x-csrf-token",
 ];
 
-/// Validate a URL before navigating or opening a browser tab.
+/// Optional domain allowlist and HTTPS-only policy for browser navigation.
+///
+/// Configured via environment variables:
+/// - `CUA_HUB_BROWSER_ALLOW_DOMAINS`: comma-separated exact hosts (`example.com`) or
+///   subdomain wildcards (`*.example.com`). Parsed strictly via `reqwest::Url::host_str()`
+///   (never raw string prefix matching) and re-checked after redirects.
+/// - `CUA_HUB_BROWSER_ENFORCE_HTTPS`: when `1`/`true`/`yes`, rejects plain `http://`
+///   and other non-HTTPS schemes (except `about:blank`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserUrlPolicy {
+    pub allow_domains: Vec<String>,
+    pub enforce_https: bool,
+}
+
+impl BrowserUrlPolicy {
+    pub fn from_env() -> Self {
+        let allow_domains = std::env::var("CUA_HUB_BROWSER_ALLOW_DOMAINS")
+            .ok()
+            .map(|raw| Self::parse_domains(&raw))
+            .unwrap_or_default();
+        let enforce_https = matches!(
+            std::env::var("CUA_HUB_BROWSER_ENFORCE_HTTPS")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
+        Self {
+            allow_domains,
+            enforce_https,
+        }
+    }
+
+    pub fn parse_domains(raw: &str) -> Vec<String> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enforce_https || !self.allow_domains.is_empty()
+    }
+
+    pub fn host_allowed(&self, host: &str) -> bool {
+        if self.allow_domains.is_empty() {
+            return true;
+        }
+        let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            return false;
+        }
+        self.allow_domains.iter().any(|rule| {
+            if let Some(suffix) = rule.strip_prefix("*.") {
+                !suffix.is_empty()
+                    && (clean == suffix
+                        || (clean.len() > suffix.len()
+                            && clean.ends_with(suffix)
+                            && clean.as_bytes()[clean.len() - suffix.len() - 1] == b'.'))
+            } else {
+                clean == *rule
+            }
+        })
+    }
+}
+
+/// Validate a URL before navigating or opening a browser tab using the active
+/// environment [`BrowserUrlPolicy`].
 ///
 /// By default only `http://`, `https://`, and `about:blank` are allowed.
 /// `file://`, `chrome://`, and `data:` require `allow_unsafe_schemes = true`;
 /// `javascript:` is always rejected.
 pub fn validate_browser_url(url: &str, allow_unsafe_schemes: bool) -> Result<()> {
+    validate_browser_url_with_policy(url, allow_unsafe_schemes, &BrowserUrlPolicy::from_env())
+}
+
+/// Validate a URL against scheme rules and an explicit [`BrowserUrlPolicy`].
+pub fn validate_browser_url_with_policy(
+    url: &str,
+    allow_unsafe_schemes: bool,
+    policy: &BrowserUrlPolicy,
+) -> Result<()> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         bail!("URL must not be empty");
@@ -49,9 +128,19 @@ pub fn validate_browser_url(url: &str, allow_unsafe_schemes: bool) -> Result<()>
             if !rest.starts_with("//") {
                 bail!("malformed {scheme} URL (missing '//'): {trimmed}");
             }
-            let authority = rest[2..].split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() {
-                bail!("{scheme} URL is missing host: {trimmed}");
+            let parsed = reqwest::Url::parse(trimmed)
+                .map_err(|e| anyhow!("malformed {scheme} URL `{trimmed}`: {e}"))?;
+            let host = parsed
+                .host_str()
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| anyhow!("{scheme} URL is missing host: {trimmed}"))?;
+            if policy.enforce_https && parsed.scheme() != "https" {
+                bail!(
+                    "blocked non-HTTPS URL `{trimmed}`: CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled"
+                );
+            }
+            if !policy.host_allowed(host) {
+                bail!("blocked URL host `{host}`: not in CUA_HUB_BROWSER_ALLOW_DOMAINS allowlist");
             }
             Ok(())
         }
@@ -59,6 +148,9 @@ pub fn validate_browser_url(url: &str, allow_unsafe_schemes: bool) -> Result<()>
             bail!("refusing unsafe `javascript:` URL navigation; use eval only when explicitly permitted")
         }
         "file" | "chrome" | "data" => {
+            if policy.enforce_https {
+                bail!("blocked `{scheme}:` URL while CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled");
+            }
             if allow_unsafe_schemes {
                 Ok(())
             } else {
@@ -68,6 +160,9 @@ pub fn validate_browser_url(url: &str, allow_unsafe_schemes: bool) -> Result<()>
             }
         }
         other => {
+            if policy.enforce_https {
+                bail!("blocked `{other}:` URL while CUA_HUB_BROWSER_ENFORCE_HTTPS is enabled");
+            }
             if allow_unsafe_schemes && !other.is_empty() {
                 Ok(())
             } else {
@@ -281,7 +376,7 @@ pub fn format_ax_candidates(
         let Some((text, bid)) = pending.take() else {
             return true;
         };
-        let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let compact = cua_core::security::sanitize_untrusted_line(&text);
         if compact.is_empty() {
             return true;
         }
@@ -313,16 +408,13 @@ pub fn format_ax_candidates(
         if role.is_empty() || matches!(role, "generic" | "none" | "InlineTextBox" | "LineBreak") {
             continue;
         }
-        let name = node["name"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let name = cua_core::security::sanitize_untrusted_line(
+            node["name"]["value"].as_str().unwrap_or_default(),
+        );
         let value = node["value"]["value"]
             .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(cua_core::security::sanitize_untrusted_line)
+            .filter(|s| !s.is_empty());
         let bid = node["backendDOMNodeId"].as_i64();
 
         if role == "StaticText" {
@@ -735,6 +827,34 @@ mod tests {
         assert!(validate_browser_url("data:text/plain,ok", true).is_ok());
         assert!(validate_browser_url("chrome://version", true).is_ok());
         assert!(validate_browser_url("javascript:alert(1)", true).is_err());
+    }
+
+    #[test]
+    fn browser_url_policy_enforces_domains_https_and_rejects_userinfo_bypass() {
+        let policy = BrowserUrlPolicy {
+            allow_domains: BrowserUrlPolicy::parse_domains("example.com, *.corp.internal"),
+            enforce_https: true,
+        };
+        assert!(validate_browser_url_with_policy("https://example.com/a", false, &policy).is_ok());
+        assert!(
+            validate_browser_url_with_policy("https://app.corp.internal/x", false, &policy).is_ok()
+        );
+        assert!(validate_browser_url_with_policy("https://corp.internal/", false, &policy).is_ok());
+        assert!(validate_browser_url_with_policy("about:blank", false, &policy).is_ok());
+
+        // Plain HTTP blocked when enforce_https = true.
+        assert!(validate_browser_url_with_policy("http://example.com/a", false, &policy).is_err());
+        // Subdomain suffix spoofing & userinfo host spoofing blocked via reqwest::Url host parsing.
+        assert!(
+            validate_browser_url_with_policy("https://evil-corp.internal/", false, &policy)
+                .is_err()
+        );
+        assert!(
+            validate_browser_url_with_policy("https://example.com@evil.org/", false, &policy)
+                .is_err()
+        );
+        assert!(validate_browser_url_with_policy("https://evil.org/", false, &policy).is_err());
+        assert!(validate_browser_url_with_policy("file:///etc/hosts", true, &policy).is_err());
     }
 
     #[test]

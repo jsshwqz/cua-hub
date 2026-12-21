@@ -1336,6 +1336,17 @@ impl BrowserSession {
                 .unwrap_or_else(|_| json!("loading"));
             if ready == "complete" {
                 self.wait_dom_settled(120).await;
+                if let Ok((landed_url, _)) = self.page_location().await {
+                    if !landed_url.is_empty() {
+                        if let Err(e) = validate_browser_url(&landed_url, self.allow_unsafe_schemes)
+                        {
+                            let _ = self
+                                .send("Page.navigate", json!({ "url": "about:blank" }))
+                                .await;
+                            bail!("blocked redirect target `{landed_url}`: {e}");
+                        }
+                    }
+                }
                 return Ok(());
             }
             let wait_ms = if polls < 5 {
@@ -1398,8 +1409,10 @@ impl BrowserSession {
             .eval("({ url: location.href, title: document.title })")
             .await?;
         Ok((
-            value["url"].as_str().unwrap_or_default().to_string(),
-            value["title"].as_str().unwrap_or_default().to_string(),
+            cua_core::security::sanitize_untrusted_line(value["url"].as_str().unwrap_or_default()),
+            cua_core::security::sanitize_untrusted_line(
+                value["title"].as_str().unwrap_or_default(),
+            ),
         ))
     }
 
@@ -1413,8 +1426,12 @@ impl BrowserSession {
             .await?;
         let ax = self.ax_summary().await.unwrap_or_default();
         Ok(PageSummary {
-            url: value["url"].as_str().unwrap_or_default().to_string(),
-            title: value["title"].as_str().unwrap_or_default().to_string(),
+            url: cua_core::security::sanitize_untrusted_line(
+                value["url"].as_str().unwrap_or_default(),
+            ),
+            title: cua_core::security::sanitize_untrusted_line(
+                value["title"].as_str().unwrap_or_default(),
+            ),
             text: value["text"].as_str().unwrap_or_default().to_string(),
             ax,
         })

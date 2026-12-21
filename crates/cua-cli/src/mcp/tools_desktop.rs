@@ -322,8 +322,8 @@ pub(super) fn window_brief(w: &cua_io::WindowInfo) -> Value {
     json!({
         "id": w.id,
         "pid": w.pid,
-        "app": w.app,
-        "title": w.title,
+        "app": cua_core::security::sanitize_untrusted_line(&w.app),
+        "title": cua_core::security::sanitize_untrusted_line(&w.title),
         "x": w.x,
         "y": w.y,
         "width": w.width,
@@ -331,6 +331,21 @@ pub(super) fn window_brief(w: &cua_io::WindowInfo) -> Value {
         "minimized": w.minimized,
         "focused": w.focused,
     })
+}
+
+pub(super) fn enforce_window_action_policy(
+    w: &cua_io::WindowInfo,
+    kind: cua_core::security::AppActionKind,
+) -> Result<(), Value> {
+    if let Err(e) = cua_core::security::HostGuard::verify_target(w.pid, &w.app, &w.title) {
+        return Err(tool_err(e));
+    }
+    if let Err(e) = cua_core::security::AppApprovalStore::open_default()
+        .enforce_app_action(&w.app, &w.title, kind)
+    {
+        return Err(tool_err(e));
+    }
+    Ok(())
 }
 
 pub(super) fn window_arg_id(value: &Value) -> Option<u32> {
@@ -1137,14 +1152,15 @@ pub(super) fn resolve_indexed_node(
         };
         let focus_window = (node_window == obs.window_id).then_some(obs.window_id);
         let background_preferred = args["background_preferred"].as_bool().unwrap_or(false);
+        let action_kind = if matches!(tool, "set_value" | "type_text" | "window_input") {
+            cua_core::security::AppActionKind::Type
+        } else {
+            cua_core::security::AppActionKind::Click
+        };
         if let Some(win_id) = focus_window {
             if let Ok(wins) = cua_io::list_windows(None, false) {
                 if let Some(w) = wins.iter().find(|w| w.id == win_id) {
-                    if let Err(e) =
-                        cua_core::security::HostGuard::verify_target(w.pid, &w.app, &w.title)
-                    {
-                        return Err(tool_err(e));
-                    }
+                    enforce_window_action_policy(w, action_kind)?;
                 }
             }
             if background_preferred {
@@ -1822,6 +1838,11 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 Ok(window) => window,
                 Err(e) => return e,
             };
+            if let Err(e) =
+                enforce_window_action_policy(&window, cua_core::security::AppActionKind::Type)
+            {
+                return e;
+            }
             let text = match required_str(args, "text") {
                 Ok(v) => v,
                 Err(e) => return e,
@@ -2252,8 +2273,21 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 Ok(target) => target,
                 Err(e) => return e,
             };
-            let win_id = args.get("window").filter(|v| !v.is_null()).and_then(|v| {
-                window_arg_id(v).or_else(|| resolve_window_arg(v).ok().map(|w| w.id))
+            let resolved_win = args
+                .get("window")
+                .filter(|v| !v.is_null())
+                .and_then(|v| resolve_window_arg(v).ok());
+            if let Some(ref w) = resolved_win {
+                if let Err(e) =
+                    enforce_window_action_policy(w, cua_core::security::AppActionKind::Click)
+                {
+                    return e;
+                }
+            }
+            let win_id = resolved_win.as_ref().map(|w| w.id).or_else(|| {
+                args.get("window")
+                    .filter(|v| !v.is_null())
+                    .and_then(window_arg_id)
             });
             // Prefer the accessibility action: no pointer movement and immune to
             // overlapping windows.
