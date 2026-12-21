@@ -149,11 +149,11 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Micro-skills, demo recorder, and dynamic tool discovery: `discover` searches all 60 tools by keyword, `invoke` calls one by name; plus `list`/`inspect`/`compile`/`run`/`delete`/`record_*`.",
+            "description": "Micro-skills, demo recorder, tool discovery (`discover`/`invoke`), plus `list`/`inspect`/`compile`/`run`/`delete`/`record_*`/`retro`/`prune`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["discover", "invoke", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status"] },
+                    "action": { "type": "string", "enum": ["discover", "invoke", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status", "retro", "prune"] },
                     "query": { "type": "string" },
                     "tool": { "type": "string" },
                     "args": { "type": "object" },
@@ -166,6 +166,8 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "vars": { "type": "object", "additionalProperties": { "type": "string" } },
                     "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                     "session_id": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "max_age_days": { "type": "integer" },
                     "dry_run": { "type": "boolean", "default": false },
                     "yes": { "type": "boolean", "default": false },
                     "allow_high": { "type": "boolean", "default": false }
@@ -650,10 +652,55 @@ async fn handle_skill(args: &Value) -> Value {
                 Err(e) => tool_err(e),
             }
         }
+        "retro" => {
+            let limit = args["limit"].as_u64().unwrap_or(30).clamp(1, 500) as usize;
+            match with_admin_state_db(|db| db.retro_report(limit).map_err(|e| e.to_string())) {
+                Ok(report) => tool_ok(json!({
+                    "ok": true,
+                    "action": "retro",
+                    "llm_tokens": 0,
+                    "report": report,
+                })),
+                Err(e) => tool_err(e),
+            }
+        }
+        "prune" => {
+            let max_age_days = args["max_age_days"].as_u64().unwrap_or(30).clamp(1, 3650) as u32;
+            let max_cache = args["max_cache_entries"].as_u64().unwrap_or(2000) as usize;
+            let max_runs = args["max_runs"].as_u64().unwrap_or(500) as usize;
+            match with_admin_state_db(|db| {
+                db.prune_stale(max_age_days, max_cache, max_runs)
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(pruned) => tool_ok(json!({
+                    "ok": true,
+                    "action": "prune",
+                    "max_age_days": max_age_days,
+                    "max_cache_entries": max_cache,
+                    "max_runs": max_runs,
+                    "pruned": pruned,
+                })),
+                Err(e) => tool_err(e),
+            }
+        }
         other => tool_err(format!(
-            "unknown skill action `{other}` (expected list, inspect, compile, run, delete, record_start, record_stop, or record_status)"
+            "unknown skill action `{other}` (expected discover, invoke, list, inspect, compile, run, delete, record_start, record_stop, record_status, retro, or prune)"
         )),
     }
+}
+
+fn with_admin_state_db<T>(
+    f: impl FnOnce(&cua_core::state::StateDb) -> Result<T, String>,
+) -> Result<T, String> {
+    let path = cua_core::state::default_db_path();
+    if let Some(global) = cua_core::state::global_db() {
+        if global.path() == path {
+            return f(global).map_err(|e| format!("state db query failed: {e}"));
+        }
+    }
+    let db = cua_core::state::open_at(&path)
+        .map_err(|e| format!("state db unavailable at {}: {e}", path.display()))?;
+    f(&db).map_err(|e| format!("state db query failed: {e}"))
 }
 
 async fn handle_human(args: &Value) -> Value {
@@ -887,5 +934,54 @@ mod tests {
             std::env::remove_var("CUA_HUB_SKILLS_DIR");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_skill_retro_and_prune_zero_tokens() {
+        let _global_guard = super::super::chain::TEST_GLOBAL_LOCK.lock().await;
+        let db_path =
+            std::env::temp_dir().join(format!("cua_super_retro_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+        std::env::set_var("CUA_HUB_DB_PATH", &db_path);
+
+        let db = cua_core::state::open_at(&db_path).expect("open temp db");
+        let now = chrono::Utc::now().to_rfc3339();
+        for i in 1..=2 {
+            db.upsert_run(&cua_core::state::RunRow {
+                run_id: format!("r{i}"),
+                goal: "export daily csv".into(),
+                status: "done".into(),
+                entry_point: "mcp".into(),
+                engine: "flow".into(),
+                pause_reason: None,
+                token_usage: 0,
+                started_at: now.clone(),
+                ended_at: Some(now.clone()),
+                final_verdict: Some("done".into()),
+                summary: None,
+                step_count: 1,
+            })
+            .unwrap();
+        }
+        drop(db);
+
+        let retro = handle_skill(&json!({ "action": "retro", "limit": 10 })).await;
+        assert_eq!(retro["isError"], false);
+        let retro_txt = retro["content"][0]["text"].as_str().unwrap();
+        assert!(retro_txt.contains("\"llm_tokens\":0"), "{retro_txt}");
+        assert!(retro_txt.contains("export daily csv"), "{retro_txt}");
+
+        let pruned = handle_skill(&json!({
+            "action": "prune",
+            "max_age_days": 30,
+            "max_runs": 1
+        }))
+        .await;
+        assert_eq!(pruned["isError"], false);
+        let pruned_txt = pruned["content"][0]["text"].as_str().unwrap();
+        assert!(pruned_txt.contains("\"runs_deleted\":1"), "{pruned_txt}");
+
+        std::env::remove_var("CUA_HUB_DB_PATH");
+        let _ = std::fs::remove_file(&db_path);
     }
 }
