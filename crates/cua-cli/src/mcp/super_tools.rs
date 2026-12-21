@@ -46,7 +46,7 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "run_flow",
-            "description": "Run 1-30 deterministic desktop/browser steps in ONE call (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `if_dialog`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `pause_for_human`).",
+            "description": "Run 1-30 deterministic desktop/browser steps in ONE call (`focus`, `click`, `invoke`, `type`, `set_value`, `fill_form`, `key`, `if_dialog`, `secondary`, `navigate`, `wait_for`, `assert`, `extract`, `clipboard_set`, `clipboard_get`, `sub_goal`, `pause_for_human`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -55,6 +55,7 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "observation_id": { "type": "string" },
                     "background_preferred": { "type": "boolean", "default": true },
                     "self_heal": { "type": "boolean", "default": true },
+                    "auto_dialogs": { "oneOf": [{ "type": "boolean" }, { "type": "array" }] },
                     "settle_ms": { "type": "integer", "default": 60 },
                     "observe_after": { "type": "boolean", "default": false },
                     "steps": {
@@ -65,6 +66,7 @@ pub fn super_tool_defs() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "op": { "type": "string" },
+                                "goal": { "type": "string" },
                                 "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                                 "observation_id": { "type": "string" },
                                 "element_index": { "type": "integer" },

@@ -91,6 +91,7 @@ pub struct PausedFlow {
     pub session_id: Option<String>,
     pub background_preferred: bool,
     pub settle_ms: u64,
+    pub auto_dialogs: Option<Value>,
     pub steps: Vec<Value>,
     pub next_index: usize,
     pub reason: String,
@@ -328,6 +329,9 @@ pub async fn resume_flow(args: &Value) -> Value {
     {
         resume_args["session_id"] = json!(sid);
     }
+    if let Some(ad) = args.get("auto_dialogs").cloned().or(paused.auto_dialogs) {
+        resume_args["auto_dialogs"] = ad;
+    }
     let _ = prev_reason;
     run_flow_with_extracted(&resume_args, paused.extracted).await
 }
@@ -525,6 +529,11 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
         .unwrap_or(DEFAULT_FLOW_SETTLE_MS)
         .min(MAX_FLOW_SETTLE_MS);
     let observe_after = args["observe_after"].as_bool().unwrap_or(false);
+    let raw_auto_dialogs = args.get("auto_dialogs").cloned();
+    let (use_dialog_store, inline_dialog_rules) = match parse_auto_dialogs_config(args) {
+        Ok(cfg) => cfg,
+        Err(e) => return tool_err(e),
+    };
 
     // Pre-validate every step's `op` / `do` so a typo in step 10 never executes steps 0..9.
     for (i, step) in steps_arr.iter().enumerate() {
@@ -533,7 +542,7 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
         };
         if !is_supported_op(&op) {
             return tool_err(format!(
-                "step {i} has unsupported op `{op}`; supported: focus, click, invoke, type, set_value, fill_form, key, if_dialog, scroll, secondary, navigate, wait_for, assert, extract, clipboard_set, clipboard_get, pause_for_human"
+                "step {i} has unsupported op `{op}`; supported: focus, click, invoke, type, set_value, fill_form, key, if_dialog, scroll, secondary, navigate, wait_for, assert, extract, clipboard_set, clipboard_get, sub_goal, pause_for_human"
             ));
         }
         if let Some(sel) = step["selector"].as_str() {
@@ -582,6 +591,7 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
                 session_id: active_session.clone(),
                 background_preferred,
                 settle_ms,
+                auto_dialogs: raw_auto_dialogs.clone(),
                 steps: steps_arr.clone(),
                 next_index: idx,
                 reason: reason.to_string(),
@@ -650,6 +660,7 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
                 session_id: step_sid.clone(),
                 background_preferred,
                 settle_ms,
+                auto_dialogs: raw_auto_dialogs.clone(),
                 steps: steps_arr.clone(),
                 next_index: idx + 1,
                 reason: reason.clone(),
@@ -730,6 +741,24 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
         }
         if healed {
             step_entry["healed"] = json!(true);
+        }
+        if ok
+            && step_sid.is_none()
+            && matches!(
+                op.as_str(),
+                "click" | "invoke" | "type" | "set_value" | "fill_form" | "key" | "secondary"
+            )
+        {
+            if let Some(auto_dialog_info) = maybe_handle_auto_dialog(
+                step_win.as_ref(),
+                &inline_dialog_rules,
+                use_dialog_store,
+                step_bg,
+            )
+            .await
+            {
+                step_entry["auto_dialog"] = auto_dialog_info;
+            }
         }
         ledger_steps.push(step_entry);
 
@@ -2357,6 +2386,231 @@ async fn execute_if_dialog(
     }
 }
 
+/// Parse optional top-level `auto_dialogs` setting on `run_flow`:
+/// - omitted / `true`: consult persistent `data/dialog-rules.json` (zero cost when empty)
+/// - `false`: disable automatic dialog handling
+/// - array of inline rule objects: validated up front against `FORBIDDEN_APPS` and
+///   `is_high_risk_dialog`, combined with persistent rules.
+fn parse_auto_dialogs_config(
+    args: &Value,
+) -> std::result::Result<(bool, Vec<cua_core::security::DialogRule>), String> {
+    use cua_core::security::{is_forbidden_app, is_high_risk_dialog, DialogAutoAction, DialogRule};
+
+    match args.get("auto_dialogs") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => Ok((true, Vec::new())),
+        Some(Value::Bool(false)) => Ok((false, Vec::new())),
+        Some(Value::Array(items)) => {
+            let mut rules = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let app = item["app"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("auto_dialogs[{idx}] requires non-empty string `app`")
+                    })?;
+                let title_contains = item["title_contains"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("auto_dialogs[{idx}] requires non-empty string `title_contains`")
+                    })?;
+                let text_contains = item["text_contains"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if is_forbidden_app(app, title_contains) {
+                    return Err(format!(
+                        "auto_dialogs[{idx}] refused: `{app}` is in FORBIDDEN_APPS"
+                    ));
+                }
+                if is_high_risk_dialog(title_contains, text_contains.as_deref().unwrap_or("")) {
+                    return Err(format!(
+                        "auto_dialogs[{idx}] refused: matches high-risk destructive/financial/auth keywords"
+                    ));
+                }
+                let selector = item["selector"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let combo = item["combo"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let action = match (selector, combo) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "auto_dialogs[{idx}] cannot specify both `selector` and `combo`"
+                        ))
+                    }
+                    (Some(sel), None) => {
+                        parse_semantic_selector(sel)
+                            .map_err(|e| format!("auto_dialogs[{idx}] invalid selector: {e}"))?;
+                        DialogAutoAction::ClickSelector {
+                            selector: sel.to_string(),
+                        }
+                    }
+                    (None, c) => DialogAutoAction::Key {
+                        combo: c.unwrap_or("Return").to_string(),
+                    },
+                };
+                let id = item["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("inline-{idx}"));
+                rules.push(DialogRule {
+                    id,
+                    app: app.to_ascii_lowercase(),
+                    title_contains: title_contains.to_string(),
+                    text_contains,
+                    action,
+                    expires_at: None,
+                });
+            }
+            Ok((true, rules))
+        }
+        Some(_) => {
+            Err("`auto_dialogs` must be a boolean or an array of dialog rule objects".into())
+        }
+    }
+}
+
+/// Pure matcher evaluating candidate rules against a popup's app/title/body.
+/// Returns `Err("high_risk_dialog")` when the dialog contains destructive/financial/auth
+/// keywords so callers can explicitly surface the block instead of silently ignoring it.
+fn select_matching_auto_dialog_rule<'a>(
+    rules: &'a [cua_core::security::DialogRule],
+    app: &str,
+    title: &str,
+    body: &str,
+    now_secs: u64,
+) -> std::result::Result<Option<&'a cua_core::security::DialogRule>, &'static str> {
+    if cua_core::security::is_forbidden_app(app, title) {
+        return Err("forbidden_app");
+    }
+    if cua_core::security::is_high_risk_dialog(title, body) {
+        return Err("high_risk_dialog");
+    }
+    Ok(rules.iter().find(|r| r.matches(app, title, body, now_secs)))
+}
+
+async fn maybe_handle_auto_dialog(
+    window: Option<&Value>,
+    inline_rules: &[cua_core::security::DialogRule],
+    use_store: bool,
+    background_preferred: bool,
+) -> Option<Value> {
+    use cua_core::security::{
+        is_forbidden_app, sanitize_untrusted_line, DialogAutoAction, DialogRuleStore,
+    };
+
+    if !use_store && inline_rules.is_empty() {
+        return None;
+    }
+    let win_arg = window?;
+    let mut rules = inline_rules.to_vec();
+    if use_store {
+        if let Ok(persisted) = DialogRuleStore::open_default().list() {
+            rules.extend(persisted);
+        }
+    }
+    if rules.is_empty() {
+        return None;
+    }
+
+    let main_win = resolve_window_arg(win_arg).ok()?;
+    let popups = cua_io::related_windows(main_win.pid, main_win.id, 4).ok()?;
+    let popup = pick_matching_dialog(&popups, None)?;
+    if is_forbidden_app(&popup.app, &popup.title) {
+        return None;
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let clean_title = sanitize_untrusted_line(&popup.title);
+    // Cheap pre-filter: only take a popup AX snapshot if at least one rule matches app + title.
+    let title_matched = rules.iter().any(|r| {
+        !r.is_expired_at(now_secs)
+            && clean_title
+                .to_ascii_lowercase()
+                .contains(&r.title_contains.trim().to_ascii_lowercase())
+            && (popup.app.eq_ignore_ascii_case(&r.app)
+                || popup
+                    .app
+                    .trim_end_matches(".exe")
+                    .eq_ignore_ascii_case(r.app.trim_end_matches(".exe")))
+    });
+    if !title_matched {
+        return None;
+    }
+
+    let body =
+        cua_engine_access::snapshot_window(popup.id, &popup.app, &popup.title, popup.pid, 80, 6)
+            .map(|snap| snap.to_text())
+            .unwrap_or_default();
+
+    let rule =
+        match select_matching_auto_dialog_rule(&rules, &popup.app, &popup.title, &body, now_secs) {
+            Ok(Some(r)) => r.clone(),
+            Ok(None) => return None,
+            Err(reason) => {
+                return Some(json!({
+                    "handled": false,
+                    "blocked": true,
+                    "reason": reason,
+                    "dialog_title": clean_title,
+                }));
+            }
+        };
+
+    match &rule.action {
+        DialogAutoAction::ClickSelector { selector } => {
+            if let Ok(SemanticSelector::DesktopTarget(t)) = parse_semantic_selector(selector) {
+                let res = call_tool_single(
+                    "invoke_control",
+                    &json!({
+                        "window": popup.id,
+                        "target": target_to_json(&t),
+                        "background_preferred": background_preferred,
+                    }),
+                )
+                .await;
+                if !is_err(&res) {
+                    return Some(json!({
+                        "handled": true,
+                        "rule_id": rule.id,
+                        "dialog_title": clean_title,
+                        "action": format!("invoke:{selector}"),
+                    }));
+                }
+            }
+            None
+        }
+        DialogAutoAction::Key { combo } => {
+            if !popup.focused {
+                let _ = cua_engine_access::focus_window(popup.id);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let res = call_tool_single("key", &json!({ "combo": combo })).await;
+            if !is_err(&res) {
+                return Some(json!({
+                    "handled": true,
+                    "rule_id": rule.id,
+                    "dialog_title": clean_title,
+                    "action": format!("key:{combo}"),
+                }));
+            }
+            None
+        }
+    }
+}
+
 async fn execute_assert(step: &Value, window: Option<&Value>, session_id: Option<&str>) -> Value {
     let (matched, detail) = evaluate_condition(step, window, session_id).await;
     if matched {
@@ -2784,5 +3038,65 @@ mod tests {
             compact_step_timings(&partial),
             Some(json!({ "inject_ms": 17, "settle_ms": 40 }))
         );
+    }
+
+    #[test]
+    fn auto_dialogs_config_accepts_benign_and_blocks_high_risk_and_forbidden() {
+        // Default / bool forms.
+        let (use_store, inline) = parse_auto_dialogs_config(&json!({})).unwrap();
+        assert!(use_store && inline.is_empty());
+        let (use_store_off, inline_off) =
+            parse_auto_dialogs_config(&json!({ "auto_dialogs": false })).unwrap();
+        assert!(!use_store_off && inline_off.is_empty());
+
+        // Benign inline rule parses cleanly.
+        let (use_store_arr, rules) = parse_auto_dialogs_config(&json!({
+            "auto_dialogs": [
+                {
+                    "id": "sync-ok",
+                    "app": "EPLAN.exe",
+                    "title_contains": "Update Device List",
+                    "text_contains": "sync",
+                    "combo": "Return"
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(use_store_arr);
+        assert_eq!(rules.len(), 1);
+
+        // Matches benign dialog, blocks if body contains high-risk keywords.
+        let hit = select_matching_auto_dialog_rule(
+            &rules,
+            "eplan",
+            "Update Device List",
+            "Ready to sync local parts?",
+            100,
+        )
+        .unwrap();
+        assert!(hit.is_some());
+
+        let blocked = select_matching_auto_dialog_rule(
+            &rules,
+            "eplan",
+            "Update Device List",
+            "警告：继续将删除全部工程文件！",
+            100,
+        );
+        assert_eq!(blocked, Err("high_risk_dialog"));
+
+        // High-risk or forbidden inline rules are rejected up front.
+        assert!(parse_auto_dialogs_config(&json!({
+            "auto_dialogs": [
+                { "app": "eplan", "title_contains": "确认删除" }
+            ]
+        }))
+        .is_err());
+        assert!(parse_auto_dialogs_config(&json!({
+            "auto_dialogs": [
+                { "app": "1Password", "title_contains": "Notice" }
+            ]
+        }))
+        .is_err());
     }
 }

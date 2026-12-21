@@ -20,6 +20,19 @@ pub struct System1Config {
     pub max_candidates: usize,
 }
 
+/// Returns `true` when `base_url` points to a loopback address (`localhost`,
+/// `127.0.0.1`, or `::1`), such as a local Ollama or LM Studio daemon that
+/// requires no API key.
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    )
+}
+
 impl System1Config {
     /// Resolve System 1 configuration from explicit override or environment.
     /// Returns `None` when disabled (default).
@@ -74,6 +87,7 @@ impl System1Config {
 
     /// Resolve global System 1 config for desktop + browser `run_flow(op="sub_goal")`
     /// using `CUA_HUB_SYSTEM1_*` (with fallback to `OPENAI_*` / `CUA_HUB_BASE_URL`).
+    /// Loopback endpoints (e.g. `http://localhost:11434/v1` for Ollama) do not require an API key.
     pub fn resolve_global(
         override_model: Option<&str>,
         threshold_override: Option<f64>,
@@ -102,7 +116,8 @@ impl System1Config {
             .or_else(|| std::env::var("CUA_HUB_API_KEY").ok())
             .or_else(|| std::env::var("OPENAI_API_KEY").ok())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+            .or_else(|| is_loopback_base_url(&base_url).then(String::new))?;
 
         let threshold = threshold_override
             .filter(|t| *t > 0.0 && *t <= 1.0)
@@ -268,14 +283,14 @@ pub async fn decide_unified(
         ]
     });
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let resp = http
+    let mut req = http
         .post(&url)
-        .bearer_auth(&cfg.api_key)
         .json(&body)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .ok()?;
+        .timeout(std::time::Duration::from_secs(10));
+    if !cfg.api_key.is_empty() {
+        req = req.bearer_auth(&cfg.api_key);
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -357,14 +372,14 @@ pub async fn decide(
         ]
     });
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let resp = http
+    let mut req = http
         .post(&url)
-        .bearer_auth(&cfg.api_key)
         .json(&body)
-        .timeout(std::time::Duration::from_secs(12))
-        .send()
-        .await
-        .ok()?;
+        .timeout(std::time::Duration::from_secs(12));
+    if !cfg.api_key.is_empty() {
+        req = req.bearer_auth(&cfg.api_key);
+    }
+    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -378,6 +393,16 @@ pub async fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_base_url_detection_accepts_local_and_rejects_remote() {
+        assert!(is_loopback_base_url("http://localhost:11434/v1"));
+        assert!(is_loopback_base_url("http://127.0.0.1:1234/v1"));
+        assert!(is_loopback_base_url("http://[::1]:11434/v1"));
+        assert!(!is_loopback_base_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_base_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_base_url("not-a-url"));
+    }
 
     #[test]
     fn system1_only_accepts_high_confidence_routine_actions() {
