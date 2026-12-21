@@ -4,6 +4,13 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.8 — 2026-12-21
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本新增 Agent 对话内直接手动检查/一键热更新入口（PR #114，零新增 MCP 工具），与 `v0.3.7` 的多 Agent 自动更新与可见提醒形成完整双保险。
+
+- **Agent 内手动检查与一键更新（`skill(action="update")`）**：新增静默结构化更新引擎 `updater::run_update_structured()`（零 `stdout` 污染，复用每路径独立锁与 `update-state.json`，已热替换待重启时不重复下载），通过现有 `skill` 工具暴露 `action="update"`（`dry_run: true` 仅检查并汇报当前/最新版本；`dry_run: false` 下载、强制校验 `SHA256SUMS.txt`、热替换并同步已安装的 `SKILL.md`）。MCP `initialize` `instructions` 同步提示该入口。
+- **DSH 插件同步（`integrations/dsh-plugin`）**：`cua_hub_skill` 同步暴露 `retro`、`prune` 与 `update` 动作，支持在 DeepSeek Harness 对话内直接查询状态或一键升级。
+
 ## 0.3.7 — 2026-12-21
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本彻底根治多 Agent 自动更新互锁、Windows 解压/热替换失败、GitHub API 限流及无可见更新提示等 6 项缺陷（PR #112，零新增 MCP 工具）。

@@ -1,6 +1,6 @@
 # 仓库内的版本对照与演进历史
 
-本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.7` 的核心版本演进里程碑。
+本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.8` 的核心版本演进里程碑。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 版本 | 分支 / 路径 | 定位 | 主要特征 |
 | :--- | :--- | :--- | :--- |
-| **cua-hub** | `main` | **主力生产实现（持续演进）** | 五大引擎全栈编排、失败重试与动态重规划、三档按需 MCP 工具面（`8 Super / 18 Core / 60 All`，支持 `skill discover/invoke/retro/prune`；stdio + HTTP）、确定性回放、Windows / Ubuntu 双平台 CI 自动化构建。 |
+| **cua-hub** | `main` | **主力生产实现（持续演进）** | 五大引擎全栈编排、失败重试与动态重规划、三档按需 MCP 工具面（`8 Super / 18 Core / 60 All`，支持 `skill discover/invoke/retro/prune/update`；stdio + HTTP）、确定性回放、Windows / Ubuntu 双平台 CI 自动化构建。 |
 | **cua-mcp** | `muse-vm-phase0-1` | 独立谱系原型运行时 | 探索了常驻剪贴板、键鼠保持与释放、`screen_info`、坐标越界校验等原语，技术成果已被 `main` 完全吸收。 |
 | **CUA-Forge** | `cua-forge/` | 探索性轻量单文件原型 | 基于 xcap + enigo 的微型原型，仅提供基础 move/click/type 原语，用于快速验证极简无头场景。 |
 
@@ -22,6 +22,7 @@
 
 | 版本 | 发布日期 | 核心技术里程碑与重大特性 |
 | :--- | :--- | :--- |
+| **v0.3.8** | 2026-12-21 | **Agent 内手动检查/一键热更新（PR #114，零新增 MCP 工具）**：新增零 `stdout` 污染的 `updater::run_update_structured()`，在 `skill` 工具内新增 `action="update"`（`dry_run: true` 仅检查、`false` 自动校验 `SHA256SUMS.txt` 热替换并同步已装 `SKILL.md`），MCP `initialize` 与 DSH 插件 `cua_hub_skill` 同步支持 `retro`/`prune`/`update`。 |
 | **v0.3.7** | 2026-12-21 | **多 Agent 可靠自更新与可见更新通知（PR #112，零新增 MCP 工具）**：按可执行文件路径隔离 `~/.cua-hub/update-state.json` 与锁文件并共享 15m 最新标签缓存；免 API 限流 302 探测 + 20s/120s 硬超时 + 强制 `SHA256SUMS.txt` + 1h 正常/15m 失败退避；修复 Windows Git Bash `tar` 解 `.zip` 失败（`System32\tar.exe` + PowerShell `Expand-Archive` 兜底）与连续热替换 `.old` 锁冲突；通过 MCP `initialize` / 单次 `_cua_hub_update_notice`、`cua-hub doctor` 与 Windows 托盘徽标显式呈现更新状态，Skill 同步新增 `.cursor/skills/cua-hub`。 |
 | **v0.3.6** | 2026-12-21 | **2026 主流 CUA 对齐、零等待安全弹窗快通与零 Token 复盘（PR #106–#110，零新增 MCP 工具）**：全链路 Unicode Bidi 防注入净化、浏览器域名白名单/HTTPS 策略与分级应用授权+TTL；浏览器非消耗 `state_changes` 侧信道与 `root_ref`/`query` 局部子树感知（真 Chrome 验证）；`run_flow` `auto_dialogs` 安全重复弹窗零等待快通与本机 Ollama/LM Studio 免 Key System 1 快脑解封；原生 `Action::Zoom` 局部高分放大、Anthropic `computer_20260801`、OpenAI Responses API 与 Google Gemini GA 视觉适配器；有界 SQLite 自动裁剪（`prune_stale`）与零 LLM Token 复盘诊断（`skill(action="retro"|"prune")` / `cua-hub retro`）。 |
 | **v0.3.5** | 2026-12-21 | **浏览器单趟感知与真回读、桌面/Flow 载荷瘦身与 Diff 提速（PR #102–#104）**：`page_location()` + 单趟 `ax_snapshot()` 消除双倍 `getFullAXTree` 与多余 `candidates`；`click_ref`/`type_ref` 接入真实回读、原生原型 setter 与非可写控件拒绝；修复 `click()` 中 `raw.starts_with` JS 拼写错与 `secret_env` 失败错误脱敏；`run_flow` 新增 `{{extracted.*}}` 安全数据插值、`observe_after` 补 `interactive_only: true` 并精简非零 `timings`；`window_state` 去掉非落盘/差分样板噪音；`elements::unified_diff` 首尾裁剪 + `< 70%` 门限；工作区零 Cargo 警告，`publish-npm.yml` 等待延至 240s。 |
