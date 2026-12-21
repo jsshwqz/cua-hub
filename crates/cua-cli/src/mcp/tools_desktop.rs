@@ -1352,7 +1352,21 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                         "no window appeared within the timeout; run list_windows before retrying, and do not launch the same app again"
                     },
                 })),
-                Err(e) => tool_err(e),
+                Err(e) => {
+                    if matches!(e, cua_core::Error::Unsupported(_)) {
+                        tool_err(json!({
+                            "ok": false,
+                            "error": {
+                                "code": "unsupported",
+                                "message": e.to_string(),
+                                "hint": "launch_app is only implemented on Windows; start the application externally and use list_windows / window_state instead",
+                                "retry": false,
+                            }
+                        }))
+                    } else {
+                        tool_err(e)
+                    }
+                }
             }
         }
         "capture_window" => {
