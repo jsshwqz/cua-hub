@@ -4,6 +4,20 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.5 — 2026-12-21
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。
+
+- **浏览器热路径去重、`click_ref`/`type_ref` 真实回读与安全修复（PR #102）**：
+  - 新增轻量 `BrowserSession::page_location()`（仅取 `url`/`title`），`browser_open` / `browser_navigate` / `browser_state` 不再为取地址白跑完整 `getFullAXTree` 与 `innerText`；新增单趟 `ax_snapshot(max_items, max_bytes)` 消除 `browser_state` 的双倍 `getFullAXTree` 抓取，且 `max_items == 0` 直接短路（供 `run_flow` `url_contains` 零 AX 轮询）；默认省略冗余 `candidates` 与未落盘时的 `spilled`/`snapshot_path`/`omitted_lines`（`flow.rs` 自愈路径显式传 `include_candidates: true`）。
+  - `type_text_inner` 首次 `read_state` 已匹配时立即返回，不再无条件多睡 120ms 与重复 `eval`；`click_ref` 无头/无光标提示时跳过 `is_page_hidden`/`DOM.getBoxModel`，单次 `callFunctionOn` 完成点击前后状态与 URL 对比，按真实结果汇报 `[effect=changed]`/`[effect=unchanged]`/`[effect=dispatched]`；`type_ref` 与 `type_text_inner` 改用同域原生原型 setter（兼容 React/Vue 受控组件）、`contenteditable` 走 `Input.insertText` 追加回读、拒绝覆写 `<button>` 与非文本控件 `textContent`，并取消硬编码 `[verified]`。
+  - 真实 headless Chrome 端到端测试顺手捕获并修复两处硬 Bug：`click()` 缓存探测中原有 JS 拼写错 `raw.starts_with('xpath=')` → `raw.startsWith('xpath=')`，以及 `browser_type` / `browser_fill_form` 在 `secret_env` 写入校验失败时自动脱敏错误信息、避免回显密钥或变换值。
+- **桌面/Flow 载荷瘦身、`{{extracted.*}}` 数据插值与 Diff 提速（PR #103）**：
+  - `run_flow` 支持 `{{extracted.<path>}}` 安全插值（仅限 `text`/`value`/`text_contains`/`url_contains` 与无 `secret_env` 的表单字段，严禁注入 `op`/`selector`/`combo`/`url`/`secret_env` 等控制与权限字段），并在 `pause_for_human` → `resume_flow` 间持久保留 `extracted`；`observe_after` 补齐 `interactive_only: true`；账本每步 `timings` 仅输出非零字段（SQLite `run_steps.timings_json` 保持完整结构不变）。
+  - `window_state` 未落盘时省略 `spilled`/`snapshot_path`/`total_bytes`/`omitted_lines`，且仅在 `full`/`baseline_reset`/`coordinate-only` 时输出长段 `usage` 话术，`diff`/`unchanged` 轮询不再重复携带。
+  - `elements::unified_diff` 增加首尾公共行裁剪（5,000 行树局部改动跳过 $O(N \times M)$ 矩阵分配），并将增量发送门限从 `< 100%` 收紧至严格 `< 70%` 全量字节数。
+- **发布流水线、零 Cargo 警告与文档口径同步（PR #104）**：`publish-npm.yml` npm 传播等待从 `120s` 延至 `240s`；移除 `Cargo.toml` 未使用 `workspace.package.rust-version` 并将 `cua-engine-perception` 仅测/示例使用的 `serde_json` 移入 `[dev-dependencies]` 实现工作区零警告；同步 `README.md` 与 `docs/USAGE.md` 中 `browser_batch_extract`（顺序批量多标签）及 `super (8) / core (18) / all (60)` 三档说明。
+
 ## 0.3.4 — 2026-12-21
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。

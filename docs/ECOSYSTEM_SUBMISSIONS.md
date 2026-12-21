@@ -1,4 +1,4 @@
-# cua-hub 生态市场发布与提交清单（v0.3.4）
+# cua-hub 生态市场发布与提交清单（v0.3.5）
 
 本文档汇总 `cua-hub` 在各大国内外 MCP 与 Agent Skills 生态市场的已生效注册状态及网页端一键填报清单。
 
@@ -8,11 +8,11 @@
 
 | 渠道 | 包名 / 标识 | 最新版本 | 安装或核验方式 |
 | :--- | :--- | :--- | :--- |
-| **Official MCP Registry** | `io.github.jsshwqz/cua-hub` | `0.3.4` | `curl -fsSL "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.jsshwqz/cua-hub"` |
-| **npmjs.org (MCP Launcher)** | `cua-hub` | `0.3.4` | `npx -y cua-hub@latest serve --tools super` |
-| **npmjs.org (DSH Plugin)** | `dsh-plugin-cua-hub` | `0.3.4` | `npm view dsh-plugin-cua-hub version` |
-| **Claude Code Plugin / Skills** | `jsshwqz/cua-hub` | `0.3.4` | `/plugin marketplace add jsshwqz/cua-hub` 或 `npx skills add jsshwqz/cua-hub` |
-| **Agent Plugins 1.1.0 清单** | `plugin.json` / `mcp.json` | `0.3.4` | `node scripts/validate-a7s-manifests.mjs` |
+| **Official MCP Registry** | `io.github.jsshwqz/cua-hub` | `0.3.5` | `curl -fsSL "https://registry.modelcontextprotocol.io/v0/servers?search=io.github.jsshwqz/cua-hub"` |
+| **npmjs.org (MCP Launcher)** | `cua-hub` | `0.3.5` | `npx -y cua-hub@latest serve --tools super` |
+| **npmjs.org (DSH Plugin)** | `dsh-plugin-cua-hub` | `0.3.5` | `npm view dsh-plugin-cua-hub version` |
+| **Claude Code Plugin / Skills** | `jsshwqz/cua-hub` | `0.3.5` | `/plugin marketplace add jsshwqz/cua-hub` 或 `npx skills add jsshwqz/cua-hub` |
+| **Agent Plugins 1.1.0 清单** | `plugin.json` / `mcp.json` | `0.3.5` | `node scripts/validate-a7s-manifests.mjs` |
 | **Glama MCP Directory** | `jsshwqz/cua-hub` | 自动同步 | `https://glama.ai/mcp/servers/jsshwqz/cua-hub` |
 | **mcp.so (`chatmcp/mcpso`)** | `io.github.jsshwqz/cua-hub` | 已提交 Issue | 见 `https://github.com/chatmcp/mcpso/issues` |
 
@@ -81,12 +81,12 @@
 
 ## 3. 腾讯 SkillHub / ClawHub 提交清单（AgentSkills `SKILL.md` 规范）
 
-本仓库根目录已按标准 AgentSkills 目录规范内置 `skills/cua-hub/SKILL.md`（含完整 YAML Frontmatter：`name`、`description`、`version: "0.3.4"`、`author`、`license`、`compatibility`）。
+本仓库根目录已按标准 AgentSkills 目录规范内置 `skills/cua-hub/SKILL.md`（含完整 YAML Frontmatter：`name`、`description`、`version: "0.3.5"`、`author`、`license`、`compatibility`）。
 
 ### 核对项清单
 
 - [x] 独立技能目录：`skills/cua-hub/SKILL.md`（无外部碎文件依赖，单文件自包含）
-- [x] YAML Frontmatter 合规：含 `name: cua-hub`、`description`、`version: "0.3.4"`、`author: jsshwqz`、`license: MIT`
+- [x] YAML Frontmatter 合规：含 `name: cua-hub`、`description`、`version: "0.3.5"`、`author: jsshwqz`、`license: MIT`
 - [x] 覆盖 OpenClaw / Claude Code / Antigravity / Cursor / Codex 通用触发描述与 4 大场景 JSON 范例（含工业 CAD/PLC 软件、已登录浏览器 `cdp_attach` 提取、多标签并发抽取、HITL 验证墙安全交接）
 - [x] 安全声明完备：严禁绕过 CAPTCHA/2FA/支付墙、严禁明文传口令（强制 `secret_env`）、严禁触碰 `FORBIDDEN_APPS` 密码库
 
@@ -105,7 +105,7 @@ skillhub skill publish ./skills/cua-hub
 1. **关联 GitHub 仓库导入**：填入仓库 `https://github.com/jsshwqz/cua-hub`，技能子目录指定 `skills/cua-hub`。
 2. **或生成标准 Zip 包手动上传**：
    ```bash
-   (cd skills && zip -r ../cua-hub-skill-0.3.4.zip cua-hub/)
+   (cd skills && zip -r ../cua-hub-skill-0.3.5.zip cua-hub/)
    ```
 3. **用户侧安装验证命令**：
    ```bash
