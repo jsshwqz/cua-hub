@@ -103,6 +103,9 @@ enum Command {
         /// Permit high-risk (destructive) actions. Never implied by --yes.
         #[arg(long)]
         allow_high: bool,
+        /// Pre-approve a named command prefix (repeatable; merges with CUA_HUB_ALLOW_PREFIXES).
+        #[arg(long = "allow-prefix")]
+        allow_prefix: Vec<String>,
         /// Plan one step only; never touches the machine.
         #[arg(long)]
         dry_run: bool,
@@ -226,6 +229,9 @@ enum Command {
         /// Permit destructive commands planned by the model.
         #[arg(long)]
         allow_high: bool,
+        /// Pre-approve a named command prefix (repeatable; merges with CUA_HUB_ALLOW_PREFIXES).
+        #[arg(long = "allow-prefix")]
+        allow_prefix: Vec<String>,
         #[arg(long)]
         run_dir: Option<PathBuf>,
     },
@@ -253,6 +259,9 @@ enum Command {
         /// Permit destructive commands.
         #[arg(long)]
         allow_high: bool,
+        /// Pre-approve a named command prefix (repeatable; merges with CUA_HUB_ALLOW_PREFIXES).
+        #[arg(long = "allow-prefix")]
+        allow_prefix: Vec<String>,
         /// Replay only records with index < N.
         #[arg(long)]
         max_steps: Option<u32>,
@@ -699,6 +708,7 @@ fn main() -> Result<()> {
             max_steps,
             yes,
             allow_high,
+            allow_prefix,
             dry_run,
             engine,
             provider,
@@ -728,6 +738,7 @@ fn main() -> Result<()> {
                 max_steps,
                 yes,
                 allow_high,
+                allow_prefixes: merge_allow_prefixes(allow_prefix),
                 dry_run,
                 engine: engine.map(Into::into),
                 provider,
@@ -812,6 +823,7 @@ fn main() -> Result<()> {
             headed,
             yes,
             allow_high,
+            allow_prefix,
             run_dir,
         } => {
             let runtime = tokio::runtime::Runtime::new()?;
@@ -826,6 +838,7 @@ fn main() -> Result<()> {
                 headed,
                 yes,
                 allow_high,
+                allow_prefixes: merge_allow_prefixes(allow_prefix),
                 run_dir,
                 // A terminal is the approver here: `confirm` prompts on stdin.
                 approver: None,
@@ -861,6 +874,7 @@ fn main() -> Result<()> {
             dry_run,
             yes,
             allow_high,
+            allow_prefix,
             max_steps,
         } => {
             let runtime = tokio::runtime::Runtime::new()?;
@@ -869,6 +883,7 @@ fn main() -> Result<()> {
                 dry_run,
                 yes,
                 allow_high,
+                allow_prefixes: merge_allow_prefixes(allow_prefix),
                 max_steps,
                 approver: None,
             }))?;
@@ -1656,6 +1671,16 @@ fn cmd_bench(rounds: usize, json_out: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Merge repeated `--allow-prefix` CLI values with `CUA_HUB_ALLOW_PREFIXES`,
+/// validating every entry through `cua_core::policy::parse_allow_prefixes`.
+fn merge_allow_prefixes(cli: Vec<String>) -> Vec<String> {
+    let mut out = cua_core::policy::allow_prefixes_from_env();
+    for raw in cli {
+        out.extend(cua_core::policy::parse_allow_prefixes(&raw));
+    }
+    out
 }
 
 #[cfg(test)]

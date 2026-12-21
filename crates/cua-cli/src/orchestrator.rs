@@ -51,6 +51,8 @@ pub struct OrchestrateOptions {
     pub headed: bool,
     pub yes: bool,
     pub allow_high: bool,
+    /// Named command prefixes pre-approved without setting blunt `allow_high`.
+    pub allow_prefixes: Vec<String>,
     pub run_dir: Option<PathBuf>,
     /// Client hook used to confirm medium- and high-risk steps. Without it an
     /// unconfirmed action can only be refused, which would push callers toward
@@ -73,6 +75,7 @@ impl Default for OrchestrateOptions {
             // anything that changes the machine without a decision.
             yes: false,
             allow_high: false,
+            allow_prefixes: Vec::new(),
             run_dir: None,
             approver: None,
         }
@@ -125,6 +128,7 @@ pub async fn run(opts: OrchestrateOptions) -> Result<OrchestrateReport> {
             dry_run: opts.dry_run,
             yes: opts.yes,
             allow_high: opts.allow_high,
+            allow_prefixes: opts.allow_prefixes.clone(),
             run_dir: Some(run_dir),
             approver: opts.approver.clone(),
             supervise: false,
@@ -378,6 +382,7 @@ async fn execute_step(
                 max_steps: budget,
                 yes: opts.yes,
                 allow_high: opts.allow_high,
+                allow_prefixes: opts.allow_prefixes.clone(),
                 dry_run: false,
                 engine: Some(kind),
                 provider: runner::ProviderArg::Auto,

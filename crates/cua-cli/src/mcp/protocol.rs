@@ -116,6 +116,7 @@ pub(crate) fn run_options_from_args(args: &Value) -> std::result::Result<RunOpti
         max_steps: args["max_steps"].as_u64().unwrap_or(20) as u32,
         yes: args["yes"].as_bool().unwrap_or(false),
         allow_high: args["allow_high"].as_bool().unwrap_or(false),
+        allow_prefixes: cua_core::policy::allow_prefixes_from_env(),
         dry_run: args["dry_run"].as_bool().unwrap_or(false),
         engine,
         provider: crate::runner::ProviderArg::Auto,
@@ -149,6 +150,7 @@ pub(crate) fn orchestrate_options_from_args(
         // must say so explicitly, or be able to answer a confirmation.
         yes: args["yes"].as_bool().unwrap_or(false),
         allow_high: args["allow_high"].as_bool().unwrap_or(false),
+        allow_prefixes: cua_core::policy::allow_prefixes_from_env(),
         run_dir: None,
         // The same client that answers an elicitation for `run_task` can answer
         // one here; without this the only way to orchestrate would be to switch

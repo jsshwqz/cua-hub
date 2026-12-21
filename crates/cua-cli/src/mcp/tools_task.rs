@@ -196,6 +196,7 @@ async fn dispatch_task_tool(name: &str, args: &Value) -> Value {
                 dry_run: args["dry_run"].as_bool().unwrap_or(false),
                 yes: args["yes"].as_bool().unwrap_or(false),
                 allow_high: args["allow_high"].as_bool().unwrap_or(false),
+                allow_prefixes: cua_core::policy::allow_prefixes_from_env(),
                 max_steps: args["max_steps"].as_u64().map(|n| n as u32),
                 approver: approver_from_elicitor(),
             };

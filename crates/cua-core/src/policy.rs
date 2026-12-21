@@ -62,6 +62,152 @@ impl std::fmt::Display for Blocked {
 
 impl std::error::Error for Blocked {}
 
+/// Environment variable holding comma-separated command prefixes
+/// that are pre-approved without setting the blunt `allow_high` flag.
+pub const ALLOW_PREFIXES_ENV: &str = "CUA_HUB_ALLOW_PREFIXES";
+
+/// Shell metacharacters forbidden anywhere in a pre-approved prefix or in a
+/// command matching one. Even quoted, refusing them ensures no chain, pipe,
+/// redirect, substitution, or control-byte bypass can piggyback on a prefix.
+const FORBIDDEN_PREAPPROVAL_CHARS: &[char] = &[
+    ';', '|', '&', '<', '>', '`', '$', '(', ')', '{', '}', '\r', '\n', '\0', '\x1b',
+];
+
+/// Wrappers, shells, and general script interpreters that can never serve as a
+/// pre-approved prefix head because they execute arbitrary nested code.
+const FORBIDDEN_PREAPPROVAL_HEADS: &[&str] = &[
+    "sudo",
+    "doas",
+    "env",
+    "cmd",
+    "cmd.exe",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "pwsh",
+    "pwsh.exe",
+    "powershell",
+    "powershell.exe",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "perl",
+    "ruby",
+    "eval",
+    "exec",
+    "iex",
+    "invoke-expression",
+];
+
+/// Flags that introduce obfuscated or inline code execution.
+const FORBIDDEN_PREAPPROVAL_FLAGS: &[&str] = &[
+    "-encodedcommand",
+    "-enc",
+    "-command",
+    "-c",
+    "/c",
+    "iex",
+    "invoke-expression",
+];
+
+fn has_traversal_segment(token: &str) -> bool {
+    token == ".." || token.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Returns `true` when `prefix` is safe to register as a named command
+/// pre-approval entry.
+pub fn is_valid_allow_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| FORBIDDEN_PREAPPROVAL_CHARS.contains(&c) || matches!(c, '*' | '?'))
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(head) = tokens.first() else {
+        return false;
+    };
+    let head_lower = head.to_ascii_lowercase();
+    if matches!(head_lower.as_str(), "/" | "\\" | "~" | ".")
+        || FORBIDDEN_PREAPPROVAL_HEADS.contains(&head_lower.as_str())
+    {
+        return false;
+    }
+    !tokens.iter().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        has_traversal_segment(tok) || FORBIDDEN_PREAPPROVAL_FLAGS.contains(&lower.as_str())
+    })
+}
+
+/// Parse a comma-separated list of command prefixes, keeping only entries
+/// accepted by [`is_valid_allow_prefix`].
+pub fn parse_allow_prefixes(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| is_valid_allow_prefix(entry))
+        .map(|entry| entry.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// Load pre-approved command prefixes from `CUA_HUB_ALLOW_PREFIXES`.
+pub fn allow_prefixes_from_env() -> Vec<String> {
+    std::env::var(ALLOW_PREFIXES_ENV)
+        .map(|raw| parse_allow_prefixes(&raw))
+        .unwrap_or_default()
+}
+
+/// Match `command` against `allowed_prefixes` on whole-token boundaries.
+///
+/// The command head is matched ASCII case-insensitively (for Windows parity)
+/// and subsequent prefix tokens must match exactly. Commands containing shell
+/// operators, redirects, substitutions, newlines, traversal (`..`), or
+/// inline/encoded-exec flags never match.
+pub fn command_matches_prefix(command: &str, allowed_prefixes: &[String]) -> bool {
+    if allowed_prefixes.is_empty() {
+        return false;
+    }
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| FORBIDDEN_PREAPPROVAL_CHARS.contains(&c))
+    {
+        return false;
+    }
+    let cmd_tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if cmd_tokens.is_empty() {
+        return false;
+    }
+    if cmd_tokens.iter().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        has_traversal_segment(tok) || FORBIDDEN_PREAPPROVAL_FLAGS.contains(&lower.as_str())
+    }) {
+        return false;
+    }
+    let head_lower = cmd_tokens[0].to_ascii_lowercase();
+    if FORBIDDEN_PREAPPROVAL_HEADS.contains(&head_lower.as_str()) {
+        return false;
+    }
+
+    allowed_prefixes.iter().any(|prefix| {
+        if !is_valid_allow_prefix(prefix) {
+            return false;
+        }
+        let prefix_tokens: Vec<&str> = prefix.split_whitespace().collect();
+        if cmd_tokens.len() < prefix_tokens.len() {
+            return false;
+        }
+        cmd_tokens[0].eq_ignore_ascii_case(prefix_tokens[0])
+            && cmd_tokens[1..prefix_tokens.len()] == prefix_tokens[1..]
+    })
+}
+
 /// Decide and, where the caller can answer, ask.
 ///
 /// The ladder is the one issue #8 closed with: `yes` never buys a High, and
@@ -73,6 +219,27 @@ pub async fn confirm(
     allow_high: bool,
     approver: Option<&Approver>,
 ) -> Result<(), Blocked> {
+    confirm_with_prefixes(risk, None, description, yes, allow_high, &[], approver).await
+}
+
+/// Like [`confirm`], but also honors the named prefix pre-approval tier: when
+/// `command` is supplied (callers must omit it for actions recovered from model
+/// reasoning) and strictly matches `allow_prefixes`, the command proceeds
+/// without requiring the blanket `yes` or `allow_high` switches.
+pub async fn confirm_with_prefixes(
+    risk: Risk,
+    command: Option<&str>,
+    description: &str,
+    yes: bool,
+    allow_high: bool,
+    allow_prefixes: &[String],
+    approver: Option<&Approver>,
+) -> Result<(), Blocked> {
+    if risk >= Risk::Medium
+        && command.is_some_and(|cmd| command_matches_prefix(cmd, allow_prefixes))
+    {
+        return Ok(());
+    }
     if risk == Risk::High {
         if allow_high {
             return Ok(());
@@ -249,5 +416,102 @@ mod tests {
             asked,
             vec![(Risk::Medium, "navigate across sites".to_string())]
         );
+    }
+
+    #[test]
+    fn prefix_matching_requires_whole_tokens_and_rejects_shell_bypasses() {
+        let prefixes = parse_allow_prefixes("cargo test, git status, sudo rm, bash, git;id");
+        assert_eq!(prefixes, vec!["cargo test", "git status"]);
+
+        assert!(command_matches_prefix("cargo test", &prefixes));
+        assert!(command_matches_prefix(
+            "Cargo   test --workspace",
+            &prefixes
+        ));
+        assert!(command_matches_prefix("git status --short", &prefixes));
+
+        // Token boundary and prefix mismatch
+        assert!(!command_matches_prefix("git status-evil", &prefixes));
+        assert!(!command_matches_prefix("git push", &prefixes));
+        // Shell chaining / redirection / substitution / control bytes
+        assert!(!command_matches_prefix("git status && rm -rf /", &prefixes));
+        assert!(!command_matches_prefix("git status; id", &prefixes));
+        assert!(!command_matches_prefix("git status | sh", &prefixes));
+        assert!(!command_matches_prefix("git status > /tmp/out", &prefixes));
+        assert!(!command_matches_prefix("cargo test $(whoami)", &prefixes));
+        assert!(!command_matches_prefix("cargo test `id`", &prefixes));
+        assert!(!command_matches_prefix("cargo test\nrm -rf /", &prefixes));
+        // Traversal and encoded/inline exec flags
+        assert!(!command_matches_prefix("cargo test ../escape", &prefixes));
+        assert!(!command_matches_prefix("cargo test -enc AAAA", &prefixes));
+        assert!(!command_matches_prefix("cargo test -c foo", &prefixes));
+        // Wrapper / interpreter heads can never match even if passed raw
+        assert!(!command_matches_prefix("bash script.sh", &["bash".into()]));
+        assert!(!command_matches_prefix("sudo git status", &prefixes));
+    }
+
+    #[tokio::test]
+    async fn confirm_with_prefixes_approves_only_matching_commands() {
+        let prefixes = parse_allow_prefixes("rm -rf ./target, cargo build");
+        // Matching High-risk command proceeds without blunt allow_high.
+        assert!(confirm_with_prefixes(
+            Risk::High,
+            Some("rm -rf ./target"),
+            "run: rm -rf ./target",
+            false,
+            false,
+            &prefixes,
+            None,
+        )
+        .await
+        .is_ok());
+        // Non-matching High-risk command is still blocked.
+        assert!(confirm_with_prefixes(
+            Risk::High,
+            Some("rm -rf /"),
+            "run: rm -rf /",
+            false,
+            false,
+            &prefixes,
+            None,
+        )
+        .await
+        .is_err());
+        // Traversal attempt is blocked even though tokens start identically.
+        assert!(confirm_with_prefixes(
+            Risk::High,
+            Some("rm -rf ./target/../important"),
+            "run: rm -rf ./target/../important",
+            false,
+            false,
+            &prefixes,
+            None,
+        )
+        .await
+        .is_err());
+        // Reasoning-recovered commands omit `command: None` and never match.
+        assert!(confirm_with_prefixes(
+            Risk::High,
+            None,
+            "run (from reasoning): rm -rf ./target",
+            false,
+            false,
+            &prefixes,
+            None,
+        )
+        .await
+        .is_err());
+        // Matching Medium-risk command proceeds without yes.
+        assert!(confirm_with_prefixes(
+            Risk::Medium,
+            Some("cargo build --release"),
+            "run: cargo build --release",
+            false,
+            false,
+            &prefixes,
+            None,
+        )
+        .await
+        .is_ok());
     }
 }
