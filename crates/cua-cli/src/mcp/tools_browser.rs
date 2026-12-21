@@ -64,6 +64,25 @@ pub(super) fn resolve_browser_type_payload(
     }
 }
 
+/// Scrub raw secret values and readback snippets from errors when `secret_env` was used.
+pub(super) fn redact_secret_error(err: &str, secret: &str, safe_label: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("neither an input")
+        || lower.contains("not_found")
+        || lower.contains("could not be resolved")
+        || lower.contains("could not scroll")
+        || lower.contains("could not put the caret")
+    {
+        if secret.is_empty() {
+            return err.to_string();
+        }
+        return err.replace(secret, safe_label);
+    }
+    format!(
+        "FAILED: typing {safe_label} failed or did not verify (readback details redacted for secret_env)"
+    )
+}
+
 pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Value {
     let sid_arg = args["session_id"]
         .as_str()
@@ -106,7 +125,7 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             if let Some(url) = args["start_url"].as_str() {
                 let _ = session.navigate(url).await;
             }
-            let summary = session.page_summary().await.ok();
+            let loc = session.page_location().await.ok();
             let sid = sid_arg.map(str::to_string).unwrap_or_else(|| {
                 format!(
                     "browser-{}",
@@ -120,8 +139,8 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             tool_ok(json!({
                 "ok": true,
                 "session_id": sid,
-                "url": summary.as_ref().map(|s| s.url.as_str()).unwrap_or(""),
-                "title": summary.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+                "url": loc.as_ref().map(|(u, _)| u.as_str()).unwrap_or(""),
+                "title": loc.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
             }))
         }
         "browser_close" => {
@@ -156,45 +175,56 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                 return tool_err(e);
             }
             session.drain_events().await;
-            let summary = session.page_summary().await.ok();
+            let loc = session.page_location().await.ok();
             tool_ok(json!({
                 "ok": true,
                 "session_id": sid,
-                "url": summary.as_ref().map(|s| s.url.as_str()).unwrap_or(&url),
-                "title": summary.as_ref().map(|s| s.title.as_str()).unwrap_or(""),
+                "url": loc.as_ref().map(|(u, _)| u.as_str()).unwrap_or(&url),
+                "title": loc.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
             }))
         }
         "browser_state" => {
             let sid = sid_arg.unwrap_or("default");
             let max_ax = args["max_ax"].as_u64().unwrap_or(100) as usize;
             let include_shot = args["include_screenshot"].as_bool().unwrap_or(false);
+            let include_candidates = args["include_candidates"].as_bool().unwrap_or(false);
             let shared = match get_browser_session(sid) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
             let mut session = shared.lock().await;
             session.drain_events().await;
-            let summary = match session.page_summary().await {
-                Ok(s) => s,
+            let (url, title) = match session.page_location().await {
+                Ok(v) => v,
                 Err(e) => return tool_err(e),
             };
-            let candidates = session.ax_candidates(max_ax).await.unwrap_or_default();
+            let (candidates, ax_text) =
+                session.ax_snapshot(max_ax, 8_000).await.unwrap_or_default();
             let spill =
-                super::snapshot_spill::maybe_spill_snapshot(&format!("browser_{sid}"), &summary.ax);
+                super::snapshot_spill::maybe_spill_snapshot(&format!("browser_{sid}"), &ax_text);
+            let mut payload = json!({
+                "session_id": sid,
+                "url": url,
+                "title": title,
+                "ax_tree": spill.text,
+            });
+            if let Some(map) = payload.as_object_mut() {
+                if spill.spilled {
+                    map.insert("spilled".into(), json!(true));
+                    map.insert(
+                        "snapshot_path".into(),
+                        json!(spill.path.as_ref().map(|p| p.display().to_string())),
+                    );
+                    map.insert("total_bytes".into(), json!(spill.total_bytes));
+                    map.insert("omitted_lines".into(), json!(spill.omitted_lines));
+                }
+                if include_candidates {
+                    map.insert("candidates".into(), json!(candidates));
+                }
+            }
             let mut parts = vec![json!({
                 "type": "text",
-                "text": json!({
-                    "session_id": sid,
-                    "url": summary.url,
-                    "title": summary.title,
-                    "ax_tree": spill.text,
-                    "spilled": spill.spilled,
-                    "snapshot_path": spill.path.as_ref().map(|p| p.display().to_string()),
-                    "total_bytes": spill.total_bytes,
-                    "omitted_lines": spill.omitted_lines,
-                    "candidates": candidates,
-                })
-                .to_string()
+                "text": payload.to_string()
             })];
             if include_shot {
                 if let Ok(bytes) = session.screenshot_jpeg(70).await {
@@ -250,6 +280,10 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                 Ok(v) => v,
                 Err(e) => return e,
             };
+            let is_secret = args["secret_env"]
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
             let shared = match get_browser_session(sid) {
                 Ok(s) => s,
                 Err(e) => return e,
@@ -266,14 +300,20 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             session.drain_events().await;
             match res {
                 Ok(note) => {
-                    let display = if args["secret_env"].as_str().is_some() {
+                    let display = if is_secret {
                         format!("typed {safe_label}")
                     } else {
                         note
                     };
                     tool_ok(json!({ "ok": true, "note": display }))
                 }
-                Err(e) => tool_err(e),
+                Err(e) => {
+                    if is_secret {
+                        tool_err(redact_secret_error(&e.to_string(), &payload, &safe_label))
+                    } else {
+                        tool_err(e)
+                    }
+                }
             }
         }
         "browser_console" => {
@@ -340,9 +380,14 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             let sanitized: Vec<Value> = results
                 .into_iter()
                 .zip(resolved.iter())
-                .map(|(r, (_, _, safe_label))| {
-                    let note = if r.ok && safe_label.starts_with("<secret:") {
-                        format!("typed {safe_label}")
+                .map(|(r, (_, payload, safe_label))| {
+                    let is_secret = safe_label.starts_with("<secret:");
+                    let note = if is_secret {
+                        if r.ok {
+                            format!("typed {safe_label}")
+                        } else {
+                            redact_secret_error(&r.note, payload, safe_label)
+                        }
                     } else {
                         r.note
                     };

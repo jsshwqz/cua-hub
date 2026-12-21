@@ -1627,4 +1627,23 @@ mod tests {
         std::env::remove_var("CUA_HUB_PREFS_PATH");
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn browser_secret_error_redaction_never_leaks_secret_values() {
+        let secret = "S3cr3t-P@ssw0rd!";
+        let label = "<secret:env:APP_PASS>";
+        let mismatch = format!(
+            "FAILED: #pw reads \"S3CR3T-P@SSW0RD!\", not \"{secret}\" -- the text did not land"
+        );
+        let scrubbed = tools_browser::redact_secret_error(&mismatch, secret, label);
+        assert!(!scrubbed.contains(secret));
+        assert!(!scrubbed.contains("S3CR3T"));
+        assert!(scrubbed.contains(label));
+
+        let non_writable =
+            "FAILED: target ref f0-9 is neither an input/textarea nor contenteditable";
+        let kept = tools_browser::redact_secret_error(non_writable, secret, label);
+        assert!(kept.contains("neither an input"));
+        assert!(!kept.contains(secret));
+    }
 }

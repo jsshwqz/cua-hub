@@ -921,7 +921,12 @@ async fn try_heal_browser_ref(
 ) -> Option<String> {
     let st = call_tool_single(
         "browser_state",
-        &json!({ "session_id": sid, "include_screenshot": false, "max_ax": 80 }),
+        &json!({
+            "session_id": sid,
+            "include_screenshot": false,
+            "include_candidates": true,
+            "max_ax": 80
+        }),
     )
     .await;
     if is_err(&st) {
@@ -2237,7 +2242,7 @@ async fn evaluate_condition(
         let sid = session_id.unwrap_or("default");
         let res = call_tool_single(
             "browser_state",
-            &json!({ "session_id": sid, "include_screenshot": false, "max_ax": 10 }),
+            &json!({ "session_id": sid, "include_screenshot": false, "max_ax": 0 }),
         )
         .await;
         let txt = result_text(&res);

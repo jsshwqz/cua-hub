@@ -906,6 +906,95 @@ async fn launch_with(
 /// Shared element lookup piercing open shadow roots and same-origin iframes.
 const FIND_ELEMENT_JS: &str = FIND_ELEMENT_DEEP_JS;
 
+/// Read semantic `ElementState` fields directly from a DOM element `el`.
+const READ_ELEMENT_STATE_JS: &str = r#"((el) => {
+    if (!el) return { found: false };
+    const tag = (el.tagName || '').toLowerCase();
+    const isCheck = tag === 'input' && (el.type === 'checkbox' || el.type === 'radio');
+    const isIframeEditor = tag === 'iframe' && el.contentDocument && el.contentDocument.body &&
+        (el.contentDocument.body.isContentEditable || el.contentDocument.designMode === 'on' || el.contentDocument.body.getAttribute('contenteditable') === 'true');
+    const isRich = el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true') || isIframeEditor || (tag === 'body' && el.ownerDocument !== document) || tag === 'iframe';
+    const kind = isRich ? 'contenteditable'
+        : isCheck ? 'checkbox'
+        : tag === 'textarea' ? 'textarea'
+        : (('value' in el) && (tag === 'input' || tag === 'textarea' || 'form' in el)) ? 'input'
+        : 'other';
+    const num = (v) => (v === null || v === undefined) ? null : v;
+    const aria = el.getAttribute ? el.getAttribute('aria-expanded') : null;
+
+    // Layer 5: Generic active/selected component highlight classes
+    const activeClasses = ['active', 'selected', 'checked', 'is-active', 'is-checked'];
+    let customSelected = false;
+    if (el.classList) {
+        for (const c of activeClasses) {
+            if (el.classList.contains(c)) { customSelected = true; break; }
+        }
+    }
+    if (!customSelected && el.closest) {
+        const parent = el.closest('li, label, div');
+        if (parent && parent.classList) {
+            for (const c of activeClasses) {
+                if (parent.classList.contains(c)) { customSelected = true; break; }
+            }
+        }
+    }
+    const ariaChecked = el.getAttribute ? (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') : false;
+
+    const finalChecked = ('checked' in el && el.checked !== null && el.checked !== undefined)
+        ? el.checked
+        : (ariaChecked || customSelected ? true : null);
+
+    const finalSelected = ('selected' in el && el.selected !== null && el.selected !== undefined)
+        ? el.selected
+        : (customSelected ? true : null);
+
+    const textSource = (tag === 'iframe' && el.contentDocument && el.contentDocument.body) ? el.contentDocument.body : el;
+    return {
+        found: true,
+        kind,
+        checked: num(finalChecked),
+        selected: num(finalSelected),
+        expanded: num(aria === null ? null : aria === 'true'),
+        disabled: num('disabled' in el ? el.disabled : null),
+        value: num('value' in el ? String(el.value) : null),
+        text: num(textSource.innerText ? String(textSource.innerText).trim() : (textSource.textContent ? String(textSource.textContent).trim() : null)),
+    };
+})"#;
+
+/// Assign an input/textarea/select value through its native realm prototype setter so
+/// React/Vue controlled inputs receive framework-visible `input`/`change` notifications,
+/// then return the immediate readback string.
+const SET_INPUT_VALUE_JS: &str = r#"((el, value) => {
+    el.focus();
+    const tag = (el.tagName || '').toLowerCase();
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const proto = tag === 'textarea' ? (win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype)
+        : tag === 'select' ? (win.HTMLSelectElement && win.HTMLSelectElement.prototype)
+        : tag === 'input' ? (win.HTMLInputElement && win.HTMLInputElement.prototype)
+        : null;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (desc && typeof desc.set === 'function') {
+        desc.set.call(el, value);
+    } else {
+        el.value = value;
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return String(el.value);
+})"#;
+
+/// True only for genuine text/select value controls (excludes `<button>` and non-text
+/// `<input>` types such as checkbox/radio/submit/file even though they have `.value`/`.form`).
+const IS_WRITABLE_INPUT_JS: &str = r#"((el) => {
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'textarea' || tag === 'select') return true;
+    if (tag === 'input') {
+        const ty = (el.type || 'text').toLowerCase();
+        return !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden'].includes(ty);
+    }
+    return false;
+})"#;
+
 /// Four-layer visibility verification with single-shot sticky/fixed header compensation.
 ///
 /// Returns an object indicating success or failure code (HIDDEN_BY_CSS, ZERO_DIMENSION,
@@ -1303,6 +1392,17 @@ impl BrowserSession {
             .await;
     }
 
+    /// Lightweight URL + title fetch without reading `innerText` or the accessibility tree.
+    pub async fn page_location(&mut self) -> Result<(String, String)> {
+        let value = self
+            .eval("({ url: location.href, title: document.title })")
+            .await?;
+        Ok((
+            value["url"].as_str().unwrap_or_default().to_string(),
+            value["title"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
     /// URL, title, visible text and a compact accessibility tree.
     pub async fn page_summary(&mut self) -> Result<PageSummary> {
         let value = self
@@ -1320,10 +1420,24 @@ impl BrowserSession {
         })
     }
 
+    /// Collect both structured accessibility candidates and formatted ref-addressed lines
+    /// in a single `Accessibility.getFullAXTree` pass. Passing `max_items == 0` or
+    /// `max_bytes == 0` skips the AX tree fetch altogether.
+    pub async fn ax_snapshot(
+        &mut self,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<AxCandidate>, String)> {
+        if max_items == 0 || max_bytes == 0 {
+            return Ok((Vec::new(), String::new()));
+        }
+        self.collect_ax_with_text(max_items, max_bytes).await
+    }
+
     /// Return structured compact accessibility candidates (`<frame>-<backendNodeId>`)
     /// across the main page and any auto-attached OOPIF child frames.
     pub async fn ax_candidates(&mut self, max_items: usize) -> Result<Vec<AxCandidate>> {
-        let (cands, _) = self.collect_ax_with_text(max_items, 8_000).await?;
+        let (cands, _) = self.ax_snapshot(max_items, 8_000).await?;
         Ok(cands)
     }
 
@@ -1371,7 +1485,44 @@ impl BrowserSession {
         Ok(text)
     }
 
-    /// Click an accessibility candidate by its `<frame>-<backendNodeId>` ref.
+    async fn call_fn_on(
+        &mut self,
+        object_id: &str,
+        function_declaration: &str,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        let result = self
+            .send_with_session(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": function_declaration,
+                    "returnByValue": true
+                }),
+                session_id,
+            )
+            .await?;
+        if let Some(exc) = result.get("exceptionDetails") {
+            bail!("page script threw: {exc}");
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    async fn read_object_state(
+        &mut self,
+        object_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<ElementState> {
+        let fn_decl = format!(
+            "function() {{ const el = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this; return ({READ_ELEMENT_STATE_JS})(el); }}"
+        );
+        let val = self.call_fn_on(object_id, &fn_decl, session_id).await?;
+        serde_json::from_value::<ElementState>(val)
+            .map_err(|e| anyhow!("unreadable element state: {e}"))
+    }
+
+    /// Click an accessibility candidate by its `<frame>-<backendNodeId>` ref and read back
+    /// element state / URL changes before returning.
     pub async fn click_ref(&mut self, ref_id: &str) -> Result<String> {
         let (session_id, backend_node_id) = self.resolve_ref_target(ref_id)?;
         let resolved = self
@@ -1385,8 +1536,7 @@ impl BrowserSession {
             .as_str()
             .ok_or_else(|| anyhow!("ref {ref_id} could not be resolved to a DOM node"))?
             .to_string();
-        let hidden = self.is_page_hidden().await;
-        if self.headed && !hidden {
+        if self.headed && self.pointer.is_some() && !self.is_page_hidden().await {
             if let Ok(box_res) = self
                 .send_with_session(
                     "DOM.getBoxModel",
@@ -1407,21 +1557,101 @@ impl BrowserSession {
                 }
             }
         }
-        self.send_with_session(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": object_id,
-                "functionDeclaration": "function() { this.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); this.click(); return true; }",
-                "returnByValue": true
-            }),
-            session_id.as_deref(),
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let click_fn = format!(
+            r#"function() {{
+                const el = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this;
+                const read = {READ_ELEMENT_STATE_JS};
+                const before = read(el);
+                const beforeUrl = location.href;
+                el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+                el.click();
+                const after = read(el);
+                const afterUrl = location.href;
+                return {{ before, beforeUrl, after, afterUrl }};
+            }}"#
+        );
+        let snap = self
+            .call_fn_on(&object_id, &click_fn, session_id.as_deref())
+            .await?;
+        let before: ElementState =
+            serde_json::from_value(snap["before"].clone()).unwrap_or_default();
+        let mut after: ElementState =
+            serde_json::from_value(snap["after"].clone()).unwrap_or_default();
+        let before_url = snap["beforeUrl"].as_str().unwrap_or_default().to_string();
+        let after_url = snap["afterUrl"].as_str().unwrap_or_default().to_string();
+
+        if judge_element_states(Some(&before), Some(&after)) == Some(cua_core::Effect::Changed) {
+            let moved = before.moved_fields(&after);
+            let reading = if moved.is_empty() {
+                after.fields().join(",")
+            } else {
+                moved.join(",")
+            };
+            return Ok(format!("clicked ref {ref_id} [effect=changed] ({reading})"));
+        }
+        if !before_url.is_empty() && !after_url.is_empty() && before_url != after_url {
+            return Ok(format!(
+                "clicked ref {ref_id} [effect=changed] (url navigated)"
+            ));
+        }
+
+        if before.comparable() {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                match self
+                    .read_object_state(&object_id, session_id.as_deref())
+                    .await
+                {
+                    Ok(next) => {
+                        after = next;
+                        if judge_element_states(Some(&before), Some(&after))
+                            == Some(cua_core::Effect::Changed)
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok((cur_url, _)) = self.page_location().await {
+                            if !before_url.is_empty() && cur_url != before_url {
+                                return Ok(format!(
+                                    "clicked ref {ref_id} [effect=changed] (url navigated)"
+                                ));
+                            }
+                        }
+                        return Ok(format!(
+                            "clicked ref {ref_id} [effect=dispatched] (target detached after click)"
+                        ));
+                    }
+                }
+            }
+            if let Some(effect) = judge_element_states(Some(&before), Some(&after)) {
+                let moved = before.moved_fields(&after);
+                let reading = if moved.is_empty() {
+                    after.fields().join(",")
+                } else {
+                    moved.join(",")
+                };
+                return Ok(format!(
+                    "clicked ref {ref_id} [effect={}] ({reading})",
+                    effect.as_str()
+                ));
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Ok((cur_url, _)) = self.page_location().await {
+                if !before_url.is_empty() && cur_url != before_url {
+                    return Ok(format!(
+                        "clicked ref {ref_id} [effect=changed] (url navigated)"
+                    ));
+                }
+            }
+        }
         Ok(format!("clicked ref {ref_id} [effect=dispatched]"))
     }
 
-    /// Focus and type `text` into an accessibility candidate identified by `<frame>-<backendNodeId>`.
+    /// Focus and type `text` into an accessibility candidate identified by `<frame>-<backendNodeId>`,
+    /// reading back the resulting value/text before reporting verification. Refuses to overwrite
+    /// `textContent` on non-editable elements.
     pub async fn type_ref(&mut self, ref_id: &str, text: &str) -> Result<String> {
         let (session_id, backend_node_id) = self.resolve_ref_target(ref_id)?;
         let resolved = self
@@ -1435,24 +1665,143 @@ impl BrowserSession {
             .as_str()
             .ok_or_else(|| anyhow!("ref {ref_id} could not be resolved to a DOM node"))?
             .to_string();
+        let before = self
+            .read_object_state(&object_id, session_id.as_deref())
+            .await?;
+        if !before.found {
+            bail!("ref {ref_id} could not be resolved to a DOM node");
+        }
+        let expected_chars = text.chars().count();
+
+        if before.kind == "contenteditable" {
+            let focus_fn = r#"function() {
+                const target = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this;
+                if (!target) return false;
+                let doc = target.ownerDocument || document;
+                let win = doc.defaultView || window;
+                let editBody = target;
+                if ((target.tagName || '').toLowerCase() === 'iframe') {
+                    try {
+                        doc = target.contentDocument;
+                        win = target.contentWindow;
+                        editBody = doc.body;
+                    } catch (e) {
+                        return false;
+                    }
+                    target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                    target.focus();
+                } else {
+                    editBody.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                }
+                if (!editBody) return false;
+                editBody.focus();
+                const range = doc.createRange();
+                range.selectNodeContents(editBody);
+                range.collapse(false);
+                const sel = win.getSelection();
+                if (sel) {
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }
+                const inDocActive = doc.activeElement === editBody || (editBody.contains && editBody.contains(doc.activeElement));
+                const hasRange = sel ? sel.rangeCount > 0 : false;
+                return inDocActive || hasRange;
+            }"#;
+            let focused = self
+                .call_fn_on(&object_id, focus_fn, session_id.as_deref())
+                .await?;
+            if focused.as_bool() != Some(true) {
+                return Err(anyhow!(
+                    "FAILED: could not put the caret in the contenteditable ref {ref_id}; nothing was inserted"
+                ));
+            }
+            self.send_with_session(
+                "Input.insertText",
+                json!({ "text": text }),
+                session_id.as_deref(),
+            )
+            .await?;
+            let mut after = self
+                .read_object_state(&object_id, session_id.as_deref())
+                .await?;
+            if !insertion_ok(&before, &after, text) {
+                for _ in 0..2 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    after = self
+                        .read_object_state(&object_id, session_id.as_deref())
+                        .await?;
+                    if insertion_ok(&before, &after, text) {
+                        break;
+                    }
+                }
+            }
+            if insertion_ok(&before, &after, text) {
+                return Ok(format!(
+                    "inserted {expected_chars} chars into ref {ref_id} [verified: not empty, +{} chars, phrase present] content now {:?}",
+                    after
+                        .text
+                        .as_ref()
+                        .map(|t| t.chars().count())
+                        .unwrap_or(0)
+                        .saturating_sub(before.text.as_ref().map(|t| t.chars().count()).unwrap_or(0)),
+                    after.text.as_deref().map(|t| truncate(t, 60))
+                ));
+            }
+            return Err(anyhow!(
+                "FAILED: insertText into the contenteditable ref {ref_id} did not take -- content reads {:?} (was {:?}), expected at least {expected_chars} new characters and the phrase to be present",
+                after.text.as_deref().map(|t| truncate(t, 60)),
+                before.text.as_deref().map(|t| truncate(t, 60)),
+            ));
+        }
+
         let val_json = serde_json::to_string(text)?;
-        self.send_with_session(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": object_id,
-                "functionDeclaration": format!(
-                    "function() {{ this.scrollIntoView({{ block: 'center', behavior: 'instant' }}); this.focus(); if ('value' in this) {{ this.value = {val_json}; this.dispatchEvent(new Event('input', {{ bubbles: true }})); this.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'input'; }} this.textContent = {val_json}; return 'content'; }}"
-                ),
-                "returnByValue": true
-            }),
-            session_id.as_deref(),
-        )
-        .await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        Ok(format!(
-            "typed {} chars into ref {ref_id} [verified]",
-            text.chars().count()
-        ))
+        let write_fn = format!(
+            r#"function() {{
+                const el = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this;
+                if (!el) return {{ found: false }};
+                if (!({IS_WRITABLE_INPUT_JS})(el)) {{
+                    return {{ found: true, writable: false }};
+                }}
+                el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+                const readBack = ({SET_INPUT_VALUE_JS})(el, {val_json});
+                return {{ found: true, writable: true, value: readBack }};
+            }}"#
+        );
+        let written = self
+            .call_fn_on(&object_id, &write_fn, session_id.as_deref())
+            .await?;
+        if written["writable"].as_bool() != Some(true) {
+            return Err(anyhow!(
+                "FAILED: target ref {ref_id} is neither an input/textarea nor contenteditable -- refusing to silently overwrite textContent; no text was entered"
+            ));
+        }
+
+        let mut actual = written["value"].as_str().map(str::to_string);
+        if judge_text_assignment(text, actual.as_deref()) != cua_core::Effect::Changed {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let st = self
+                    .read_object_state(&object_id, session_id.as_deref())
+                    .await?;
+                actual = st.value;
+                if judge_text_assignment(text, actual.as_deref()) == cua_core::Effect::Changed {
+                    break;
+                }
+            }
+        }
+
+        match judge_text_assignment(text, actual.as_deref()) {
+            cua_core::Effect::Changed => Ok(format!(
+                "typed {expected_chars} chars into ref {ref_id} [verified: value reads as sent]"
+            )),
+            cua_core::Effect::Unchanged => Err(anyhow!(
+                "FAILED: ref {ref_id} reads {:?}, not {text:?} -- the text did not land, and this is not reported as a success",
+                actual.as_deref().map(|v| truncate(v, 60))
+            )),
+            cua_core::Effect::Unverifiable => Err(anyhow!(
+                "FAILED: target ref {ref_id} does not expose a verifiable value property; refusing to report success"
+            )),
+        }
     }
 
     fn resolve_ref_target(&self, ref_id: &str) -> Result<(Option<String>, i64)> {
@@ -1755,60 +2104,11 @@ impl BrowserSession {
             r#"(() => {{
                 const raw = {sel};
                 const el = {FIND};
-                if (!el) return {{ found: false }};
-                const tag = (el.tagName || '').toLowerCase();
-                const isCheck = tag === 'input' && (el.type === 'checkbox' || el.type === 'radio');
-                const isIframeEditor = tag === 'iframe' && el.contentDocument && el.contentDocument.body &&
-                    (el.contentDocument.body.isContentEditable || el.contentDocument.designMode === 'on' || el.contentDocument.body.getAttribute('contenteditable') === 'true');
-                const isRich = el.isContentEditable || el.getAttribute('contenteditable') === 'true' || isIframeEditor || (tag === 'body' && el.ownerDocument !== document) || tag === 'iframe';
-                const kind = isRich ? 'contenteditable'
-                    : isCheck ? 'checkbox'
-                    : tag === 'textarea' ? 'textarea'
-                    : (('value' in el) && (tag === 'input' || tag === 'textarea' || 'form' in el)) ? 'input'
-                    : 'other';
-                const num = (v) => (v === null || v === undefined) ? null : v;
-                const aria = el.getAttribute ? el.getAttribute('aria-expanded') : null;
-
-                // Layer 5: Generic active/selected component highlight classes
-                const activeClasses = ['active', 'selected', 'checked', 'is-active', 'is-checked'];
-                let customSelected = false;
-                if (el.classList) {{
-                    for (const c of activeClasses) {{
-                        if (el.classList.contains(c)) {{ customSelected = true; break; }}
-                    }}
-                }}
-                if (!customSelected && el.closest) {{
-                    const parent = el.closest('li, label, div');
-                    if (parent && parent.classList) {{
-                        for (const c of activeClasses) {{
-                            if (parent.classList.contains(c)) {{ customSelected = true; break; }}
-                        }}
-                    }}
-                }}
-                const ariaChecked = el.getAttribute ? (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true') : false;
-
-                const finalChecked = ('checked' in el && el.checked !== null && el.checked !== undefined) 
-                    ? el.checked 
-                    : (ariaChecked || customSelected ? true : null);
-
-                const finalSelected = ('selected' in el && el.selected !== null && el.selected !== undefined)
-                    ? el.selected
-                    : (customSelected ? true : null);
-
-                const textSource = (tag === 'iframe' && el.contentDocument && el.contentDocument.body) ? el.contentDocument.body : el;
-                return {{
-                    found: true,
-                    kind,
-                    checked: num(finalChecked),
-                    selected: num(finalSelected),
-                    expanded: num(aria === null ? null : aria === 'true'),
-                    disabled: num('disabled' in el ? el.disabled : null),
-                    value: num('value' in el ? String(el.value) : null),
-                    text: num(textSource.innerText ? String(textSource.innerText).trim() : (textSource.textContent ? String(textSource.textContent).trim() : null)),
-                }};
+                return ({READ})(el);
             }})()"#,
             sel = serde_json::to_string(selector)?,
             FIND = FIND_ELEMENT_JS,
+            READ = READ_ELEMENT_STATE_JS,
         );
         let value = self.eval(&script).await?;
         serde_json::from_value::<ElementState>(value)
@@ -2062,7 +2362,7 @@ impl BrowserSession {
                         crossOrigin = true;
                     }}
                     let matchCount = 1;
-                    if (!raw.startsWith('text=') && !raw.startsWith('//') && !raw.starts_with('xpath=')) {{
+                    if (!raw.startsWith('text=') && !raw.startsWith('//') && !raw.startsWith('xpath=')) {{
                         try {{
                             matchCount = document.querySelectorAll(raw).length;
                         }} catch (_) {{
@@ -2317,20 +2617,16 @@ impl BrowserSession {
                     const raw = {sel};
                     const el = {FIND};
                     if (!el) return {{ found: false }};
-                    const tag = (el.tagName || '').toLowerCase();
-                    const isInput = tag === 'input' || tag === 'textarea' || ('value' in el && 'form' in el);
-                    if (!isInput) {{
+                    if (!({IS_WRITABLE})(el)) {{
                         return {{ found: true, writable: false }};
                     }}
-                    el.focus();
-                    const value = {text};
-                    el.value = value;
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    ({SET_VAL})(el, {text});
                     return {{ found: true, writable: true }};
                 }})()"#,
                 sel = serde_json::to_string(selector)?,
                 FIND = FIND_ELEMENT_JS,
+                IS_WRITABLE = IS_WRITABLE_INPUT_JS,
+                SET_VAL = SET_INPUT_VALUE_JS,
                 text = serde_json::to_string(text)?,
             );
             let written = self.eval(&script).await?;
@@ -2345,17 +2641,20 @@ impl BrowserSession {
         }
 
         let mut after = self.read_state(selector).await?;
-        for _ in 0..2 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let again = self.read_state(selector).await?;
-            after = again;
-            let ok = if rich {
-                insertion_ok(&before, &after, text)
+        let is_ok = |st: &ElementState| {
+            if rich {
+                insertion_ok(&before, st, text)
             } else {
-                after.value.as_deref() == Some(text)
-            };
-            if ok {
-                break;
+                st.value.as_deref() == Some(text)
+            }
+        };
+        if !is_ok(&after) {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                after = self.read_state(selector).await?;
+                if is_ok(&after) {
+                    break;
+                }
             }
         }
 
@@ -4057,5 +4356,136 @@ mod tests {
         .unwrap();
         assert!(fld.contains("\"title\""));
         assert!(fld.contains("\"h1\""));
+    }
+
+    /// Verify `page_location`, single-pass `ax_snapshot` (including `max_items=0` short-circuit),
+    /// `click_ref` real readback, and `type_ref` real readback + non-editable refusal on a live page.
+    ///
+    /// Run with: `cargo test -p cua-engine-browser -- --ignored ref_readback_and_page_location_contracts`.
+    #[tokio::test]
+    #[ignore = "launches a real browser"]
+    async fn ref_readback_and_page_location_contracts() {
+        let _slot = temp_slot().await;
+        let binary = find_browser().expect("set CUA_HUB_BROWSER to a Chrome/Edge executable");
+        let html = "<!doctype html><meta charset=utf-8><title>cua ref readback fixture</title>\n\
+             <input id=agree type=checkbox aria-label='Accept terms'>\n\
+             <input id=field aria-label='Username'>\n\
+             <input id=upper aria-label='Uppercase field'>\n\
+             <div id=note contenteditable=true role=textbox aria-label='Rich note'>已有内容 KEEP-ME</div>\n\
+             <button id=plainbtn>Save Draft</button>\n\
+             <script>\n\
+               const up = document.getElementById('upper');\n\
+               up.addEventListener('input', () => { up.value = up.value.toUpperCase(); });\n\
+               // Simulate React controlled-input instance value tracker override.\n\
+               const fld = document.getElementById('field');\n\
+               let shadowVal = '';\n\
+               const nativeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');\n\
+               Object.defineProperty(fld, 'value', {\n\
+                 get() { return nativeDesc.get.call(this); },\n\
+                 set(v) { shadowVal = 'instance-bypass:' + v; nativeDesc.set.call(this, v); },\n\
+                 configurable: true\n\
+               });\n\
+               fld.addEventListener('input', () => { fld.dataset.inputFired = 'yes'; });\n\
+             </script>";
+        let file = std::env::temp_dir().join("cua-ref-readback-fixture.html");
+        std::fs::write(&file, html).unwrap();
+        let url = format!("file:///{}", file.display().to_string().replace('\\', "/"));
+
+        let mut session = launch_with(
+            &binary,
+            LaunchOptions {
+                allow_unsafe_schemes: true,
+                ..Default::default()
+            },
+            80,
+        )
+        .await
+        .expect("launch a real browser");
+        session.navigate(&url).await.unwrap();
+
+        // 1. Lightweight page_location returns URL & title without AX tree.
+        let (loc_url, loc_title) = session.page_location().await.unwrap();
+        assert!(
+            loc_url.contains("cua-ref-readback-fixture.html"),
+            "{loc_url}"
+        );
+        assert_eq!(loc_title, "cua ref readback fixture");
+
+        // 2. ax_snapshot(0, _) skips getFullAXTree cleanly; ax_snapshot(50, _) populates both in one pass.
+        let (empty_cands, empty_text) = session.ax_snapshot(0, 8_000).await.unwrap();
+        assert!(empty_cands.is_empty());
+        assert!(empty_text.is_empty());
+
+        let (cands, ax_text) = session.ax_snapshot(50, 8_000).await.unwrap();
+        assert!(!cands.is_empty(), "expected AX candidates on fixture page");
+        assert!(!ax_text.is_empty(), "expected formatted AX tree");
+
+        let find_ref = |needle: &str| -> String {
+            cands
+                .iter()
+                .find(|c| c.name.contains(needle))
+                .unwrap_or_else(|| panic!("missing candidate `{needle}` in {cands:?}"))
+                .ref_id
+                .clone()
+        };
+
+        // 3. click_ref reports genuine [effect=changed] on checkbox toggle.
+        let agree_ref = find_ref("Accept terms");
+        let clicked = session.click_ref(&agree_ref).await.unwrap();
+        assert!(clicked.contains("[effect=changed]"), "{clicked}");
+        assert!(
+            clicked.contains("checked Some(false)->Some(true)"),
+            "{clicked}"
+        );
+
+        // 4. type_ref verifies input via native prototype setter & dispatches input event.
+        let field_ref = find_ref("Username");
+        let typed = session.type_ref(&field_ref, "alice-2026").await.unwrap();
+        assert!(typed.contains("[verified: value reads as sent]"), "{typed}");
+        let fired = session
+            .eval("document.getElementById('field').dataset.inputFired")
+            .await
+            .unwrap();
+        assert_eq!(fired.as_str(), Some("yes"));
+
+        // 5. type_ref must NOT report fake [verified] when page rewrites value.
+        let upper_ref = find_ref("Uppercase field");
+        let err = session
+            .type_ref(&upper_ref, "abc")
+            .await
+            .expect_err("uppercasing input must fail readback verification");
+        assert!(err.to_string().starts_with("FAILED:"), "{err}");
+        assert!(err.to_string().contains("ABC"), "{err}");
+
+        // 6. type_ref on contenteditable appends via Input.insertText and verifies.
+        let note_ref = find_ref("Rich note");
+        let rich = session
+            .type_ref(&note_ref, " REF-APPENDED-OK")
+            .await
+            .unwrap();
+        assert!(rich.contains("[verified:"), "{rich}");
+        let held = session
+            .read_state("#note")
+            .await
+            .unwrap()
+            .text
+            .unwrap_or_default();
+        assert!(held.contains("KEEP-ME"), "{held}");
+        assert!(held.contains("REF-APPENDED-OK"), "{held}");
+
+        // 7. type_ref on non-editable button must refuse without overwriting textContent.
+        let btn_ref = find_ref("Save Draft");
+        let refuse = session
+            .type_ref(&btn_ref, "OVERWRITE")
+            .await
+            .expect_err("non-editable button must be rejected");
+        assert!(refuse.to_string().contains("neither an input"), "{refuse}");
+        let btn_text = session
+            .eval("document.getElementById('plainbtn').textContent")
+            .await
+            .unwrap();
+        assert_eq!(btn_text.as_str(), Some("Save Draft"));
+
+        let _ = session.close().await;
     }
 }
