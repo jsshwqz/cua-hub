@@ -596,7 +596,9 @@ fn parse_tool_input(input: &Value) -> Result<Action> {
         input[key]
             .as_array()
             .and_then(|a| match (a.first()?.as_i64(), a.get(1)?.as_i64()) {
-                (Some(x), Some(y)) => Some(Point::new(x as i32, y as i32)),
+                (Some(x), Some(y)) => {
+                    Some(Point::new(i32::try_from(x).ok()?, i32::try_from(y).ok()?))
+                }
                 _ => None,
             })
     };
@@ -605,9 +607,12 @@ fn parse_tool_input(input: &Value) -> Result<Action> {
         "screenshot" => Action::Wait { ms: 300 },
         "wait" => {
             let secs = input["duration"].as_f64().unwrap_or(1.0);
-            Action::Wait {
-                ms: (secs * 1000.0) as u64,
-            }
+            let ms = if secs.is_finite() && secs >= 0.0 {
+                (secs * 1000.0).min(60_000.0) as u64
+            } else {
+                0
+            };
+            Action::Wait { ms }
         }
         "mouse_move" => Action::Move {
             to: coord("coordinate")
@@ -644,19 +649,21 @@ fn parse_tool_input(input: &Value) -> Result<Action> {
         },
         "scroll" => {
             let dir = input["scroll_direction"].as_str().unwrap_or("down");
-            let amount = input["scroll_amount"].as_i64().unwrap_or(3) as i32;
+            let raw_amount = input["scroll_amount"].as_i64().unwrap_or(3);
+            let amount = i32::try_from(raw_amount)
+                .map_err(|_| Error::InvalidAction("scroll_amount out of range".into()))?;
             let (dx, dy) = match dir {
-                "up" => (0, -amount),
+                "up" => (0, amount.saturating_neg()),
                 "down" => (0, amount),
-                "left" => (-amount, 0),
+                "left" => (amount.saturating_neg(), 0),
                 "right" => (amount, 0),
                 _ => (0, amount),
             };
             let at = coord("coordinate").unwrap_or(Point::new(0, 0));
             Action::Scroll {
                 at,
-                dx: dx * 3,
-                dy: dy * 3,
+                dx: dx.saturating_mul(3),
+                dy: dy.saturating_mul(3),
             }
         }
         other => {
@@ -952,5 +959,36 @@ mod tests {
             body["messages"][0]["content"][0]["cache_control"]["type"],
             "ephemeral"
         );
+    }
+
+    #[test]
+    fn rejects_overflowing_coords_and_clamps_wait() {
+        let wrap = (1i64 << 32) + 50;
+        assert!(parse_tool_input(&json!({
+            "action": "left_click",
+            "coordinate": [wrap, 100]
+        }))
+        .is_err());
+        assert_eq!(
+            parse_tool_input(&json!({
+                "action": "wait",
+                "duration": 999.0
+            }))
+            .unwrap(),
+            Action::Wait { ms: 60_000 }
+        );
+        assert_eq!(
+            parse_tool_input(&json!({
+                "action": "wait",
+                "duration": -5.0
+            }))
+            .unwrap(),
+            Action::Wait { ms: 0 }
+        );
+        assert!(parse_tool_input(&json!({
+            "action": "scroll",
+            "scroll_amount": i64::MAX
+        }))
+        .is_err());
     }
 }

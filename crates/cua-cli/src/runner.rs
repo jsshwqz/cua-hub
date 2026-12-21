@@ -509,6 +509,8 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
     };
 
     let mut cached_next_frame: Option<(cua_io::Frame, u64)> = None;
+    let mut consecutive_snapshot_errors: u32 = 0;
+    const MAX_SNAPSHOT_ERRORS: u32 = 5;
     for index in 0..opts.max_steps {
         if let Some(sup) = &sup {
             // ✕ pressed: the runner winds down gracefully (audit trail still
@@ -532,9 +534,38 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         let mut step_timings = state::StepTimings::default();
         let capture_start = std::time::Instant::now();
         let (frame, step_before_hash, shot_path_str) = if vision_engine {
-            let (frame, hash) = match cached_next_frame.take() {
-                Some(pair) => pair,
-                None => cua_io::observe_with_hash(opts.max_edge, 80, false)?,
+            let pair = match cached_next_frame.take() {
+                Some(pair) => {
+                    consecutive_snapshot_errors = 0;
+                    Some(pair)
+                }
+                None => loop {
+                    match cua_io::observe_with_hash(opts.max_edge, 80, false) {
+                        Ok(pair) => {
+                            consecutive_snapshot_errors = 0;
+                            break Some(pair);
+                        }
+                        Err(e) => {
+                            consecutive_snapshot_errors += 1;
+                            warn!(
+                                error = %e,
+                                attempt = consecutive_snapshot_errors,
+                                max = MAX_SNAPSHOT_ERRORS,
+                                "snapshot capture failed"
+                            );
+                            if consecutive_snapshot_errors >= MAX_SNAPSHOT_ERRORS {
+                                outcome = Outcome::Failed(format!(
+                                    "snapshot capture failed {MAX_SNAPSHOT_ERRORS} times in a row: {e}"
+                                ));
+                                break None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    }
+                },
+            };
+            let Some((frame, hash)) = pair else {
+                break;
             };
             let shot_path = run_dir.join(format!("step-{index:02}.jpg"));
             std::fs::write(&shot_path, &frame.observation.image)?;
