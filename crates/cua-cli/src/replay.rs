@@ -128,6 +128,8 @@ pub struct ReplayOptions {
     pub dry_run: bool,
     pub yes: bool,
     pub allow_high: bool,
+    /// Named command prefixes pre-approved without setting blunt `allow_high`.
+    pub allow_prefixes: Vec<String>,
     pub max_steps: Option<u32>,
     /// High-risk approval hook (MCP elicitation); `None` keeps the CLI gate.
     pub approver: Option<runner::Approver>,
@@ -215,7 +217,15 @@ pub async fn replay(opts: ReplayOptions) -> Result<ReplayReport> {
             continue;
         }
 
-        if !runner::confirm(action, opts.yes, opts.allow_high, opts.approver.as_ref()).await? {
+        if !runner::confirm_with_prefixes(
+            action,
+            opts.yes,
+            opts.allow_high,
+            &opts.allow_prefixes,
+            opts.approver.as_ref(),
+        )
+        .await?
+        {
             skipped += 1;
             continue;
         }

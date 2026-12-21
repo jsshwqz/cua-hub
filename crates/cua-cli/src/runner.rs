@@ -20,15 +20,43 @@ use tracing::{info, warn};
 /// gates disagreeing about what `yes` buys.
 pub type Approver = cua_core::policy::Approver;
 
+#[cfg(test)]
 pub async fn confirm(
     action: &Action,
     yes: bool,
     allow_high: bool,
     approver: Option<&Approver>,
 ) -> Result<bool> {
-    // One ladder, one implementation. The CLI adds nothing to it: this is the same
-    // gate the browser loop consults before it fires an action.
-    cua_core::policy::confirm(action.risk(), &describe(action), yes, allow_high, approver).await?;
+    confirm_with_prefixes(action, yes, allow_high, &[], approver).await
+}
+
+pub async fn confirm_with_prefixes(
+    action: &Action,
+    yes: bool,
+    allow_high: bool,
+    allow_prefixes: &[String],
+    approver: Option<&Approver>,
+) -> Result<bool> {
+    // Only stated commands (never ones recovered from model reasoning) may
+    // satisfy a named prefix pre-approval.
+    let command = match action {
+        Action::RunCommand {
+            command,
+            from_reasoning: false,
+            ..
+        } => Some(command.as_str()),
+        _ => None,
+    };
+    cua_core::policy::confirm_with_prefixes(
+        action.risk(),
+        command,
+        &describe(action),
+        yes,
+        allow_high,
+        allow_prefixes,
+        approver,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -69,6 +97,8 @@ pub struct RunOptions {
     pub yes: bool,
     /// Permit high-risk actions (destructive commands); never implied by `yes`.
     pub allow_high: bool,
+    /// Named command prefixes pre-approved without setting blunt `allow_high`.
+    pub allow_prefixes: Vec<String>,
     pub dry_run: bool,
     pub engine: Option<EngineKind>,
     pub provider: ProviderArg,
@@ -100,6 +130,7 @@ impl Default for RunOptions {
             max_steps: 20,
             yes: false,
             allow_high: false,
+            allow_prefixes: Vec::new(),
             dry_run: false,
             engine: None,
             provider: ProviderArg::Auto,
@@ -243,7 +274,15 @@ where
         }
 
         // Gate 1: Safety policy confirmation (never bypassed by instant macros).
-        if let Err(e) = confirm(&action, opts.yes, opts.allow_high, opts.approver.as_ref()).await {
+        if let Err(e) = confirm_with_prefixes(
+            &action,
+            opts.yes,
+            opts.allow_high,
+            &opts.allow_prefixes,
+            opts.approver.as_ref(),
+        )
+        .await
+        {
             blocked_actions += 1;
             record.note = Some(format!("declined: {e}"));
             write_record(&mut log_file, &record)?;
@@ -697,7 +736,15 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
             break;
         }
 
-        if !confirm(&action, opts.yes, opts.allow_high, opts.approver.as_ref()).await? {
+        if !confirm_with_prefixes(
+            &action,
+            opts.yes,
+            opts.allow_high,
+            &opts.allow_prefixes,
+            opts.approver.as_ref(),
+        )
+        .await?
+        {
             blocked_actions += 1;
             record.note = Some("skipped: user declined".into());
             write_record(&mut log_file, &record)?;
@@ -1658,5 +1705,30 @@ mod elements_tests {
         assert_eq!(report.plan.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn prefix_preapproval_blocks_reasoning_recovered_commands() {
+        let prefixes = cua_core::policy::parse_allow_prefixes("cargo build");
+        let stated = Action::RunCommand {
+            command: "cargo build --release".to_string(),
+            shell: cua_core::ShellKind::Auto,
+            from_reasoning: false,
+        };
+        assert!(
+            confirm_with_prefixes(&stated, false, false, &prefixes, None)
+                .await
+                .is_ok()
+        );
+        let inferred = Action::RunCommand {
+            command: "cargo build --release".to_string(),
+            shell: cua_core::ShellKind::Auto,
+            from_reasoning: true,
+        };
+        assert!(
+            confirm_with_prefixes(&inferred, false, false, &prefixes, None)
+                .await
+                .is_err()
+        );
     }
 }
