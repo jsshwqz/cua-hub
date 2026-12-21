@@ -270,29 +270,68 @@ pub async fn handle_request_with_profile(request: Value, profile: ToolProfile) -
     tracing::debug!(method, "mcp request");
 
     Some(match method {
-        "initialize" => success_response(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "cua-hub",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": "Tools to see and control this desktop. Prefer accessibility_tree + invoke_control for precise work; use run_task for natural-language goals. Read a window with window_state, then act on the element_index values it returned. Several deterministic actions can be sent at once with then:[{\"do\":\"<tool>\"}]: the chain stops at the first failure and returns one trace plus one fresh observation instead of a round trip per action."
-            }),
-        ),
+        "initialize" => {
+            let mut instructions = "Tools to see and control this desktop. Prefer accessibility_tree + invoke_control for precise work; use run_task for natural-language goals. Read a window with window_state, then act on the element_index values it returned. Several deterministic actions can be sent at once with then:[{\"do\":\"<tool>\"}]: the chain stops at the first failure and returns one trace plus one fresh observation instead of a round trip per action.".to_string();
+            if let Some(notice) = crate::updater::current_update_notice() {
+                instructions.push_str("\n[cua-hub update] ");
+                instructions.push_str(&notice.message);
+            }
+            success_response(
+                id,
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "cua-hub",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": instructions
+                }),
+            )
+        }
         "ping" => success_response(id, json!({})),
         "tools/list" => success_response(id, json!({ "tools": tool_defs_for_profile(profile) })),
         "tools/call" => {
             let params = &request["params"];
             let tool = params["name"].as_str().unwrap_or_default();
             tracing::debug!(tool, "tool call");
-            let result = call_tool(tool, &params["arguments"]).await;
+            let mut result = call_tool(tool, &params["arguments"]).await;
+            if let Some(notice) = crate::updater::take_pending_mcp_notice() {
+                attach_update_notice_to_tool_result(&mut result, &notice);
+            }
             success_response(id, result)
         }
         other => error_response(id, -32601, &format!("method not found: {other}")),
     })
+}
+
+/// Inject a one-shot `_cua_hub_update_notice` into a tool reply without breaking
+/// JSON structure (or append a short text item if the reply is plain text).
+pub(crate) fn attach_update_notice_to_tool_result(
+    result: &mut Value,
+    notice: &crate::updater::UpdateNotice,
+) {
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(first_text) = content
+        .iter_mut()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+    {
+        if let Some(raw) = first_text.get("text").and_then(Value::as_str) {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+                if let Some(obj) = parsed.as_object_mut() {
+                    obj.insert("_cua_hub_update_notice".into(), json!(notice));
+                    first_text["text"] = json!(parsed.to_string());
+                    return;
+                }
+            }
+        }
+    }
+    content.push(json!({
+        "type": "text",
+        "text": format!("[cua-hub update] {}", notice.message)
+    }));
 }
 
 /// Serve MCP over HTTP with an explicit [`ToolProfile`].
