@@ -149,11 +149,11 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Micro-skills, demo recorder, tool discovery (`discover`/`invoke`), plus `list`/`inspect`/`compile`/`run`/`delete`/`record_*`/`retro`/`prune`.",
+            "description": "Skills, recorder, discovery (`discover`/`invoke`), plus `list`/`inspect`/`compile`/`run`/`delete`/`record_*`/`retro`/`prune`/`update`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["discover", "invoke", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status", "retro", "prune"] },
+                    "action": { "type": "string", "enum": ["discover", "invoke", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status", "retro", "prune", "update"] },
                     "query": { "type": "string" },
                     "tool": { "type": "string" },
                     "args": { "type": "object" },
@@ -683,8 +683,20 @@ async fn handle_skill(args: &Value) -> Value {
                 Err(e) => tool_err(e),
             }
         }
+        "update" => {
+            let check_only = args["dry_run"].as_bool().unwrap_or(false);
+            match crate::updater::run_update_structured(check_only, None, false).await {
+                Ok(outcome) => tool_ok(json!({
+                    "ok": true,
+                    "action": "update",
+                    "check_only": check_only,
+                    "outcome": outcome,
+                })),
+                Err(e) => tool_err(format!("update failed: {e}")),
+            }
+        }
         other => tool_err(format!(
-            "unknown skill action `{other}` (expected discover, invoke, list, inspect, compile, run, delete, record_start, record_stop, record_status, retro, or prune)"
+            "unknown skill action `{other}` (expected discover, invoke, list, inspect, compile, run, delete, record_start, record_stop, record_status, retro, prune, or update)"
         )),
     }
 }
@@ -983,5 +995,25 @@ mod tests {
 
         std::env::remove_var("CUA_HUB_DB_PATH");
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn skill_update_action_is_exposed_and_never_panics() {
+        let defs = super_tool_defs();
+        let skill_def = defs.iter().find(|d| d["name"] == "skill").unwrap();
+        let actions = skill_def["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(
+            actions.iter().any(|v| v.as_str() == Some("update")),
+            "skill enum must expose `update`"
+        );
+        // Verify unknown action error mentions `update` without touching the network.
+        let bad = handle_skill(&json!({ "action": "bogus_xyz" })).await;
+        assert_eq!(bad["isError"], true);
+        assert!(bad["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("update"));
     }
 }
