@@ -44,3 +44,26 @@ jobs:
 
       - name: Build release
         run: cargo build --release
+
+  manifests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Validate release manifests
+        run: node scripts/validate-a7s-manifests.mjs
+
+      - name: Test npm wrapper
+        working-directory: npm/cua-hub
+        run: node --test test/wrapper.test.mjs
+
+      - name: Check and test DSH plugin
+        working-directory: integrations/dsh-plugin
+        run: |
+          npm run check
+          npm test
+
