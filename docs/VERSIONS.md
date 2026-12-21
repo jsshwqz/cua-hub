@@ -1,6 +1,6 @@
 # 仓库内的版本对照与演进历史
 
-本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.8` 的核心版本演进里程碑。
+本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.9` 的核心版本演进里程碑。
 
 ---
 
@@ -22,6 +22,7 @@
 
 | 版本 | 发布日期 | 核心技术里程碑与重大特性 |
 | :--- | :--- | :--- |
+| **v0.3.9** | 2026-12-21 | **自更新解压子进程 stdio 隔离与 Windows 无黑框加固（PR #116）**：`extract_archive` 强制 `Stdio::null()` 隔离 `stdin`/`stdout`、捕获 `stderr` 报错并在 Windows 启用 `CREATE_NO_WINDOW`，经 `windows-latest` `.zip` 与 Ubuntu `.tar.gz` 双平台真实解压单测通过。 |
 | **v0.3.8** | 2026-12-21 | **Agent 内手动检查/一键热更新（PR #114，零新增 MCP 工具）**：新增零 `stdout` 污染的 `updater::run_update_structured()`，在 `skill` 工具内新增 `action="update"`（`dry_run: true` 仅检查、`false` 自动校验 `SHA256SUMS.txt` 热替换并同步已装 `SKILL.md`），MCP `initialize` 与 DSH 插件 `cua_hub_skill` 同步支持 `retro`/`prune`/`update`。 |
 | **v0.3.7** | 2026-12-21 | **多 Agent 可靠自更新与可见更新通知（PR #112，零新增 MCP 工具）**：按可执行文件路径隔离 `~/.cua-hub/update-state.json` 与锁文件并共享 15m 最新标签缓存；免 API 限流 302 探测 + 20s/120s 硬超时 + 强制 `SHA256SUMS.txt` + 1h 正常/15m 失败退避；修复 Windows Git Bash `tar` 解 `.zip` 失败（`System32\tar.exe` + PowerShell `Expand-Archive` 兜底）与连续热替换 `.old` 锁冲突；通过 MCP `initialize` / 单次 `_cua_hub_update_notice`、`cua-hub doctor` 与 Windows 托盘徽标显式呈现更新状态，Skill 同步新增 `.cursor/skills/cua-hub`。 |
 | **v0.3.6** | 2026-12-21 | **2026 主流 CUA 对齐、零等待安全弹窗快通与零 Token 复盘（PR #106–#110，零新增 MCP 工具）**：全链路 Unicode Bidi 防注入净化、浏览器域名白名单/HTTPS 策略与分级应用授权+TTL；浏览器非消耗 `state_changes` 侧信道与 `root_ref`/`query` 局部子树感知（真 Chrome 验证）；`run_flow` `auto_dialogs` 安全重复弹窗零等待快通与本机 Ollama/LM Studio 免 Key System 1 快脑解封；原生 `Action::Zoom` 局部高分放大、Anthropic `computer_20260801`、OpenAI Responses API 与 Google Gemini GA 视觉适配器；有界 SQLite 自动裁剪（`prune_stale`）与零 LLM Token 复盘诊断（`skill(action="retro"|"prune")` / `cua-hub retro`）。 |

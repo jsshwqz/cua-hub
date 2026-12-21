@@ -4,6 +4,12 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.3.9 — 2026-12-21
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本完成 Windows / Unix 自更新解压子进程 stdio 隔离与无黑框加固（PR #116）。
+
+- **自更新解压子进程 stdio 隔离与 Windows 防闪黑框（`updater.rs`）**：`extract_archive` 统一经由 `run_extract_cmd` 执行（`stdin`/`stdout` 强制 `Stdio::null()`，`stderr` 管道采集报错摘要，Windows 附加 `CREATE_NO_WINDOW` 标志），彻底杜绝 Windows 后台自更新时 `tar.exe` / PowerShell 向 MCP stdio 管道泄漏字符或弹出控制台黑框的风险；新增跨平台 `extract_archive_unpacks_release_bundle_silently` 单元测试并在 `windows-latest` 与 `ubuntu-24.04` 双平台 CI 实跑验证。
+
 ## 0.3.8 — 2026-12-21
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本新增 Agent 对话内直接手动检查/一键热更新入口（PR #114，零新增 MCP 工具），与 `v0.3.7` 的多 Agent 自动更新与可见提醒形成完整双保险。
