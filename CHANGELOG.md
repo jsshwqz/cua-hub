@@ -14,7 +14,7 @@
 
 ## 0.3.2 — 2026-12-17
 
-> **分发状态**：仍仅通过 **GitHub Releases** 发布；npm 注册表上的 `cua-hub` 仍为 `0.2.7`，`npx cua-hub` 不会获取本版本。已安装 `v0.3.1` 的用户会由后台自动更新到 `v0.3.2`，重启服务后生效（也可手动 `cua-hub update` 后重启）。
+> **分发状态**：2026-12-17 首发时仅通过 **GitHub Releases** 发布（当时 npm 注册表仍停留在 `0.2.7`）；2026-12-20 已补发 `cua-hub@0.3.2`、`dsh-plugin-cua-hub@0.3.2` 及 Official MCP Registry `io.github.jsshwqz/cua-hub@0.3.2`（现已被 `v0.3.3` 覆盖）。已安装 `v0.3.1` 的用户会由后台自动更新，重启服务后生效（也可手动 `cua-hub update` 后重启）。
 
 - **修复普通运行时桌面再次出现旧版长条**：此前 `serve` / MCP / CLI 的普通输入动作会走 `ensure_for_input()` 隐式创建并显示旧版完整顶部监督条 `CUA_Supervise_Bar`。0.2.6 新增的零遮挡极光 HUD 虽已接管提示，但这条旧路径没有停用，导致旧长条在新版本中复现。现改为隐式 `InputOnly` 挂载只启用本机热键/抢占钩子与被动极光 HUD，旧监督条保持休眠且初始不调用 `ShowWindow`，不会首帧闪烁；只有显式 `--supervise`、录制、托盘菜单/`Ctrl+Alt+O` 或 `show-bar` 请求才显示完整控制条。普通桌面操作仅保留穿透 HUD，不再弹出长条。
 
