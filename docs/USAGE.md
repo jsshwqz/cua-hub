@@ -1,8 +1,8 @@
-# cua-hub 完整使用手册 (v0.3.4)
+# cua-hub 完整使用手册 (v0.3.5)
 
 本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
-> **发布状态声明（2026-12-21）**：`v0.3.4` 通过 GitHub Releases、npm 与 Official MCP Registry 同步分发，`npx -y cua-hub serve --tools super` 即可使用。已安装旧版的用户会由后台自动更新，重启后生效。
+> **发布状态声明（2026-12-21）**：`v0.3.5` 通过 GitHub Releases、npm 与 Official MCP Registry 同步分发，`npx -y cua-hub serve --tools super` 即可使用。已安装旧版的用户会由后台自动更新，重启后生效。
 
 ---
 
@@ -24,9 +24,9 @@
 
 前往 [Releases 页面](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应平台压缩包并加入系统 `PATH`：
 
-- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.3.4.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
-- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.3.4.tar.gz` → `tar -xzf cua-hub-linux-x64-0.3.4.tar.gz && sudo mv cua-hub /usr/local/bin/`
-- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.3.4.tar.gz` 或 `cua-hub-macos-x64-0.3.4.tar.gz`
+- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.3.5.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
+- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.3.5.tar.gz` → `tar -xzf cua-hub-linux-x64-0.3.5.tar.gz && sudo mv cua-hub /usr/local/bin/`
+- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.3.5.tar.gz` 或 `cua-hub-macos-x64-0.3.5.tar.gz`
 
 ### 一键本地自更新与标准 Skill 同步 (`update`)
 

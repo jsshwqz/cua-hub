@@ -1,6 +1,6 @@
 # 仓库内的版本对照与演进历史
 
-本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.4` 的核心版本演进里程碑。
+本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.3.5` 的核心版本演进里程碑。
 
 ---
 
@@ -22,6 +22,7 @@
 
 | 版本 | 发布日期 | 核心技术里程碑与重大特性 |
 | :--- | :--- | :--- |
+| **v0.3.5** | 2026-12-21 | **浏览器单趟感知与真回读、桌面/Flow 载荷瘦身与 Diff 提速（PR #102–#104）**：`page_location()` + 单趟 `ax_snapshot()` 消除双倍 `getFullAXTree` 与多余 `candidates`；`click_ref`/`type_ref` 接入真实回读、原生原型 setter 与非可写控件拒绝；修复 `click()` 中 `raw.starts_with` JS 拼写错与 `secret_env` 失败错误脱敏；`run_flow` 新增 `{{extracted.*}}` 安全数据插值、`observe_after` 补 `interactive_only: true` 并精简非零 `timings`；`window_state` 去掉非落盘/差分样板噪音；`elements::unified_diff` 首尾裁剪 + `< 70%` 门限；工作区零 Cargo 警告，`publish-npm.yml` 等待延至 240s。 |
 | **v0.3.4** | 2026-12-21 | **点名命令前缀预批准、视觉越界防护与 CI 守卫加固**：新增 `--allow-prefix` / `CUA_HUB_ALLOW_PREFIXES`（完整 token 边界、拒元字符/穿越/包装器与思维链来源）；视觉解析器改用 `try_from` 防整数回绕并钳制 `wait` 60s，`runner.rs` 截图失败 5 次重试熔断；非 Windows `launch_app` 改报 `Error::Unsupported`；升级 `xcap 0.10.1`、`actions/setup-node@v7` 并在 `ci.yml` 增加 `manifests` 守卫任务。 |
 | **v0.3.3** | 2026-12-21 | **`skill` 动态发现、工具预算守卫与 Agent Plugins 1.1.0**：`--tools super` 保持 8 入口，新增 `discover`/`invoke` 按需搜索并调用全部 52 个原子工具；三档封顶 `8 / 18 / 60` 与 schema 字符预算守卫；新增根目录 `plugin.json`/`mcp.json` 与 `scripts/validate-a7s-manifests.mjs`。GitHub Releases、npm 与 Official MCP Registry 同步发布。 |
 | **v0.3.2** | 2026-12-17 | **修复旧版监督条复现**：普通 `InputOnly` 挂载只启用热键/抢占钩子与穿透极光 HUD，旧版顶部控制条保持休眠不闪烁，仅显式 `--supervise`/录制/`Ctrl+Alt+O` 时弹出。（2026-12-20 补发 npm 与 MCP Registry，现已被 `v0.3.3` 覆盖。） |
