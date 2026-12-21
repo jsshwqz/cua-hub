@@ -185,9 +185,7 @@ pub fn launch_app(app: &str, timeout_ms: u64) -> Result<LaunchOutcome> {
     #[cfg(not(windows))]
     {
         let _ = timeout_ms;
-        Err(Error::InvalidAction(
-            "launch_app is only implemented on Windows".into(),
-        ))
+        launch_unimplemented()
     }
 
     #[cfg(windows)]
@@ -271,6 +269,13 @@ pub fn launch_app(app: &str, timeout_ms: u64) -> Result<LaunchOutcome> {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     }
+}
+
+#[cfg(not(windows))]
+fn launch_unimplemented() -> Result<LaunchOutcome> {
+    Err(Error::Unsupported(
+        "launch_app is only implemented on Windows".into(),
+    ))
 }
 
 /// Exact name match first, then an `.exe`/`.lnk` path on disk, then a unique
@@ -674,5 +679,15 @@ mod tests {
         assert_eq!(file_stem("C:/Windows/notepad.exe"), "notepad");
         assert_eq!(file_stem("FreeCAD 1.0.lnk"), "FreeCAD 1.0");
         assert_eq!(file_stem("plain"), "plain");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn launch_unimplemented_reports_unsupported() {
+        let err = launch_unimplemented().expect_err("non-Windows launch must fail");
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected Error::Unsupported so callers do not retry, got: {err:?}"
+        );
     }
 }
