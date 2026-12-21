@@ -40,7 +40,7 @@
 | 能力维度 | 关键特性 | 工程价值 |
 | :--- | :--- | :--- |
 | **极速底层热路径** | 零像素显示指标、去重截屏（`3→1`）、线程局部 UIA 复用 & 窗口直达、单次 `SendInput` 批量注入 | 桌面控件与高频键鼠操作提速 **3×～20×**，Console/MCP 后台 CPU 降 **70%+**。 |
-| **System 1/2 & 多动作浏览器** | Text-First 按需截图、`f0-N` `ref_id` 直连、单轮 4 步预测执行、可选 System 1 快慢脑 + PromptCache | 浏览器任务提速 **3×～5×**，Token 成本直降 **60%～80%**；支持 `browser_fill_form` / `browser_extract` / 8-URL 并发提取。 |
+| **System 1/2 & 多动作浏览器** | Text-First 按需截图、`f0-N` `ref_id` 直连、单轮 4 步预测执行、可选 System 1 快慢脑 + PromptCache | 浏览器任务提速 **3×～5×**，Token 成本直降 **60%～80%**；支持 `browser_fill_form` / `browser_extract` / 8-URL 后台多标签批量提取。 |
 | **8 工具极速面 & 本地自愈 `run_flow`** | `--tools super`（8 正交超级工具，Schema < 1.8k Tokens）+ `run_flow` 单次 1–30 步混合工作流 + 三级零 Token 本地自愈（`self_heal`） + `data/snapshots/` 大树自动落盘 | 往返次数直降 **5×～10×**，Prompt 成本省 **80%+**；控件微改版自动靠 `element_cache` / 锚点模糊匹配 / `rel_xy` 毫秒级恢复（内置高危按钮熔断守卫）。 |
 | **人类演示录制 → 零模型微技能** | `Ctrl+Alt+R` / 控制条 `[● 录制]/[■ 停止]` / MCP `skill(record_start/stop)` 实时采集键鼠与弹窗 UIA 语义，一键编译为带 `{{param}}` 默认值的 `run_flow` 微技能 | 人类演示 10 秒即可教会 AI 复杂行业软件宏操作；密码框自动转 `secret_env`；复跑 **0 LLM 调用、0 Token**。 |
 | **标准 Skill 与一键更新** | 原生提供 `skills/cua-hub/SKILL.md` + `.claude-plugin/plugin.json` + `cua-hub update`（`SHA256SUMS.txt` 校验） | 一套仓库兼容各大 Skill/Plugin 市场；支持 Windows `.old` 安全热替换并同步更新本机 Skill。 |
@@ -180,8 +180,8 @@ cua-hub console --bind 127.0.0.1:8787
    - **人演一次，AI 批量复跑**：遇到复杂元器件宏放置或固定网络模板，调用 `skill { action: "record_start", name: "motor_loop" }`（自动切人工控锁死防抢），人工操作 10 秒后按 `Ctrl+Alt+R`，再调 `skill { action: "record_stop" }` 即固化为带 `{{param}}` 与 `rel_xy` 本地自愈的微技能，AI 随后可零 Token 循环生成数十路回路。
 2. **已登录企业内网 / Web 系统无感取数（`cdp_attach` + `secret_env`）**：
    - 通过 `browser { action: "open", transport: "cdp_attach", cdp_url: "http://127.0.0.1:9222" }` 附着用户当前浏览器，配合 `run_flow` 内置 `fill_form`（口令全程走 `secret_env` 零上下文暴露）+ `extract { mode: "tables" }`，单次往返直出结构化表格 JSON，关闭会话只解绑不关用户标签页。
-3. **后台多页并发调研（`extract` `mode: "batch"`）**：
-   - 一次传入最多 8 个文档/商品/工单 URL，后台独立标签并发抽取结构化文本或表格，不抢占前台焦点。
+3. **后台多页批量调研（`extract` `mode: "batch"`）**：
+   - 一次传入最多 8 个文档/商品/工单 URL，在隔离后台标签页顺序批量抽取结构化文本或表格，不抢占前台焦点。
 4. **验证码 / 2FA / 支付墙安全交接（`pause_for_human`）**：
    - 在 `run_flow` 关键认证节点前声明 `{ "op": "pause_for_human", "reason": "请完成扫码或二步验证" }`，流程安全挂起并返回 `resume_token`；用户完成后调 `human { action: "resume_chain", resume_token }` 从断点紧接续跑。
 
@@ -222,7 +222,7 @@ cua-hub console --bind 127.0.0.1:8787
 - **`browser_click`** `[core]` / **`browser_type`** `[core]`：滚动对齐、遮挡检查、`secret_env` 无痕输入与唯一命中自愈缓存。
 - **`browser_fill_form`** `[core]`：单次往返批量填写多个表单字段（支持 `ref_id`、`selector` 与 `secret_env`）。
 - **`browser_extract`** `[core]`：免截图单次 CDP 抽取结构化 JSON（`tables`、`fields`、`links`、`text`）。
-- `browser_batch_extract`：在隔离后台标签页并发提取最多 8 个 URL 的结构化数据，不干扰原标签。
+- `browser_batch_extract`：在隔离后台标签页顺序批量提取最多 8 个 URL 的结构化数据，不干扰原标签。
 - `browser_navigate`：经安全 Scheme 门禁校验的自适应快加载页面跳转。
 - `browser_console` / `browser_network`：读取最近 3 次导航环形缓冲区内的控制台日志与脱敏网络事件。
 
