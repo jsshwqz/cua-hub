@@ -94,6 +94,7 @@ pub struct PausedFlow {
     pub steps: Vec<Value>,
     pub next_index: usize,
     pub reason: String,
+    pub extracted: HashMap<String, Value>,
 }
 
 /// Unified semantic selector accepted by `run_flow` across desktop UIA/AT-SPI and browser CDP.
@@ -328,7 +329,146 @@ pub async fn resume_flow(args: &Value) -> Value {
         resume_args["session_id"] = json!(sid);
     }
     let _ = prev_reason;
-    run_flow(&resume_args).await
+    run_flow_with_extracted(&resume_args, paused.extracted).await
+}
+
+fn lookup_extracted_path(extracted: &HashMap<String, Value>, path: &str) -> Option<String> {
+    let mut parts = path.split('.').filter(|s| !s.is_empty());
+    let root = parts.next()?;
+    let mut cur = extracted.get(root)?;
+    for seg in parts {
+        cur = match cur {
+            Value::Object(map) => map.get(seg)?,
+            Value::Array(arr) => arr.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    match cur {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn resolve_extracted_templates(
+    input: &str,
+    extracted: &HashMap<String, Value>,
+) -> std::result::Result<String, String> {
+    const PREFIX: &str = "{{extracted.";
+    if !input.contains(PREFIX) {
+        return Ok(input.to_string());
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + PREFIX.len()..];
+        let Some(end) = after_prefix.find("}}") else {
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let path = after_prefix[..end].trim();
+        let resolved = lookup_extracted_path(extracted, path).ok_or_else(|| {
+            format!("unresolved template `{{{{extracted.{path}}}}}` in flow step")
+        })?;
+        out.push_str(&resolved);
+        rest = &after_prefix[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Interpolate `{{extracted.<path>}}` strictly into safe data fields (`text`, `value`,
+/// `text_contains`, `url_contains`, and `fields[*].{text,value}` when no `secret_env` is set).
+/// Control-flow and privilege fields (`op`, `selector`, `combo`, `url`, `secret_env`,
+/// `window`, `session_id`, `allow_unsafe_schemes`) are never interpolated so untrusted
+/// page/control text cannot redirect actions or widen permissions.
+fn interpolate_extracted_step(
+    step: &Value,
+    extracted: &HashMap<String, Value>,
+) -> std::result::Result<Value, String> {
+    let Some(obj) = step.as_object() else {
+        return Ok(step.clone());
+    };
+    let has_secret_env = obj
+        .get("secret_env")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let mut cloned: Option<serde_json::Map<String, Value>> = None;
+
+    for key in ["text", "value", "text_contains", "url_contains"] {
+        if has_secret_env && matches!(key, "text" | "value") {
+            continue;
+        }
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            if raw.contains("{{extracted.") {
+                let resolved = resolve_extracted_templates(raw, extracted)?;
+                cloned
+                    .get_or_insert_with(|| obj.clone())
+                    .insert(key.to_string(), json!(resolved));
+            }
+        }
+    }
+
+    if let Some(fields) = obj.get("fields").and_then(Value::as_array) {
+        let mut new_fields: Option<Vec<Value>> = None;
+        for (i, field) in fields.iter().enumerate() {
+            let Some(fobj) = field.as_object() else {
+                continue;
+            };
+            let field_secret = fobj
+                .get("secret_env")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if field_secret {
+                continue;
+            }
+            for key in ["text", "value"] {
+                if let Some(raw) = fobj.get(key).and_then(Value::as_str) {
+                    if raw.contains("{{extracted.") {
+                        let resolved = resolve_extracted_templates(raw, extracted)?;
+                        let arr = new_fields.get_or_insert_with(|| fields.clone());
+                        if let Some(m) = arr[i].as_object_mut() {
+                            m.insert(key.to_string(), json!(resolved));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(arr) = new_fields {
+            cloned
+                .get_or_insert_with(|| obj.clone())
+                .insert("fields".to_string(), Value::Array(arr));
+        }
+    }
+
+    Ok(match cloned {
+        Some(map) => Value::Object(map),
+        None => step.clone(),
+    })
+}
+
+fn compact_step_timings(t: &cua_core::state::StepTimings) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    if t.capture_ms > 0 {
+        map.insert("capture_ms".into(), json!(t.capture_ms));
+    }
+    if t.resolve_ms > 0 {
+        map.insert("resolve_ms".into(), json!(t.resolve_ms));
+    }
+    if t.inject_ms > 0 {
+        map.insert("inject_ms".into(), json!(t.inject_ms));
+    }
+    if t.settle_ms > 0 {
+        map.insert("settle_ms".into(), json!(t.settle_ms));
+    }
+    if t.verify_ms > 0 {
+        map.insert("verify_ms".into(), json!(t.verify_ms));
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
 }
 
 fn result_text(res: &Value) -> String {
@@ -350,6 +490,10 @@ fn is_err(res: &Value) -> bool {
 
 /// Execute a declarative multi-step workflow (`run_flow`).
 pub async fn run_flow(args: &Value) -> Value {
+    run_flow_with_extracted(args, HashMap::new()).await
+}
+
+async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String, Value>) -> Value {
     let Some(steps_arr) = args["steps"].as_array() else {
         return tool_err("`run_flow` requires a non-empty `steps` array");
     };
@@ -412,7 +556,7 @@ pub async fn run_flow(args: &Value) -> Value {
 
     let started = Instant::now();
     let mut ledger_steps: Vec<Value> = Vec::with_capacity(steps_arr.len());
-    let mut extracted: HashMap<String, Value> = HashMap::new();
+    let mut extracted: HashMap<String, Value> = initial_extracted;
     let mut verified_effects: usize = 0;
     let mut healed_steps: usize = 0;
     let mut failed: Option<(usize, String)> = None;
@@ -441,6 +585,7 @@ pub async fn run_flow(args: &Value) -> Value {
                 steps: steps_arr.clone(),
                 next_index: idx,
                 reason: reason.to_string(),
+                extracted: extracted.clone(),
             });
             return tool_err(json!({
                 "ok": false,
@@ -508,6 +653,7 @@ pub async fn run_flow(args: &Value) -> Value {
                 steps: steps_arr.clone(),
                 next_index: idx + 1,
                 reason: reason.clone(),
+                extracted: extracted.clone(),
             });
             ledger_steps.push(json!({
                 "step": idx,
@@ -533,19 +679,24 @@ pub async fn run_flow(args: &Value) -> Value {
 
         super::tools_desktop::reset_step_resolve_ms();
         let exec_start = Instant::now();
-        let res = execute_flow_step(
-            &op,
-            step,
-            step_win.as_ref(),
-            step_sid.as_deref(),
-            step_obs.as_deref(),
-            step_bg,
-            step_heal,
-            &mut extracted,
-            &mut active_window,
-            &mut active_session,
-        )
-        .await;
+        let res = match interpolate_extracted_step(step, &extracted) {
+            Ok(resolved_step) => {
+                execute_flow_step(
+                    &op,
+                    &resolved_step,
+                    step_win.as_ref(),
+                    step_sid.as_deref(),
+                    step_obs.as_deref(),
+                    step_bg,
+                    step_heal,
+                    &mut extracted,
+                    &mut active_window,
+                    &mut active_session,
+                )
+                .await
+            }
+            Err(msg) => tool_err(msg),
+        };
         let exec_ms = exec_start.elapsed().as_millis() as u64;
         let resolve_ms = super::tools_desktop::take_step_resolve_ms().min(exec_ms);
         step_timings.resolve_ms = resolve_ms;
@@ -573,8 +724,10 @@ pub async fn run_flow(args: &Value) -> Value {
             "op": op,
             "ok": ok,
             "detail": compact_detail,
-            "timings": step_timings,
         });
+        if let Some(timings_obj) = compact_step_timings(&step_timings) {
+            step_entry["timings"] = timings_obj;
+        }
         if healed {
             step_entry["healed"] = json!(true);
         }
@@ -626,6 +779,7 @@ pub async fn run_flow(args: &Value) -> Value {
                     "window": win,
                     "include_screenshot": false,
                     "include_text": true,
+                    "interactive_only": true,
                     "max_nodes": 120
                 }),
             )
@@ -2567,5 +2721,68 @@ mod tests {
         // Non-matching filter returns None so no stray Return key is leaked.
         assert!(pick_matching_dialog(&dialogs, Some("Print")).is_none());
         assert!(pick_matching_dialog(&[], None).is_none());
+    }
+
+    #[test]
+    fn extracted_template_interpolation_resolves_data_fields_and_blocks_control_fields() {
+        let mut extracted = HashMap::new();
+        extracted.insert("clipboard".into(), json!("ORD-2026-88"));
+        extracted.insert(
+            "order".into(),
+            json!({
+                "ok": true,
+                "data": {
+                    "items": [{ "sku": "PLC-1200", "qty": 4 }]
+                }
+            }),
+        );
+
+        let step = json!({
+            "op": "type",
+            "selector": "{{extracted.clipboard}}",
+            "url": "https://example.com/{{extracted.clipboard}}",
+            "combo": "{{extracted.clipboard}}",
+            "text": "Order {{extracted.clipboard}} -> {{extracted.order.data.items.0.sku}} x{{extracted.order.data.items.0.qty}}",
+            "text_contains": "{{extracted.clipboard}}",
+            "fields": [
+                { "selector": "#sku", "text": "{{extracted.order.data.items.0.sku}}" },
+                { "selector": "#pw", "secret_env": "APP_PASS", "text": "{{extracted.clipboard}}" }
+            ]
+        });
+
+        let resolved = interpolate_extracted_step(&step, &extracted).unwrap();
+        // Safe data fields are interpolated.
+        assert_eq!(resolved["text"], "Order ORD-2026-88 -> PLC-1200 x4");
+        assert_eq!(resolved["text_contains"], "ORD-2026-88");
+        assert_eq!(resolved["fields"][0]["text"], "PLC-1200");
+        // Control-flow, navigation, hotkey, and secret_env fields are strictly untouched.
+        assert_eq!(resolved["selector"], "{{extracted.clipboard}}");
+        assert_eq!(
+            resolved["url"],
+            "https://example.com/{{extracted.clipboard}}"
+        );
+        assert_eq!(resolved["combo"], "{{extracted.clipboard}}");
+        assert_eq!(resolved["fields"][1]["text"], "{{extracted.clipboard}}");
+
+        // Unresolved template errors cleanly rather than silently typing placeholder text.
+        let missing = json!({ "op": "type", "text": "ID={{extracted.nonexistent}}" });
+        let err = interpolate_extracted_step(&missing, &extracted).unwrap_err();
+        assert!(err.contains("extracted.nonexistent"), "{err}");
+    }
+
+    #[test]
+    fn compact_step_timings_omits_zero_fields() {
+        let zero = cua_core::state::StepTimings::default();
+        assert!(compact_step_timings(&zero).is_none());
+
+        let partial = cua_core::state::StepTimings {
+            inject_ms: 17,
+            settle_ms: 40,
+            ..Default::default()
+        };
+        assert_eq!(
+            compact_step_timings(&partial),
+            Some(json!({ "inject_ms": 17, "settle_ms": 40 }))
+        );
     }
 }
