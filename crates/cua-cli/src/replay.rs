@@ -189,7 +189,8 @@ pub async fn replay(opts: ReplayOptions) -> Result<ReplayReport> {
             Action::Done { .. }
             | Action::Fail { .. }
             | Action::CallUser { .. }
-            | Action::Screenshot => {
+            | Action::Screenshot
+            | Action::Zoom { .. } => {
                 skipped += 1;
                 continue;
             }

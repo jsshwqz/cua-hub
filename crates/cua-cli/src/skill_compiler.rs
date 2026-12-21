@@ -155,6 +155,7 @@ pub fn compile_from_steps_jsonl(
                 | Action::Fail { .. }
                 | Action::CallUser { .. }
                 | Action::Screenshot
+                | Action::Zoom { .. }
         ) {
             continue;
         }

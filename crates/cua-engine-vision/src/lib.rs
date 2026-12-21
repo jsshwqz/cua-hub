@@ -1,9 +1,14 @@
-//! Vision-language-model engines: Anthropic Computer Use and any
-//! OpenAI-compatible chat-completions gateway.
+//! Vision-language-model engines: Anthropic Computer Use (`computer_20260801` /
+//! `computer_20250124`), OpenAI Chat Completions & Responses API native `computer`,
+//! and Google Gemini GA `computer_use`.
 
+pub mod gemini;
 pub mod openai;
 
-pub use openai::{parse_action, OpenAiConfig, OpenAiVisionEngine};
+pub use gemini::{GeminiConfig, GeminiEnvironment, GeminiVisionEngine};
+pub use openai::{
+    parse_action, parse_responses_computer_output, OpenAiApiMode, OpenAiConfig, OpenAiVisionEngine,
+};
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -16,7 +21,46 @@ use cua_core::{
 use serde_json::{json, Value};
 
 const API_VERSION: &str = "2023-06-01";
-const COMPUTER_BETA: &str = "computer-use-2025-01-24";
+const COMPUTER_BETA_20250124: &str = "computer-use-2025-01-24";
+const COMPUTER_BETA_20260801: &str = "computer-use-2026-08-01";
+
+/// Anthropic Computer Use protocol generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnthropicComputerProtocol {
+    /// Latest toolset (`computer_20260801`, `enable_zoom: true`, halt-on-first-error batching).
+    #[default]
+    V20260801,
+    /// Legacy protocol (`computer_20250124`) for older models or gateways.
+    V20250124,
+}
+
+impl AnthropicComputerProtocol {
+    pub fn from_env() -> Self {
+        match std::env::var("CUA_HUB_ANTHROPIC_COMPUTER_BETA")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "computer-use-2025-01-24" | "20250124" | "legacy" => Self::V20250124,
+            _ => Self::V20260801,
+        }
+    }
+
+    pub fn beta_header(self) -> &'static str {
+        match self {
+            Self::V20260801 => COMPUTER_BETA_20260801,
+            Self::V20250124 => COMPUTER_BETA_20250124,
+        }
+    }
+
+    pub fn tool_type(self) -> &'static str {
+        match self {
+            Self::V20260801 => "computer_20260801",
+            Self::V20250124 => "computer_20250124",
+        }
+    }
+}
 
 /// Context management policy across multi-step vision loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,7 +111,7 @@ impl AnthropicConfig {
             api_key,
             base_url: std::env::var("ANTHROPIC_BASE_URL")
                 .unwrap_or_else(|_| "https://api.anthropic.com".into()),
-            model: std::env::var("CUA_HUB_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".into()),
+            model: std::env::var("CUA_HUB_MODEL").unwrap_or_else(|_| "claude-sonnet-4-6".into()),
             max_tokens: 2048,
         })
     }
@@ -141,6 +185,7 @@ pub struct AnthropicProvider {
     /// Result note for the tool use we just executed.
     pending_note: Option<String>,
     started: bool,
+    protocol: AnthropicComputerProtocol,
     context_strategy: ContextStrategy,
     usage: EngineTokenUsage,
 }
@@ -161,9 +206,15 @@ impl AnthropicProvider {
             failed: Vec::new(),
             pending_note: None,
             started: false,
+            protocol: AnthropicComputerProtocol::from_env(),
             context_strategy: ContextStrategy::from_env(),
             usage: EngineTokenUsage::default(),
         }
+    }
+
+    pub fn with_protocol(mut self, protocol: AnthropicComputerProtocol) -> Self {
+        self.protocol = protocol;
+        self
     }
 
     pub fn with_context_strategy(mut self, strategy: ContextStrategy) -> Self {
@@ -348,11 +399,17 @@ impl AnthropicProvider {
                 "content": content
             }));
         }
+        let had_failure = !failed.is_empty();
         for id in skipped {
+            let reason = if had_failure {
+                "Not executed: an earlier action in this turn failed."
+            } else {
+                "skipped: only one action per step is executed"
+            };
             blocks.push(json!({
                 "type": "tool_result",
                 "tool_use_id": id,
-                "content": "skipped: only one action per step is executed"
+                "content": reason
             }));
         }
         for (id, reason) in failed {
@@ -418,17 +475,21 @@ impl AnthropicProvider {
                 }
             }
         }
+        let mut tool = json!({
+            "type": self.protocol.tool_type(),
+            "name": "computer",
+            "display_width_px": self.display.0,
+            "display_height_px": self.display.1,
+            "display_number": 1
+        });
+        if self.protocol == AnthropicComputerProtocol::V20260801 {
+            tool["enable_zoom"] = json!(true);
+        }
         json!({
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
             "system": system,
-            "tools": [{
-                "type": "computer_20250124",
-                "name": "computer",
-                "display_width_px": self.display.0,
-                "display_height_px": self.display.1,
-                "display_number": 1
-            }],
+            "tools": [tool],
             "messages": messages
         })
     }
@@ -442,7 +503,7 @@ impl AnthropicProvider {
                 .post(&url)
                 .header("x-api-key", &self.config.api_key)
                 .header("anthropic-version", API_VERSION)
-                .header("anthropic-beta", COMPUTER_BETA)
+                .header("anthropic-beta", self.protocol.beta_header())
                 .json(body)
                 .send()
                 .await;
@@ -664,6 +725,47 @@ fn parse_tool_input(input: &Value) -> Result<Action> {
                 at,
                 dx: dx.saturating_mul(3),
                 dy: dy.saturating_mul(3),
+            }
+        }
+        "zoom" => {
+            let region = input["region"].as_array().ok_or_else(|| {
+                Error::InvalidAction("zoom requires `region: [x1, y1, x2, y2]`".into())
+            })?;
+            if region.len() != 4 {
+                return Err(Error::InvalidAction(
+                    "zoom `region` must contain exactly 4 coordinates [x1, y1, x2, y2]".into(),
+                ));
+            }
+            let x1 =
+                i32::try_from(region[0].as_i64().ok_or_else(|| {
+                    Error::InvalidAction("zoom region[0] must be integer".into())
+                })?)
+                .map_err(|_| Error::InvalidAction("zoom x1 out of range".into()))?;
+            let y1 =
+                i32::try_from(region[1].as_i64().ok_or_else(|| {
+                    Error::InvalidAction("zoom region[1] must be integer".into())
+                })?)
+                .map_err(|_| Error::InvalidAction("zoom y1 out of range".into()))?;
+            let x2 =
+                i32::try_from(region[2].as_i64().ok_or_else(|| {
+                    Error::InvalidAction("zoom region[2] must be integer".into())
+                })?)
+                .map_err(|_| Error::InvalidAction("zoom x2 out of range".into()))?;
+            let y2 =
+                i32::try_from(region[3].as_i64().ok_or_else(|| {
+                    Error::InvalidAction("zoom region[3] must be integer".into())
+                })?)
+                .map_err(|_| Error::InvalidAction("zoom y2 out of range".into()))?;
+            if x2 <= x1 || y2 <= y1 {
+                return Err(Error::InvalidAction(format!(
+                    "zoom region [{x1},{y1},{x2},{y2}] must have x2 > x1 and y2 > y1"
+                )));
+            }
+            Action::Zoom {
+                x: x1,
+                y: y1,
+                width: (x2 - x1) as u32,
+                height: (y2 - y1) as u32,
             }
         }
         other => {
@@ -990,5 +1092,50 @@ mod tests {
             "scroll_amount": i64::MAX
         }))
         .is_err());
+    }
+
+    #[test]
+    fn computer_20260801_enables_zoom_parses_region_and_halts_batch_on_error() {
+        let mut engine = provider().with_protocol(AnthropicComputerProtocol::V20260801);
+        engine.display = (1280, 800);
+        let body = engine.request_body();
+        assert_eq!(body["tools"][0]["type"], "computer_20260801");
+        assert_eq!(body["tools"][0]["enable_zoom"], true);
+
+        let legacy = provider().with_protocol(AnthropicComputerProtocol::V20250124);
+        let legacy_body = legacy.request_body();
+        assert_eq!(legacy_body["tools"][0]["type"], "computer_20250124");
+        assert!(legacy_body["tools"][0].get("enable_zoom").is_none());
+
+        assert_eq!(
+            parse_tool_input(&json!({"action": "zoom", "region": [100, 200, 420, 500]})).unwrap(),
+            Action::Zoom {
+                x: 100,
+                y: 200,
+                width: 320,
+                height: 300,
+            }
+        );
+        assert!(
+            parse_tool_input(&json!({"action": "zoom", "region": [400, 200, 100, 500]})).is_err()
+        );
+        assert!(parse_tool_input(&json!({"action": "zoom", "region": [10, 20]})).is_err());
+
+        // When an earlier action in the turn is rejected, skipped calls report halt-on-error.
+        let content = vec![
+            tool_use("ok1", json!({"action": "left_click", "coordinate": [4, 4]})),
+            tool_use("bad1", json!({"action": "left_mouse_down"})),
+            tool_use("ok2", json!({"action": "type", "text": "x"})),
+        ];
+        engine
+            .messages
+            .push(json!({"role": "assistant", "content": content.clone()}));
+        let _ = engine.record_assistant_turn(&content);
+        let blocks = engine.take_ack(&observation()).unwrap();
+        let skipped = blocks.iter().find(|b| b["tool_use_id"] == "ok2").unwrap();
+        assert_eq!(
+            skipped["content"],
+            "Not executed: an earlier action in this turn failed."
+        );
     }
 }

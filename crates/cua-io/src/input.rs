@@ -41,6 +41,7 @@ fn action_visual_meta(action: &Action, scale: f32) -> Option<(String, Option<(i3
         }
         Action::Scroll { at, .. } => Some(("滚动".to_string(), Some(phys(*at, scale)))),
         Action::Screenshot
+        | Action::Zoom { .. }
         | Action::Wait { .. }
         | Action::Done { .. }
         | Action::Fail { .. }
@@ -246,6 +247,7 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             }
         }
         Action::Screenshot
+        | Action::Zoom { .. }
         | Action::Wait { .. }
         | Action::Done { .. }
         | Action::Fail { .. }

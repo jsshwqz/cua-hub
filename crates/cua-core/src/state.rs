@@ -517,6 +517,7 @@ impl StateDb {
 pub fn action_type(action: &Action) -> &'static str {
     match action {
         Action::Screenshot => "screenshot",
+        Action::Zoom { .. } => "zoom",
         Action::Click { .. } => "click",
         Action::Move { .. } => "move",
         Action::Drag { .. } => "drag",
