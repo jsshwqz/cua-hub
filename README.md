@@ -13,7 +13,7 @@
 </p>
 
 > [!IMPORTANT]
-> **发布状态（2026-12-21）**：`v0.3.6` 通过 **GitHub Releases**、**npm** 与 **Official MCP Registry** 同步分发，`npx -y cua-hub serve --tools super` 即可使用（零新增 MCP 工具，内置 Bidi 防注入净化、浏览器域名白名单/分级应用授权、`state_changes` 与 `root_ref`/`query` 子树感知、`auto_dialogs` 零等待安全弹窗快通、原生 `Zoom` + Anthropic `2026-08-01`/OpenAI Responses/Gemini GA 适配器，以及 SQLite 自动裁剪与零 Token 复盘 `cua-hub retro`）。已安装旧版的用户会由程序后台自动更新，重启服务后生效。
+> **发布状态（2026-12-21）**：`v0.3.7` 通过 **GitHub Releases**、**npm** 与 **Official MCP Registry** 同步分发，`npx -y cua-hub@latest serve --tools super` 即可使用（彻底修复多 Agent 自动更新互锁、Windows `.zip` 解压与 `.old` 冲突、免 API 限流探测，并新增 MCP / `doctor` / Windows 托盘可见更新提示；同步包含 `v0.3.6` 的 2026 CUA 对齐、`auto_dialogs`、原生 `Zoom` 与 `cua-hub retro`）。
 
 <p align="center">
   <a href="#核心亮点">核心亮点</a> ·
@@ -275,10 +275,10 @@ cua-hub console --bind 127.0.0.1:8787
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | `x86_64` | `cua-hub-windows-x64-0.3.6.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
-| **Linux** | `x86_64` | `cua-hub-linux-x64-0.3.6.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
-| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.3.6.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
-| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.3.6.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
+| **Windows** | `x86_64` | `cua-hub-windows-x64-0.3.7.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
+| **Linux** | `x86_64` | `cua-hub-linux-x64-0.3.7.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
+| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.3.7.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
+| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.3.7.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
 
 ---
 
@@ -292,7 +292,7 @@ cua-hub console --bind 127.0.0.1:8787
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
 - 🔄 **[上游生态同步指南 (`docs/UPGRADING.md`)](docs/UPGRADING.md)** —— 依赖库与行业前沿协议跟踪准则。
 - 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD / EPLAN / PLC 等复杂工程软件的规则包与接入模板。
-- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.3.6` 及历史各版本详细变更记录。
+- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.3.7` 及历史各版本详细变更记录。
 
 ---
 
