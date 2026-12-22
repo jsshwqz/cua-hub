@@ -188,11 +188,11 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn normalize_app_key(app: &str) -> String {
+pub fn normalize_app_key(app: &str) -> String {
     app.trim().to_ascii_lowercase()
 }
 
-fn app_key_candidates(app: &str) -> Vec<String> {
+pub fn app_key_candidates(app: &str) -> Vec<String> {
     let key = normalize_app_key(app);
     if key.is_empty() {
         return Vec::new();
@@ -498,6 +498,14 @@ const HIGH_RISK_DIALOG_KEYWORDS: &[&str] = &[
     "elevate",
     "grant access",
     "security warning",
+    "captcha",
+    "two-factor",
+    "2fa",
+    "one-time password",
+    "verification code",
+    "confirm payment",
+    "place order",
+    "submit order",
     "删除",
     "永久移除",
     "格式化",
@@ -506,10 +514,15 @@ const HIGH_RISK_DIALOG_KEYWORDS: &[&str] = &[
     "覆盖全部",
     "付款",
     "支付",
+    "确认付款",
+    "确认支付",
+    "提交订单",
     "转账",
     "扣款",
     "密码",
     "凭据",
+    "验证码",
+    "二次验证",
     "管理员权限",
     "安全警告",
     "授权访问",
