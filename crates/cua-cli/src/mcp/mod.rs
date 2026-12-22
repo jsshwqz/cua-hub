@@ -4,6 +4,7 @@
 
 mod audit;
 mod chain;
+mod dialog_guard;
 mod flow;
 mod protocol;
 mod snapshot_spill;
@@ -12,7 +13,7 @@ mod tools_browser;
 mod tools_desktop;
 mod tools_task;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[cfg(test)]
 pub use chain::notify_external_input;
@@ -28,6 +29,47 @@ pub(super) async fn call_tool_single(name: &str, args: &Value) -> Value {
     let result = call_tool_single_inner(name, args).await;
     audit::record_mcp_audit(name, args, &result);
     result
+}
+
+fn attach_standalone_dialog_note(res: &mut Value, learned: bool, drained: &[Value]) {
+    if !learned && drained.is_empty() {
+        return;
+    }
+    let Some(parts) = res.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(first_text) = parts.first_mut().and_then(|p| p.get_mut("text")) else {
+        return;
+    };
+    let Some(raw) = first_text.as_str() else {
+        return;
+    };
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+        if let Some(map) = parsed.as_object_mut() {
+            if learned {
+                map.insert("dialog_learned".into(), json!(true));
+            }
+            if !drained.is_empty() {
+                map.insert("auto_dialogs".into(), json!(drained));
+            }
+            *first_text = json!(parsed.to_string());
+            return;
+        }
+    }
+    let handled_count = drained
+        .iter()
+        .filter(|d| d["handled"].as_bool() == Some(true))
+        .count();
+    let mut suffix = String::new();
+    if learned {
+        suffix.push_str(" [dialog_learned=true]");
+    }
+    if handled_count > 0 {
+        suffix.push_str(&format!(" [auto_dialogs_handled={handled_count}]"));
+    }
+    if !suffix.is_empty() {
+        *first_text = json!(format!("{raw}{suffix}"));
+    }
 }
 
 pub(super) async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
@@ -49,7 +91,58 @@ pub(super) async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
         | "browser_batch_extract"
         | "browser_console"
         | "browser_network" => tools_browser::handle_browser_session_tool(name, args).await,
-        _ => tools_desktop::handle_desktop_tool(name, args).await,
+        _ => {
+            let guard_standalone = !dialog_guard::is_in_dialog_guard()
+                && !dialog_guard::is_in_flow_exec()
+                && matches!(
+                    name,
+                    "key" | "click" | "invoke_element" | "invoke_control" | "window_input"
+                );
+            let win_hint = if guard_standalone {
+                dialog_guard::window_hint_from_args(args)
+            } else {
+                None
+            };
+            let pre_dialog = if guard_standalone {
+                let resolved_win = win_hint
+                    .as_ref()
+                    .and_then(|w| tools_desktop::resolve_window_arg(w).ok());
+                dialog_guard::capture_pre_action_dialog(name, args, resolved_win.as_ref())
+            } else {
+                None
+            };
+
+            let mut res = tools_desktop::handle_desktop_tool(name, args).await;
+
+            if guard_standalone && !res["isError"].as_bool().unwrap_or(false) {
+                let resolved_win = win_hint
+                    .as_ref()
+                    .and_then(|w| tools_desktop::resolve_window_arg(w).ok());
+                let learned = if let Some((ref summary, ref action)) = pre_dialog {
+                    dialog_guard::learn_if_dialog_dismissed(
+                        summary,
+                        action.clone(),
+                        resolved_win.as_ref(),
+                    )
+                    .await
+                } else {
+                    false
+                };
+                let wait_ms = if learned { 90 } else { 60 };
+                let drained = dialog_guard::drain_matching_dialogs(
+                    win_hint.as_ref(),
+                    &[],
+                    true,
+                    true,
+                    true,
+                    wait_ms,
+                    dialog_guard::MAX_CONSECUTIVE_AUTO_DIALOGS,
+                )
+                .await;
+                attach_standalone_dialog_note(&mut res, learned, &drained);
+            }
+            res
+        }
     }
 }
 

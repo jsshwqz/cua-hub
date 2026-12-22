@@ -4,6 +4,17 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## 0.4.0 — 2026-12-22
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本根治 Windows 下重复安全弹窗无法自动匹配、连续同类弹窗反复回退大模型长时间思考的核心痛点（零新增 MCP 工具，仍严格维持 `8 Super / 18 Core / 60 All` 预算）。
+
+- **修复 Windows 弹窗识别根因（`cua-io/src/capture.rs`）**：修复 `related_windows` / `win::info_from` 此前将 `WindowInfo.app` 误填为 Win32 类名（`#32770`）且 `focused` 恒为 `false`、`minimized` 恒为 `false` 的缺陷；改为通过 `process_name_for_pid` 解析真实进程名（如 `EPLAN.exe`、`MicroWIN.exe`），校验真实 `GetForegroundWindow()` / `IsIconic()`，并按 `(前台焦点, #32770/Dialog 类, 非空标题, Z 序)` 排序且扩大扫描上限，彻底解决 Windows 工业软件多悬浮面板下弹窗被截断或规则永不命中的问题；新增跨平台 `cua_io::foreground_window()`。
+- **零配置重复安全弹窗自动记忆与连续快消引擎（`mcp/dialog_guard.rs`）**：
+  - 首次由 Agent/人工以安全按键（`Return`/`Escape`/`Space`/`alt+*`）或点按钮消掉非高危无输入纯提示弹窗并验证关闭后，自动按 `(app, title, body, buttons)` 写入 30 分钟会话记忆（`SessionDialogMemory`）：**第 2..16 次完全相同的连续弹窗在毫秒级本地直接循环排空，0 次大模型往返**；仅数字/引号编号变化的同类提示弹窗在连续 2 次一致操作后自动晋升模板匹配；若连续尝试后同一弹窗未关闭立即中止并失效该条目（零死循环）。
+  - 严格安全底线：强制复查 `FORBIDDEN_APPS` 与扩展后的 `HIGH_RISK_DIALOG_KEYWORDS`（新增 `captcha`/`2fa`/`otp`/`验证码`/`二次验证`/`确认支付`/`提交订单` 等关键词），且绝不自动学习含 `Edit`/`Document`/`ComboBox`/`Password` 的交互表单弹窗。
+  - 覆盖范围扩展至**全部入口**：不仅在 `run_flow` 步骤前/步骤后/报错自动重试生效，独立调用 `raw`/`key`/`click`/`invoke_element`/`invoke_control`/`window_input` 同样自动学习并排空紧随其后的连续同类弹窗；并在现有 `human` 工具内新增 `action="dialog_rules"`（`op: list|add|remove|clear_session`）供 MCP 直接管理持久化与会话弹窗规则。
+- **消除首次弹窗多轮大模型思考（`tools_desktop.rs` / `flow.rs`）**：`window_state` / `sense` 即使未传 `include_related: true`，检测到活跃模态弹窗时也自动展开其紧凑控件树并附带顶层 `"active_dialog"` 结构化摘要（标题、正文、按钮、风险标记），主窗被模态阻塞降级时仍强制探测活跃弹窗；`run_flow` 的 `observe_after` 与失败自动观测默认开启 `include_related: true`，让首次新弹窗 1 轮直达、不再浪费额外感知识别与截屏轮次。
+
 ## 0.3.9 — 2026-12-21
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本完成 Windows / Unix 自更新解压子进程 stdio 隔离与无黑框加固（PR #116）。

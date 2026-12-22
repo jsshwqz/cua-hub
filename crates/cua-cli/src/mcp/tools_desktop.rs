@@ -1524,6 +1524,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
 
             let mut nodes: Vec<cua_engine_access::UiNode> = Vec::new();
             let mut node_windows: Vec<u32> = Vec::new();
+            let mut active_dialog: Option<super::dialog_guard::DialogSummary> = None;
             let mut accessibility: Value = if include_text {
                 match snapshot_with_retry(
                     || {
@@ -1546,10 +1547,10 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                         snapshot: mut snap,
                         retried,
                     } => {
-                        // Popups contribute their own tree section under a header
-                        // line only when include_related=true; otherwise only their
-                        // titles are reported so unrelated windows do not bloat the
-                        // observation.
+                        // Popups contribute their own tree section when include_related=true.
+                        // Even when include_related=false, automatically expand the active
+                        // focused modal dialog (at most 1) so the agent sees popup text and
+                        // buttons immediately without burning an extra round-trip.
                         let mut related_snaps: Vec<(
                             cua_io::WindowInfo,
                             cua_engine_access::UiSnapshot,
@@ -1558,6 +1559,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             snap.nodes.iter().map(|n| n.rect).collect();
                         let target_area = window.width as i64 * window.height as i64;
                         let mut uncovered_related: Vec<cua_io::WindowInfo> = Vec::new();
+                        let mut auto_expanded_active = false;
                         for rel in &related {
                             if rel.width as i64 * rel.height as i64 > target_area {
                                 continue;
@@ -1567,7 +1569,10 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                                 continue;
                             }
                             uncovered_related.push(rel.clone());
-                            if include_related {
+                            let should_expand = include_related
+                                || (!auto_expanded_active
+                                    && (rel.focused || !rel.title.trim().is_empty()));
+                            if should_expand {
                                 if let Ok(rel_snap) = cua_engine_access::snapshot_window(
                                     rel.id,
                                     &rel.app,
@@ -1576,7 +1581,21 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                                     MAX_POPUP_NODES,
                                     depth,
                                 ) {
-                                    related_snaps.push((rel.clone(), rel_snap));
+                                    let summary =
+                                        super::dialog_guard::extract_dialog_summary(rel, &rel_snap);
+                                    let looks_like_dialog = !summary.buttons.is_empty();
+                                    if active_dialog.is_none()
+                                        && (looks_like_dialog
+                                            || (rel.focused && !summary.body.is_empty()))
+                                    {
+                                        active_dialog = Some(summary);
+                                    }
+                                    if include_related || looks_like_dialog || rel.focused {
+                                        if !include_related {
+                                            auto_expanded_active = true;
+                                        }
+                                        related_snaps.push((rel.clone(), rel_snap));
+                                    }
                                 }
                             }
                         }
@@ -1634,7 +1653,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             "changed_lines": view.changed_lines,
                             "truncated": truncated,
                             "retried": retried,
-                            "include_related": include_related,
+                            "include_related": include_related || auto_expanded_active,
                             "related": related_titles,
                             "notice": view.notice,
                         });
@@ -1674,7 +1693,20 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                         retried,
                         reason,
                         unreadable,
-                    } => coordinate_only_accessibility(retried, &reason, &unreadable),
+                    } => {
+                        // Even when a modal popup temporarily blocks the main window's UIA
+                        // response, still inspect the active popup so the caller immediately
+                        // sees its text and buttons.
+                        for rel in related.iter().take(2) {
+                            if let Some(summary) = super::dialog_guard::inspect_popup_window(rel) {
+                                if !summary.buttons.is_empty() || rel.focused {
+                                    active_dialog = Some(summary);
+                                    break;
+                                }
+                            }
+                        }
+                        coordinate_only_accessibility(retried, &reason, &unreadable)
+                    }
                 }
             } else {
                 coordinate_only_accessibility(false, "include_text=false", &[])
@@ -1719,6 +1751,11 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 })),
                 "accessibility": accessibility,
             });
+            if let Some(ref dlg) = active_dialog {
+                if let Some(map) = meta.as_object_mut() {
+                    map.insert("active_dialog".to_string(), dlg.to_json());
+                }
+            }
             if include_usage {
                 if let Some(map) = meta.as_object_mut() {
                     map.insert(

@@ -425,36 +425,60 @@ mod win {
     };
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible, PW_RENDERFULLCONTENT,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PW_RENDERFULLCONTENT,
     };
+
+    struct Candidate {
+        info: WindowInfo,
+        is_dialog_class: bool,
+        z_order: usize,
+    }
 
     struct Collect {
         pid: u32,
         exclude: u32,
-        limit: usize,
-        out: Vec<WindowInfo>,
+        scan_cap: usize,
+        out: Vec<Candidate>,
     }
 
-    /// Visible top-level windows owned by `pid`, including popups that the
-    /// capture library does not list (menus are #32768 windows).
+    fn is_dialog_class_name(class: &str) -> bool {
+        if class == "#32770" {
+            return true;
+        }
+        let lower = class.to_ascii_lowercase();
+        lower.contains("dialog") || lower.contains("messagebox") || lower.contains("qdialog")
+    }
+
+    /// Visible non-minimized top-level windows owned by `pid`, including popups
+    /// that the capture library does not list (menus are #32768 windows, Win32
+    /// modals are #32770). Foreground and dialog-class popups are sorted first so
+    /// industrial apps with many floating toolbars never evict the active dialog.
     pub fn top_level_for_pid(pid: u32, exclude: u32, limit: usize) -> Vec<WindowInfo> {
+        let scan_cap = limit.max(8).saturating_mul(8);
         let mut ctx = Collect {
             pid,
             exclude,
-            limit,
+            scan_cap,
             out: Vec::new(),
         };
         unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
             let ctx = unsafe { &mut *(lparam.0 as *mut Collect) };
             let id = hwnd.0 as usize as u32;
             let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-            if id != ctx.exclude && ctx.out.len() < ctx.limit && visible {
+            if id != ctx.exclude && ctx.out.len() < ctx.scan_cap && visible {
                 let mut owner = 0u32;
                 unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
                 if owner == ctx.pid {
-                    if let Some(info) = info_from(hwnd, id, owner) {
-                        ctx.out.push(info);
+                    if let Some((info, class)) = info_and_class_from(hwnd, id, owner) {
+                        if !info.minimized {
+                            let z_order = ctx.out.len();
+                            ctx.out.push(Candidate {
+                                info,
+                                is_dialog_class: is_dialog_class_name(&class),
+                                z_order,
+                            });
+                        }
                     }
                 }
             }
@@ -463,7 +487,49 @@ mod win {
         unsafe {
             let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut _ as isize));
         }
-        ctx.out
+
+        // Ensure the foreground window is never missed if it belongs to `pid`.
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_id = fg.0 as usize as u32;
+        if fg_id != 0
+            && fg_id != exclude
+            && !ctx.out.iter().any(|c| c.info.id == fg_id)
+            && unsafe { IsWindowVisible(fg) }.as_bool()
+        {
+            let mut owner = 0u32;
+            unsafe { GetWindowThreadProcessId(fg, Some(&mut owner)) };
+            if owner == pid {
+                if let Some((info, class)) = info_and_class_from(fg, fg_id, owner) {
+                    if !info.minimized {
+                        ctx.out.push(Candidate {
+                            info,
+                            is_dialog_class: is_dialog_class_name(&class),
+                            z_order: 0,
+                        });
+                    }
+                }
+            }
+        }
+
+        ctx.out.sort_by_key(|c| {
+            let has_title = !c.info.title.trim().is_empty();
+            (!c.info.focused, !c.is_dialog_class, !has_title, c.z_order)
+        });
+        ctx.out.truncate(limit);
+        ctx.out.into_iter().map(|c| c.info).collect()
+    }
+
+    /// Return the currently focused top-level window if visible and non-minimized.
+    pub fn foreground_window() -> Option<WindowInfo> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        let id = hwnd.0 as usize as u32;
+        if id == 0 || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        let (info, _) = info_and_class_from(hwnd, id, pid)?;
+        (!info.minimized).then_some(info)
     }
 
     /// Describe a window by HWND, for ids the capture library never enumerated.
@@ -471,10 +537,10 @@ mod win {
         let hwnd = HWND(id as *mut _);
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        info_from(hwnd, id, pid)
+        info_and_class_from(hwnd, id, pid).map(|(info, _)| info)
     }
 
-    fn info_from(hwnd: HWND, id: u32, pid: u32) -> Option<WindowInfo> {
+    fn info_and_class_from(hwnd: HWND, id: u32, pid: u32) -> Option<(WindowInfo, String)> {
         let mut rect = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
         let width = rect.right - rect.left;
@@ -486,18 +552,25 @@ mod win {
         let title_len = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
         let mut class = [0u16; 256];
         let class_len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
-        Some(WindowInfo {
-            id,
-            pid,
-            app: String::from_utf16_lossy(&class[..class_len]),
-            title: String::from_utf16_lossy(&title[..title_len]),
-            x: rect.left,
-            y: rect.top,
-            width: width as u32,
-            height: height as u32,
-            minimized: false,
-            focused: false,
-        })
+        let class_str = String::from_utf16_lossy(&class[..class_len]);
+        let app = crate::apps::process_name_for_pid(pid).unwrap_or_else(|| class_str.clone());
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        let focused = unsafe { GetForegroundWindow() == hwnd };
+        Some((
+            WindowInfo {
+                id,
+                pid,
+                app,
+                title: String::from_utf16_lossy(&title[..title_len]),
+                x: rect.left,
+                y: rect.top,
+                width: width as u32,
+                height: height as u32,
+                minimized,
+                focused,
+            },
+            class_str,
+        ))
     }
 
     /// Render the window into a 32-bit top-down DIB and read it back.
@@ -611,9 +684,23 @@ pub fn related_windows(pid: u32, exclude_id: u32, limit: usize) -> Result<Vec<Wi
             w.pid == pid && w.id != exclude_id && !w.minimized && w.width > 1 && w.height > 1
         })
         .collect();
-    out.sort_by_key(|w| w.id);
+    out.sort_by_key(|w| (!w.focused, w.id));
     out.truncate(limit);
     Ok(out)
+}
+
+/// Return the currently focused visible top-level window, if available.
+#[cfg(windows)]
+pub fn foreground_window() -> Option<WindowInfo> {
+    win::foreground_window()
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window() -> Option<WindowInfo> {
+    list_windows(None, false)
+        .ok()?
+        .into_iter()
+        .find(|w| w.focused && !w.minimized && w.width > 1 && w.height > 1)
 }
 
 /// Capture, downscale to `max_edge`, and encode both JPEG (for the model) and

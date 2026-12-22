@@ -554,6 +554,17 @@ fn scan_dir_with_depth(
 }
 
 #[cfg(windows)]
+pub(crate) fn process_name_for_pid(pid: u32) -> Option<String> {
+    let path = imp::process_path(pid)?;
+    let name = Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(name.to_string())
+}
+
+#[cfg(windows)]
 mod imp {
     use cua_core::{Error, Result};
 

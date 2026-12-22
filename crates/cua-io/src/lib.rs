@@ -19,10 +19,10 @@ pub mod wgc;
 
 pub use apps::{launch_app, list_apps, AppInfo, AppSource, AppWindow, LaunchOutcome};
 pub use capture::{
-    capture_primary, capture_window, crop_region_jpeg, dpi_scale, encode_png, fit_to, image_hash,
-    list_windows, make_dpi_aware, observe, observe_fast, observe_with_hash,
-    primary_display_metrics, related_windows, screen_hash, CaptureSource, Captured, DisplayMetrics,
-    Frame, WindowCapture, WindowInfo,
+    capture_primary, capture_window, crop_region_jpeg, dpi_scale, encode_png, fit_to,
+    foreground_window, image_hash, list_windows, make_dpi_aware, observe, observe_fast,
+    observe_with_hash, primary_display_metrics, related_windows, screen_hash, CaptureSource,
+    Captured, DisplayMetrics, Frame, WindowCapture, WindowInfo,
 };
 pub use clipboard::{get_text as clipboard_get, set_text as clipboard_set};
 pub use exec::{run_command, CommandOutput};

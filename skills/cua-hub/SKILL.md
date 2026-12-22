@@ -1,10 +1,10 @@
 ---
 name: cua-hub
-description: Drive Windows, Linux, and macOS desktops, industrial CAD/PLC apps (EPLAN, STEP 7-Micro/WIN SMART, FreeCAD), and 4-mode Chromium CDP browsers safely via MCP or CLI — Text-First sense/window_state, 1-30 step run_flow with zero-token local self-healing, human demonstration recorder (Ctrl+Alt+R -> parameterized micro-skills), and Antigravity HITL pause/resume.
-version: "0.3.9"
+description: Drive Windows, Linux, and macOS desktops, industrial CAD/PLC apps (EPLAN, STEP 7-Micro/WIN SMART, FreeCAD), and 4-mode Chromium CDP browsers safely via MCP or CLI — Text-First sense/window_state with instant active_dialog, 1-30 step run_flow with zero-token self-healing & automatic repeated-dialog drain, demo recorder micro-skills, and Antigravity HITL pause/resume.
+version: "0.4.0"
 author: jsshwqz
 license: MIT
-compatibility: Requires the `cua-hub` native binary (`v0.3.9+`) installed from GitHub Releases (`cua-hub serve --tools super|core|all`). The legacy npm `npx cua-hub` entry may lag behind. Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
+compatibility: Requires the `cua-hub` native binary (`v0.4.0+`) installed from GitHub Releases (`cua-hub serve --tools super|core|all`). The legacy npm `npx cua-hub` entry may lag behind. Works on Windows 10/11, Linux (X11/Wayland + AT-SPI2), and macOS.
 ---
 
 # cua-hub — Computer Use Operating System for AI Agents
@@ -35,11 +35,13 @@ cua-hub update
 
 ## 2. Golden Operating Rules
 
-1. **Text-First Wide Read in One Shot (`sense` / `window_state` — No Piecemeal Polling)**:
-   - Always inspect UIA/AX structure before screenshots (`include_screenshot: false`), and **read wide & deep in a single round**: pass `include_related: true` (fetches main window + all owned modal/child popups together), `interactive_only: true` (strips decorative static clutter), `max_nodes: 400`, and `depth: 16`.
+1. **Text-First Wide Read + Instant `active_dialog` (`sense` / `window_state` — No Piecemeal Polling)**:
+   - Always inspect UIA/AX structure before screenshots (`include_screenshot: false`), and **read wide & deep in a single round**: pass `include_related: true`, `interactive_only: true`, `max_nodes: 400`, and `depth: 16`.
+   - Even when `include_related` is omitted, `window_state` / `sense` automatically expands an active modal popup and returns a top-level **`active_dialog`** summary (`title`, `body`, `buttons`, `high_risk`, `auto_learnable`) so you can dismiss a first-time popup immediately in 1 turn without an extra `sense` or screenshot round-trip.
    - Oversized trees (>6KB) automatically spill to `data/snapshots/<id>.txt` with an inline interactive summary so wide reads never blow up context. Issue independent reads (`sense`, `extract { mode: "batch" }`, `clipboard_get`) **in parallel in the same turn**.
    - Element indexes (`index:12`) belong strictly to their `observation_id`. Request screenshots (`include_screenshot: true` or `raw { action: "capture_window" }`) only for `<canvas>` / schematic viewports / visual layout verification.
-2. **Anticipatory `run_flow` Chaining + Zero-Token Self-Healing (Predict Dialogs, Never Click-and-Wait)**:
+2. **Anticipatory `run_flow` Chaining + Zero-Wait Repeated-Dialog Auto-Drain**:
+   - **Automatic repeated-dialog memory (v0.4.0+)**: Once you dismiss a benign alert/confirmation popup (non-high-risk, no editable form fields) via `Return`/`Escape`/button click (in `run_flow` or standalone `raw`/`key`/`click`), `cua-hub` automatically remembers its fingerprint in-session and **drains the 2nd..16th consecutive identical repeat locally in milliseconds with 0 LLM calls** (varying-ID alerts promote after 2 identical dismissals; destructive/payment/CAPTCHA/2FA/password dialogs are ALWAYS blocked). Use `human { action: "dialog_rules", op: "list" | "add" | "remove" | "clear_session", rule: {...} }` to inspect or pin persistent rules.
    - **Predict the UI state machine**: when triggering actions known to open dialogs or confirmation prompts (New, Open, Save, Overwrite, Properties, Import, Compile), chain the **entire cross-dialog sequence** inside **one** 2–30 step `run_flow`: use `wait_for -> fill_form / key Return` for guaranteed dialogs, and use **`{ "op": "if_dialog", "combo": "Return", "timeout_ms": 900 }`** (optional `title_contains`/`text_contains`/`selector`) for conditional popups so `Return` is ONLY sent when a popup actually appears (zero stray keys into CAD/PLC editors!). Set `observe_after: true` when you need the post-flow state — **never click once and burn another round-trip taking screenshots or re-sensing predictable popups**.
    - Prefer semantic selectors (`role:Button && id:SaveBtn`, `role:MenuItem && name:Export && container:File`, `ref:f0-42`, `css:#submit`, `text=Confirm`) with `background_preferred: true` (non-focus-stealing UIA patterns / background CDP first).
    - `self_heal: true` (default) recovers locally with **0 LLM tokens** when controls shift: `StateDb::element_cache` -> live UIA/AT-SPI or Browser AX anchor match (strictly guarded against fuzzy-matching destructive `Delete`/`Remove`/`删除`/`格式化` buttons) -> window-relative `rel_xy` fallback.

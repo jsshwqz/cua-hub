@@ -177,11 +177,11 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "human",
-            "description": "Human/AI control switch, teach-mode visible cursor, and HITL resume (`status`, `acquire`, `release`, `toggle`, `configure`, `resume_chain`, `resume_task`).",
+            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`resume_*`/`dialog_rules`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume_chain", "resume_task"], "default": "status" },
+                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume_chain", "resume_task", "dialog_rules"], "default": "status" },
                     "policy": { "type": "string", "enum": ["manual", "auto_yield", "unrestricted"] },
                     "motion": { "type": "string", "enum": ["smooth", "instant"] },
                     "visual_mode": { "type": "string", "enum": ["ambient", "cursor_only", "border_only", "off", "cycle"] },
@@ -190,7 +190,9 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "auto_release_after_action": { "type": "boolean" },
                     "show_bar": { "type": "boolean" },
                     "resume_token": { "type": "string" },
-                    "run_id": { "type": "string" }
+                    "run_id": { "type": "string" },
+                    "op": { "type": "string", "enum": ["list", "add", "remove", "clear_session"] },
+                    "rule": { "type": "object" }
                 }
             }
         }),
@@ -732,6 +734,7 @@ async fn handle_human(args: &Value) -> Value {
         }
         "resume_task" => call_tool_single_inner("resume_task", args).await,
         "annotate" => flow::execute_annotate(args).await,
+        "dialog_rules" => super::dialog_guard::handle_dialog_rules_tool(args),
         _ => call_tool_single_inner("pointer_control", args).await,
     }
 }
@@ -1015,5 +1018,63 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("update"));
+    }
+
+    #[tokio::test]
+    async fn human_dialog_rules_roundtrip_and_blocks_high_risk() {
+        let _guard = crate::mcp::chain::TEST_GLOBAL_LOCK.lock().await;
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cua-mcp-dialog-rules-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let rules_path = tmp_dir.join("dialog-rules.json");
+        let _ = std::fs::remove_file(&rules_path);
+        std::env::set_var("CUA_HUB_DIALOG_RULES_PATH", &rules_path);
+        super::super::dialog_guard::reset_session_memory_for_tests();
+
+        let added = handle_human(&json!({
+            "action": "dialog_rules",
+            "op": "add",
+            "id": "eplan-page-tip",
+            "app": "EPLAN.exe",
+            "title_contains": "提示",
+            "combo": "Return"
+        }))
+        .await;
+        assert_eq!(added["isError"], false, "{added}");
+
+        // High-risk rule must be refused cleanly.
+        let blocked = handle_human(&json!({
+            "action": "dialog_rules",
+            "op": "add",
+            "id": "bad-delete",
+            "app": "EPLAN.exe",
+            "title_contains": "删除确认",
+            "combo": "Return"
+        }))
+        .await;
+        assert_eq!(blocked["isError"], true, "{blocked}");
+
+        let listed = handle_human(&json!({ "action": "dialog_rules", "op": "list" })).await;
+        assert_eq!(listed["isError"], false, "{listed}");
+        let list_txt = listed["content"][0]["text"].as_str().unwrap();
+        assert!(list_txt.contains("eplan-page-tip"), "{list_txt}");
+
+        let removed = handle_human(&json!({
+            "action": "dialog_rules",
+            "op": "remove",
+            "id": "eplan-page-tip"
+        }))
+        .await;
+        assert_eq!(removed["isError"], false, "{removed}");
+
+        let cleared = handle_human(&json!({
+            "action": "dialog_rules",
+            "op": "clear_session"
+        }))
+        .await;
+        assert_eq!(cleared["isError"], false, "{cleared}");
+
+        std::env::remove_var("CUA_HUB_DIALOG_RULES_PATH");
+        let _ = std::fs::remove_file(&rules_path);
     }
 }

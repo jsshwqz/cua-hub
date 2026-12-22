@@ -223,7 +223,7 @@ pub fn parse_semantic_selector(raw: &str) -> Result<SemanticSelector, String> {
     Ok(SemanticSelector::DesktopTarget(Target::by_name(trimmed)))
 }
 
-fn target_to_json(target: &Target) -> Value {
+pub(super) fn target_to_json(target: &Target) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("name".into(), json!(target.name));
     if let Some(ref r) = target.role {
@@ -498,6 +498,14 @@ pub async fn run_flow(args: &Value) -> Value {
 }
 
 async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String, Value>) -> Value {
+    super::dialog_guard::scope_flow_exec(run_flow_with_extracted_inner(args, initial_extracted))
+        .await
+}
+
+async fn run_flow_with_extracted_inner(
+    args: &Value,
+    initial_extracted: HashMap<String, Value>,
+) -> Value {
     let Some(steps_arr) = args["steps"].as_array() else {
         return tool_err("`run_flow` requires a non-empty `steps` array");
     };
@@ -689,12 +697,61 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
         }
 
         super::tools_desktop::reset_step_resolve_ms();
+        let is_desktop_mutating = step_sid.is_none()
+            && matches!(
+                op.as_str(),
+                "click"
+                    | "invoke"
+                    | "type"
+                    | "set_value"
+                    | "fill_form"
+                    | "key"
+                    | "secondary"
+                    | "if_dialog"
+                    | "confirm_dialog"
+            );
+        let allow_session_dialogs = use_dialog_store;
+        let mut drained_for_step: Vec<Value> = Vec::new();
+        if is_desktop_mutating && !matches!(op.as_str(), "if_dialog" | "confirm_dialog") {
+            let pre_drained = super::dialog_guard::drain_matching_dialogs(
+                step_win.as_ref(),
+                &inline_dialog_rules,
+                use_dialog_store,
+                allow_session_dialogs,
+                step_bg,
+                0,
+                super::dialog_guard::MAX_CONSECUTIVE_AUTO_DIALOGS,
+            )
+            .await;
+            drained_for_step.extend(pre_drained);
+        }
+
+        let resolved_step_res = interpolate_extracted_step(step, &extracted);
+        let pre_dialog = if is_desktop_mutating {
+            if let Ok(ref resolved_step) = resolved_step_res {
+                let resolved_win = step_win.as_ref().and_then(|w| resolve_window_arg(w).ok());
+                let mapped_tool = match op.as_str() {
+                    "invoke" => "invoke_control",
+                    other => other,
+                };
+                super::dialog_guard::capture_pre_action_dialog(
+                    mapped_tool,
+                    resolved_step,
+                    resolved_win.as_ref(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let exec_start = Instant::now();
-        let res = match interpolate_extracted_step(step, &extracted) {
+        let mut res = match &resolved_step_res {
             Ok(resolved_step) => {
                 execute_flow_step(
                     &op,
-                    &resolved_step,
+                    resolved_step,
                     step_win.as_ref(),
                     step_sid.as_deref(),
                     step_obs.as_deref(),
@@ -708,6 +765,45 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
             }
             Err(msg) => tool_err(msg),
         };
+
+        // On failure, check whether a known/learned modal popup blocked the step;
+        // if we clear >=1 blocking dialog, automatically retry the step once.
+        let mut recovered_via_dialog = false;
+        if is_err(&res) && is_desktop_mutating {
+            if let Ok(ref resolved_step) = resolved_step_res {
+                let err_drained = super::dialog_guard::drain_matching_dialogs(
+                    step_win.as_ref(),
+                    &inline_dialog_rules,
+                    use_dialog_store,
+                    allow_session_dialogs,
+                    step_bg,
+                    60,
+                    super::dialog_guard::MAX_CONSECUTIVE_AUTO_DIALOGS,
+                )
+                .await;
+                let cleared_any = err_drained
+                    .iter()
+                    .any(|d| d["handled"].as_bool() == Some(true));
+                drained_for_step.extend(err_drained);
+                if cleared_any {
+                    recovered_via_dialog = true;
+                    res = execute_flow_step(
+                        &op,
+                        resolved_step,
+                        step_win.as_ref(),
+                        step_sid.as_deref(),
+                        step_obs.as_deref(),
+                        step_bg,
+                        step_heal,
+                        &mut extracted,
+                        &mut active_window,
+                        &mut active_session,
+                    )
+                    .await;
+                }
+            }
+        }
+
         let exec_ms = exec_start.elapsed().as_millis() as u64;
         let resolve_ms = super::tools_desktop::take_step_resolve_ms().min(exec_ms);
         step_timings.resolve_ms = resolve_ms;
@@ -722,7 +818,7 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
 
         let ok = !is_err(&res);
         let detail = result_text(&res);
-        let healed = ok && detail.contains("[healed_via=");
+        let healed = ok && (detail.contains("[healed_via=") || recovered_via_dialog);
         if healed {
             healed_steps += 1;
         }
@@ -742,23 +838,39 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
         if healed {
             step_entry["healed"] = json!(true);
         }
-        if ok
-            && step_sid.is_none()
-            && matches!(
-                op.as_str(),
-                "click" | "invoke" | "type" | "set_value" | "fill_form" | "key" | "secondary"
-            )
-        {
-            if let Some(auto_dialog_info) = maybe_handle_auto_dialog(
+        if ok && is_desktop_mutating {
+            let resolved_win = step_win.as_ref().and_then(|w| resolve_window_arg(w).ok());
+            let learned = if let Some((ref summary, ref action)) = pre_dialog {
+                super::dialog_guard::learn_if_dialog_dismissed(
+                    summary,
+                    action.clone(),
+                    resolved_win.as_ref(),
+                )
+                .await
+            } else {
+                false
+            };
+            if learned {
+                step_entry["dialog_learned"] = json!(true);
+            }
+            let wait_ms = if learned { 90 } else { 80 };
+            let post_drained = super::dialog_guard::drain_matching_dialogs(
                 step_win.as_ref(),
                 &inline_dialog_rules,
                 use_dialog_store,
+                allow_session_dialogs,
                 step_bg,
+                wait_ms,
+                super::dialog_guard::MAX_CONSECUTIVE_AUTO_DIALOGS,
             )
-            .await
-            {
-                step_entry["auto_dialog"] = auto_dialog_info;
+            .await;
+            drained_for_step.extend(post_drained);
+        }
+        if !drained_for_step.is_empty() {
+            if drained_for_step.len() == 1 {
+                step_entry["auto_dialog"] = drained_for_step[0].clone();
             }
+            step_entry["auto_dialogs"] = json!(drained_for_step);
         }
         ledger_steps.push(step_entry);
 
@@ -808,6 +920,7 @@ async fn run_flow_with_extracted(args: &Value, initial_extracted: HashMap<String
                     "window": win,
                     "include_screenshot": false,
                     "include_text": true,
+                    "include_related": true,
                     "interactive_only": true,
                     "max_nodes": 120
                 }),
@@ -2482,6 +2595,7 @@ fn parse_auto_dialogs_config(
 /// Pure matcher evaluating candidate rules against a popup's app/title/body.
 /// Returns `Err("high_risk_dialog")` when the dialog contains destructive/financial/auth
 /// keywords so callers can explicitly surface the block instead of silently ignoring it.
+#[cfg(test)]
 fn select_matching_auto_dialog_rule<'a>(
     rules: &'a [cua_core::security::DialogRule],
     app: &str,
@@ -2496,119 +2610,6 @@ fn select_matching_auto_dialog_rule<'a>(
         return Err("high_risk_dialog");
     }
     Ok(rules.iter().find(|r| r.matches(app, title, body, now_secs)))
-}
-
-async fn maybe_handle_auto_dialog(
-    window: Option<&Value>,
-    inline_rules: &[cua_core::security::DialogRule],
-    use_store: bool,
-    background_preferred: bool,
-) -> Option<Value> {
-    use cua_core::security::{
-        is_forbidden_app, sanitize_untrusted_line, DialogAutoAction, DialogRuleStore,
-    };
-
-    if !use_store && inline_rules.is_empty() {
-        return None;
-    }
-    let win_arg = window?;
-    let mut rules = inline_rules.to_vec();
-    if use_store {
-        if let Ok(persisted) = DialogRuleStore::open_default().list() {
-            rules.extend(persisted);
-        }
-    }
-    if rules.is_empty() {
-        return None;
-    }
-
-    let main_win = resolve_window_arg(win_arg).ok()?;
-    let popups = cua_io::related_windows(main_win.pid, main_win.id, 4).ok()?;
-    let popup = pick_matching_dialog(&popups, None)?;
-    if is_forbidden_app(&popup.app, &popup.title) {
-        return None;
-    }
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let clean_title = sanitize_untrusted_line(&popup.title);
-    // Cheap pre-filter: only take a popup AX snapshot if at least one rule matches app + title.
-    let title_matched = rules.iter().any(|r| {
-        !r.is_expired_at(now_secs)
-            && clean_title
-                .to_ascii_lowercase()
-                .contains(&r.title_contains.trim().to_ascii_lowercase())
-            && (popup.app.eq_ignore_ascii_case(&r.app)
-                || popup
-                    .app
-                    .trim_end_matches(".exe")
-                    .eq_ignore_ascii_case(r.app.trim_end_matches(".exe")))
-    });
-    if !title_matched {
-        return None;
-    }
-
-    let body =
-        cua_engine_access::snapshot_window(popup.id, &popup.app, &popup.title, popup.pid, 80, 6)
-            .map(|snap| snap.to_text())
-            .unwrap_or_default();
-
-    let rule =
-        match select_matching_auto_dialog_rule(&rules, &popup.app, &popup.title, &body, now_secs) {
-            Ok(Some(r)) => r.clone(),
-            Ok(None) => return None,
-            Err(reason) => {
-                return Some(json!({
-                    "handled": false,
-                    "blocked": true,
-                    "reason": reason,
-                    "dialog_title": clean_title,
-                }));
-            }
-        };
-
-    match &rule.action {
-        DialogAutoAction::ClickSelector { selector } => {
-            if let Ok(SemanticSelector::DesktopTarget(t)) = parse_semantic_selector(selector) {
-                let res = call_tool_single(
-                    "invoke_control",
-                    &json!({
-                        "window": popup.id,
-                        "target": target_to_json(&t),
-                        "background_preferred": background_preferred,
-                    }),
-                )
-                .await;
-                if !is_err(&res) {
-                    return Some(json!({
-                        "handled": true,
-                        "rule_id": rule.id,
-                        "dialog_title": clean_title,
-                        "action": format!("invoke:{selector}"),
-                    }));
-                }
-            }
-            None
-        }
-        DialogAutoAction::Key { combo } => {
-            if !popup.focused {
-                let _ = cua_engine_access::focus_window(popup.id);
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-            let res = call_tool_single("key", &json!({ "combo": combo })).await;
-            if !is_err(&res) {
-                return Some(json!({
-                    "handled": true,
-                    "rule_id": rule.id,
-                    "dialog_title": clean_title,
-                    "action": format!("key:{combo}"),
-                }));
-            }
-            None
-        }
-    }
 }
 
 async fn execute_assert(step: &Value, window: Option<&Value>, session_id: Option<&str>) -> Value {
