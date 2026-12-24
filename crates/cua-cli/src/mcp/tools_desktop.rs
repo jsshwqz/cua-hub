@@ -393,6 +393,16 @@ pub(super) fn covered_by(nodes: &[(i32, i32, i32, i32)], popup: (i32, i32, i32, 
     })
 }
 
+/// True when a popup summary is worth surfacing as the top-level `active_dialog`
+/// (it has action buttons, or is focused and carries body text). Risk flags live
+/// inside the summary itself so high-risk dialogs are never hidden from the model.
+pub(super) fn is_actionable_dialog_summary(
+    summary: &super::dialog_guard::DialogSummary,
+    focused: bool,
+) -> bool {
+    !summary.buttons.is_empty() || (focused && !summary.body.is_empty())
+}
+
 /// Combined hash of a window and the popups its process currently owns.
 pub(super) fn window_state_hash(window: &cua_io::WindowInfo) -> std::result::Result<u64, Value> {
     let cap = cua_io::capture_window(&window.id.to_string(), 640, 60).map_err(tool_err)?;
@@ -1566,6 +1576,18 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                             }
                             let popup = (rel.x, rel.y, rel.width as i32, rel.height as i32);
                             if covered_by(&shown, popup) {
+                                // WinForms merges owned dialogs into the owner
+                                // window's UIA tree. Skip a duplicate tree
+                                // section, but still surface `active_dialog`.
+                                if active_dialog.is_none() {
+                                    if let Some(summary) =
+                                        super::dialog_guard::inspect_popup_window(rel)
+                                    {
+                                        if is_actionable_dialog_summary(&summary, rel.focused) {
+                                            active_dialog = Some(summary);
+                                        }
+                                    }
+                                }
                                 continue;
                             }
                             uncovered_related.push(rel.clone());
@@ -1585,8 +1607,7 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                                         super::dialog_guard::extract_dialog_summary(rel, &rel_snap);
                                     let looks_like_dialog = !summary.buttons.is_empty();
                                     if active_dialog.is_none()
-                                        && (looks_like_dialog
-                                            || (rel.focused && !summary.body.is_empty()))
+                                        && is_actionable_dialog_summary(&summary, rel.focused)
                                     {
                                         active_dialog = Some(summary);
                                     }
@@ -2850,4 +2871,54 @@ fn filter_snapshot(
     }
 
     snap.nodes = kept;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dialog_guard::DialogSummary;
+    use super::{covered_by, is_actionable_dialog_summary};
+
+    fn summary_with(body: &str, buttons: &[&str]) -> DialogSummary {
+        DialogSummary {
+            window_id: 1705348,
+            pid: 10308,
+            app: "powershell.exe".into(),
+            title: "CuaVerifyNotice".into(),
+            body: body.into(),
+            buttons: buttons.iter().map(|s| (*s).to_string()).collect(),
+            has_editable_fields: false,
+            high_risk: false,
+            focused: true,
+        }
+    }
+
+    #[test]
+    fn winforms_merged_popup_still_qualifies_for_active_dialog() {
+        // H2 regression: WinForms merges the owned MessageBox node into the
+        // owner's UIA tree so `covered_by` is true, yet `active_dialog` must
+        // still be populated from that popup.
+        let shown = [(782, 443, 782, 491), (834, 443, 276, 224)];
+        let popup = (834, 443, 276, 224);
+        assert!(covered_by(&shown, popup), "fixture must be covered");
+        let summary = summary_with("Task finished safely", &["OK"]);
+        assert!(is_actionable_dialog_summary(&summary, true));
+        assert_eq!(summary.to_json()["buttons"][0], "OK");
+    }
+
+    #[test]
+    fn dialog_summary_candidate_rules_preserve_high_risk_visibility() {
+        let mut unfocused_buttons = summary_with("Done", &["OK"]);
+        unfocused_buttons.focused = false;
+        assert!(is_actionable_dialog_summary(&unfocused_buttons, false));
+
+        let no_buttons = summary_with("Progress", &[]);
+        assert!(is_actionable_dialog_summary(&no_buttons, true));
+        assert!(!is_actionable_dialog_summary(&no_buttons, false));
+        assert!(!is_actionable_dialog_summary(&summary_with("", &[]), true));
+
+        let mut risky = summary_with("Confirm payment", &["Pay now"]);
+        risky.high_risk = true;
+        assert!(is_actionable_dialog_summary(&risky, true));
+        assert_eq!(risky.to_json()["high_risk"], true);
+    }
 }
