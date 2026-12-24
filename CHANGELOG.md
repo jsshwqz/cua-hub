@@ -7,6 +7,7 @@
 ## Unreleased
 
 - **修复上游巡检误报与静默失效**：不再把分支基线（如 OpenCUA `main`）或换前缀的新产品线 tag（如 `cua-spaces-*`）与旧产品线基线硬比版本号；优先在原 tag 前缀内查找最新 tag，找不到或 API 限流/鉴权失败时标 `unknown` 并让巡检工作流失败报警，不再静默输出 “no upstream updates”；新增离线单元测试并纳入 CI `manifests` 门禁。
+- **修复 `browser open` 忽略 `url` 及 `human`/`extract` Schema 与实现对齐**：`browser_open`（含 `super` 档 `browser {action:"open"}`）在 `start_url` 为空或缺省时回退读取 `url` 参数并同样做协议安全校验（此前静默忽略 `url` 落到默认页）；`human` Schema 补齐 handler 已支持的 `annotate` 参数与 `resume`/`annotate` 枚举，`resume` 带 `resume_token` 走 `resume_chain`、带 `run_id` 走 `resume_task`、两者皆无返回明确报错（不再落入 `pointer_control` 报误导性错误）；`extract` 描述移除不存在的桌面 `controls`/`window_text` 模式说明，改为如实描述浏览器 `mode` 与桌面可访问性文本树提取。
 - **修复 WinForms 合并树下 `active_dialog` 顶层字段缺失**：`window_state` / `sense`（`target="window"`）此前因 `covered_by`（≥60% 面积判重）提前跳过已合并进主窗 UIA 树的子弹窗，导致 `active_dialog` 不输出；现在判重只负责避免重复拼接弹窗树文本，`active_dialog` 摘要独立收集（含高危标记与按钮，仍不重复拼接树段落）。
 
 ## 0.4.0 — 2026-12-22
