@@ -61,6 +61,9 @@ jobs:
         working-directory: npm/cua-hub
         run: node --test test/wrapper.test.mjs
 
+      - name: Test upstream watch script
+        run: node --test scripts/upstream_watch.test.mjs
+
       - name: Check and test DSH plugin
         working-directory: integrations/dsh-plugin
         run: |

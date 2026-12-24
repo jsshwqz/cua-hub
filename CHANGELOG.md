@@ -4,6 +4,10 @@
 不为了体现功能量级而跳版本。发版（tag / GitHub release）需要维护者明确点头，
 合入 main 不等于发版。
 
+## Unreleased
+
+- **修复上游巡检误报与静默失效**：不再把分支基线（如 OpenCUA `main`）或换前缀的新产品线 tag（如 `cua-spaces-*`）与旧产品线基线硬比版本号；优先在原 tag 前缀内查找最新 tag，找不到或 API 限流/鉴权失败时标 `unknown` 并让巡检工作流失败报警，不再静默输出 “no upstream updates”；新增离线单元测试并纳入 CI `manifests` 门禁。
+
 ## 0.4.0 — 2026-12-22
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本根治 Windows 下重复安全弹窗无法自动匹配、连续同类弹窗反复回退大模型长时间思考的核心痛点（零新增 MCP 工具，仍严格维持 `8 Super / 18 Core / 60 All` 预算）。
