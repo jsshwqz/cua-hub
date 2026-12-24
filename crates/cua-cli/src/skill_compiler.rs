@@ -45,8 +45,9 @@ pub struct CompiledSkill {
     pub flow_steps: Vec<Value>,
 }
 
+// tokio Mutex so async tests can hold the guard across `.await` without Clippy `await_holding_lock`.
 #[cfg(test)]
-pub(crate) static TEST_SKILL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static TEST_SKILL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Default directory for compiled deterministic skills (`data/skills` or `CUA_HUB_SKILLS_DIR`).
 pub fn skills_dir() -> PathBuf {
@@ -515,9 +516,7 @@ mod tests {
 
     #[test]
     fn find_matching_skills_for_app_filters_by_target_app() {
-        let _lock = TEST_SKILL_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _lock = TEST_SKILL_ENV_LOCK.blocking_lock();
         let dir = std::env::temp_dir().join(format!(
             "cua-hub-test-matched-skills-{}",
             std::process::id()

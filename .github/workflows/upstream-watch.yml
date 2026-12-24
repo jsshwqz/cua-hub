@@ -18,7 +18,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: "22"
 
       - name: Compare upstreams
         env:
@@ -29,7 +29,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if grep -q "| update |" upstream-report.md; then
+          has_update=false
+          if grep -q "| update |" upstream-report.md; then has_update=true; fi
+          has_unknown=false
+          if grep -q "| unknown |" upstream-report.md; then has_unknown=true; fi
+
+          if [ "$has_update" = true ]; then
             gh label create upstream --color FBCA04 --force >/dev/null 2>&1 || true
             n=$(gh issue list --label upstream --state open --limit 1 --json number -q '.[0].number')
             if [ -n "$n" ]; then
@@ -37,6 +42,15 @@ jobs:
             else
               gh issue create --title "Upstream updates available" --label upstream --body-file upstream-report.md
             fi
-          else
+          fi
+
+          # Never report "no upstream updates" when checks failed with unknown.
+          if [ "$has_unknown" = true ]; then
+            echo "::error::Upstream watch had unknown rows (API/rate-limit/tag-line error); see workflow summary."
+            cat upstream-report.md >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$has_update" = false ]; then
             echo "no upstream updates"
           fi
