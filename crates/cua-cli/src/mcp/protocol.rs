@@ -1083,6 +1083,7 @@ pub(super) fn tool_defs() -> Value {
                     "transport": { "type": "string", "enum": ["ephemeral", "persistent", "cdp_attach", "steel_api"] },
                     "headed": { "type": "boolean", "default": false },
                     "start_url": { "type": "string" },
+                    "url": { "type": "string", "description": "Alias for start_url" },
                     "profile_dir": { "type": "string" },
                     "cdp_url": { "type": "string" },
                     "steel_api": { "type": "string" },
