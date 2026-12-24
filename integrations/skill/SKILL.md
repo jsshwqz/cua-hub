@@ -16,7 +16,7 @@ compatibility: Requires the `cua-hub` native binary (`v0.4.0+`) installed from G
 `cua-hub` runs **on demand** over `stdio` (spawns when the Agent starts, exits cleanly when done):
 
 ```bash
-# Recommended: --tools super (8 orthogonal tools, <1.8k schema tokens — ~82% smaller)
+# Recommended: --tools super (8 orthogonal tools, <=9,000 compact schema chars / ~2.1k tokens — ~90% smaller schema than all)
 cua-hub mcp-config --client antigravity --tools super
 # Other clients: claude-desktop, claude-code, cursor, codex, json
 # Other profiles: --tools core (18 tools), --tools all (60 tools, 100% backward-compatible)
@@ -27,7 +27,7 @@ cua-hub update
 
 | Profile | Tools | Schema Budget | Best For |
 | :--- | :--- | :--- | :--- |
-| **`super`** *(Recommended)* | `sense`, `run_flow`, `extract`, `browser`, `skill`, `human`, `app_fast`, `raw` | **< 1.8k tokens** | Daily coding/desktop/browser agents needing minimal context overhead |
+| **`super`** *(Recommended)* | `sense`, `run_flow`, `extract`, `browser`, `skill`, `human`, `app_fast`, `raw` | **<=9k chars (~2.1k tokens)** | Daily coding/desktop/browser agents needing minimal context overhead |
 | **`core`** | 18 essential desktop, CDP browser, task & `pointer_control` tools | ~5.2k tokens | Legacy MCP clients expecting flat tool names (`window_state`, `browser_open`, etc.) |
 | **`all`** | Full 60-tool catalog (`super` + `core` + fine-grained mouse/key/replay) | ~10k tokens | Deep debugging, custom canvas mouse-down/up sequences, run replay |
 
