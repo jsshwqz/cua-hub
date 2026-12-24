@@ -6,12 +6,16 @@
 
 ## Unreleased
 
+## 0.4.1 — 2026-12-24
+
+> **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本集中落地多 AI 能力实测审计后的 P1/P2 修复与文档纠偏（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
+
 - **修复上游巡检误报与静默失效**：不再把分支基线（如 OpenCUA `main`）或换前缀的新产品线 tag（如 `cua-spaces-*`）与旧产品线基线硬比版本号；优先在原 tag 前缀内查找最新 tag，找不到或 API 限流/鉴权失败时标 `unknown` 并让巡检工作流失败报警，不再静默输出 “no upstream updates”；新增离线单元测试并纳入 CI `manifests` 门禁。
-- **纠正 `super` Schema `<1.8k Tokens` 失实宣传**：真机 `tools/list` 紧凑 Schema 实测 7,964 字符、`tiktoken` 计数 2,060（`o200k_base`）/ 1,897（`cl100k_base`）tokens，超出文档所写的 1,800 tokens；README、`skills/cua-hub/SKILL.md`、`integrations/skill/SKILL.md`、npm README、生态提交文档与代码注释统一改为真实字符预算（≤9,000 字符）与实测 token 量级，补充 core/all 实测 token 数、super 相对 all 的真实 Schema 缩减比例（约 90%），并注明 `--tools` 仅过滤 `tools/list` 而非服务端权限沙箱。
-- **补齐 `secret_env` 错误分支脱敏**：`run_flow` 使用 `secret_env` 注入密码的步骤失败时，此前 `redact_if_secret` 会原样透传底层输入工具的 `isError` 文本（可能回显输入明文或 UIA 回读值）；现在成功与失败分支统一脱敏，失败仍保持 `isError=true` 并返回不含明文与回读细节的失败说明。
-- **自更新回收陈旧 `.new.*` 临时包并在本机死代理拒连时回退直连**：此前只清理 `.old*`，进程在暂存 `.{exe}.new.{pid}` 后崩溃/被强杀会永久残留 `.new` 文件，且清扫仅在成功下载后的二进制替换阶段执行；现在启动后台更新节拍与手动更新入口即清扫 mtime 超过 24 小时的陈旧 `.new.*`（24 小时阈值保护正在写入的新暂存文件）。同时 GitHub Release 探测、REST 查询与归档/SHA256SUMS 下载在请求遇 `is_connect()` 失败且代理环境变量指向回环地址（127.0.0.0/8、`localhost`、`[::1]`，如已退出代理软件的 `127.0.0.1:7890`）时，自动以 `.no_proxy()` 直连客户端重试一次；非回环企业代理永不绕过。新增本机真实 10061 拒连回退与防误删单测。
-- **修复 `browser open` 忽略 `url` 及 `human`/`extract` Schema 与实现对齐**：`browser_open`（含 `super` 档 `browser {action:"open"}`）在 `start_url` 为空或缺省时回退读取 `url` 参数并同样做协议安全校验（此前静默忽略 `url` 落到默认页）；`human` Schema 补齐 handler 已支持的 `annotate` 参数与 `resume`/`annotate` 枚举，`resume` 带 `resume_token` 走 `resume_chain`、带 `run_id` 走 `resume_task`、两者皆无返回明确报错（不再落入 `pointer_control` 报误导性错误）；`extract` 描述移除不存在的桌面 `controls`/`window_text` 模式说明，改为如实描述浏览器 `mode` 与桌面可访问性文本树提取。
-- **修复 WinForms 合并树下 `active_dialog` 顶层字段缺失**：`window_state` / `sense`（`target="window"`）此前因 `covered_by`（≥60% 面积判重）提前跳过已合并进主窗 UIA 树的子弹窗，导致 `active_dialog` 不输出；现在判重只负责避免重复拼接弹窗树文本，`active_dialog` 摘要独立收集（含高危标记与按钮，仍不重复拼接树段落）。
+- **纠正 `super` Schema `<1.8k Tokens` 失实宣传**：真机 `tools/list` 紧凑 Schema 实测 7,964 字符、`tiktoken` 计数 2,060（`o200k_base`）/ 1,897（`cl100k_base`）tokens，超出文档所写的 1,800 tokens；README、`skills/cua-hub/SKILL.md`、`integrations/skill/SKILL.md`、npm README、生态提交文档与代码注释统一改为真实字符预算（≤9,000 字符）与实测 token 量级，补充 core/all 实测 token 数、super 相对 all 的真实 Schema 缩减比例（约 90%），并注明 `--tools` 仅过滤 `tools/list` 而非服务端权限沙箱，见 （PR #132）。
+- **补齐 `secret_env` 错误分支脱敏**：`run_flow` 使用 `secret_env` 注入密码的步骤失败时，此前 `redact_if_secret` 会原样透传底层输入工具的 `isError` 文本（可能回显输入明文或 UIA 回读值）；现在成功与失败分支统一脱敏，失败仍保持 `isError=true` 并返回不含明文与回读细节的失败说明，见 （PR #131）。
+- **自更新回收陈旧 `.new.*` 临时包并在本机死代理拒连时回退直连**：此前只清理 `.old*`，进程在暂存 `.{exe}.new.{pid}` 后崩溃/被强杀会永久残留 `.new` 文件，且清扫仅在成功下载后的二进制替换阶段执行；现在启动后台更新节拍与手动更新入口即清扫 mtime 超过 24 小时的陈旧 `.new.*`（24 小时阈值保护正在写入的新暂存文件）。同时 GitHub Release 探测、REST 查询与归档/SHA256SUMS 下载在请求遇 `is_connect()` 失败且代理环境变量指向回环地址（127.0.0.0/8、`localhost`、`[::1]`，如已退出代理软件的 `127.0.0.1:7890`）时，自动以 `.no_proxy()` 直连客户端重试一次；非回环企业代理永不绕过。新增本机真实 10061 拒连回退与防误删单测，见 （PR #129）。
+- **修复 `browser open` 忽略 `url` 及 `human`/`extract` Schema 与实现对齐**：`browser_open`（含 `super` 档 `browser {action:"open"}`）在 `start_url` 为空或缺省时回退读取 `url` 参数并同样做协议安全校验（此前静默忽略 `url` 落到默认页）；`human` Schema 补齐 handler 已支持的 `annotate` 参数与 `resume`/`annotate` 枚举，`resume` 带 `resume_token` 走 `resume_chain`、带 `run_id` 走 `resume_task`、两者皆无返回明确报错（不再落入 `pointer_control` 报误导性错误）；`extract` 描述移除不存在的桌面 `controls`/`window_text` 模式说明，改为如实描述浏览器 `mode` 与桌面可访问性文本树提取，见 （PR #130）。
+- **修复 WinForms 合并树下 `active_dialog` 顶层字段缺失**：`window_state` / `sense`（`target="window"`）此前因 `covered_by`（≥60% 面积判重）提前跳过已合并进主窗 UIA 树的子弹窗，导致 `active_dialog` 不输出；现在判重只负责避免重复拼接弹窗树文本，`active_dialog` 摘要独立收集（含高危标记与按钮，仍不重复拼接树段落），见 （PR #128）。
 
 ## 0.4.0 — 2026-12-22
 
