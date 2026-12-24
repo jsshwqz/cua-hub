@@ -11,7 +11,7 @@
     { "repo": "anthropics/anthropic-sdk-python", "tag": "v1.17.0", "affects": "Anthropic Computer Use 工具 schema/beta" }
   ],
   "crates": [
-    { "name": "xcap", "version": "0.10.1", "affects": "屏幕捕获" },
+    { "name": "xcap", "version": "0.10.2", "affects": "屏幕捕获" },
     { "name": "enigo", "version": "0.6.1", "affects": "鼠标键盘注入" },
     { "name": "zbus", "version": "5.19.0", "affects": "Linux AT-SPI" },
     { "name": "arboard", "version": "3.7.0", "affects": "剪贴板" },
