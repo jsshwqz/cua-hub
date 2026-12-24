@@ -12,6 +12,12 @@ cua-hub 的竞争力来自"集成"，所以必须把上游变化变成可发现�
 
 巡检发现新版本会创建或更新带 `upstream` 标签的 issue；没有变化则不打扰。
 
+巡检比较规则（`scripts/upstream_watch.mjs`）：
+- 只比较相同 tag 前缀的版本号（`v1.2.3` 与 `1.2.3` 视为同一前缀）；上游换 tag 产品线时（如 `cua-sdk-*` → `cua-spaces-*`），先在近期 tags 中查找原产品线最新 tag，找不到则标 `unknown` 并写明原因，不跨产品线硬比版本号。
+- 基线为非版本字符串（如分支 `main`）时不与 Release 版本号比较，不触发 `update`。
+- GitHub API 401 自动去掉 `GITHUB_TOKEN` 重试一次（兼容本地失效 token）；任一检查返回 `unknown` 时工作流会写入摘要并失败退出，绝不静默报成 “no upstream updates”。
+- 脚本单测：`node --test scripts/upstream_watch.test.mjs`（已纳入 CI `manifests` 门禁）。
+
 ## 监测项与代码边界
 
 | 上游 | 影响到 | 代码位置 | 升级方式 |
