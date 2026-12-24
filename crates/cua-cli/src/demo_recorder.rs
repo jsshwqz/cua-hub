@@ -675,9 +675,7 @@ mod tests {
 
     #[test]
     fn compiles_demo_session_into_semantic_parameterized_flow_skill_with_secret_guard() {
-        let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK.blocking_lock();
         let dir = std::env::temp_dir().join(format!("cua_demo_rec_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("CUA_HUB_SKILLS_DIR", &dir);
