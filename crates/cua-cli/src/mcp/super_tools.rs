@@ -104,7 +104,7 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "extract",
-            "description": "Read structured data with zero screenshots: browser `tables`/`fields`/`links`/`text`/`batch` (up to 8 background tabs), or desktop `window_text`/`clipboard`/`controls`.",
+            "description": "Read structured data with zero screenshots: browser `mode` `tables`/`fields`/`links`/`text`/`batch` (pass `urls` for batch, up to 8 URLs), or `source` `desktop` (window accessibility text) / `clipboard`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -177,11 +177,11 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "human",
-            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`resume_*`/`dialog_rules`).",
+            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume_chain", "resume_task", "dialog_rules"], "default": "status" },
+                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume", "resume_chain", "resume_task", "annotate", "dialog_rules"], "default": "status" },
                     "policy": { "type": "string", "enum": ["manual", "auto_yield", "unrestricted"] },
                     "motion": { "type": "string", "enum": ["smooth", "instant"] },
                     "visual_mode": { "type": "string", "enum": ["ambient", "cursor_only", "border_only", "off", "cycle"] },
@@ -192,7 +192,10 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "resume_token": { "type": "string" },
                     "run_id": { "type": "string" },
                     "op": { "type": "string", "enum": ["list", "add", "remove", "clear_session"] },
-                    "rule": { "type": "object" }
+                    "rule": { "type": "object" },
+                    "kind": { "type": "string" },
+                    "items": { "type": "array" },
+                    "clear": { "type": "boolean" }
                 }
             }
         }),
@@ -724,6 +727,30 @@ async fn handle_human(args: &Value) -> Value {
         .trim()
         .to_ascii_lowercase();
     match action.as_str() {
+        "resume" => {
+            let has_token = args["resume_token"]
+                .as_str()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let has_run_id = args["run_id"]
+                .as_str()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if has_token {
+                if let Some(tok) = args["resume_token"].as_str() {
+                    if flow::has_paused_flow(tok) {
+                        return flow::resume_flow(args).await;
+                    }
+                }
+                super::chain::call_tool("resume_chain", args).await
+            } else if has_run_id {
+                call_tool_single_inner("resume_task", args).await
+            } else {
+                tool_err(
+                    "`human` action `resume` requires `resume_token` (paused flow/chain) or `run_id` (paused task run)",
+                )
+            }
+        }
         "resume_chain" => {
             if let Some(tok) = args["resume_token"].as_str() {
                 if flow::has_paused_flow(tok) {
@@ -810,12 +837,59 @@ mod tests {
         let names: Vec<&str> = defs.iter().filter_map(|d| d["name"].as_str()).collect();
         assert_eq!(names, SUPER_TOOL_NAMES);
         let serialized = serde_json::to_string(&defs).unwrap();
-        // ~1.8k tokens ~= 7,200 chars; keep super schema well within budget.
+        // Keep super compact schema within the AGENTS.md 9,000-char budget
+        // (~8.1k chars after schema alignment, ~2.1k tokens).
         assert!(
-            serialized.len() < 8_000,
+            serialized.len() <= 9_000,
             "super schema too large: {} bytes",
             serialized.len()
         );
+    }
+
+    #[test]
+    fn human_and_extract_schemas_match_implemented_handlers() {
+        let defs = super_tool_defs();
+        let human = defs.iter().find(|d| d["name"] == "human").unwrap();
+        let actions: Vec<&str> = human["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for expected in [
+            "resume",
+            "resume_chain",
+            "resume_task",
+            "annotate",
+            "dialog_rules",
+        ] {
+            assert!(actions.contains(&expected), "human enum missing {expected}");
+        }
+
+        let extract = defs.iter().find(|d| d["name"] == "extract").unwrap();
+        let desc = extract["description"].as_str().unwrap_or("");
+        assert!(
+            !desc.contains("`controls`"),
+            "extract desc must not advertise non-existent controls mode: {desc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn human_bare_resume_without_token_gives_actionable_error() {
+        let res = handle_human(&json!({"action": "resume"})).await;
+        assert_eq!(res["isError"].as_bool(), Some(true));
+        let text = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("resume_token"), "unexpected message: {text}");
+        assert!(
+            !text.contains("unknown pointer_control"),
+            "must not leak pointer_control error: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn super_browser_open_url_alias_reaches_scheme_validation() {
+        let res = handle_browser(&json!({"action": "open", "url": "javascript:alert(1)"})).await;
+        assert_eq!(res["isError"].as_bool(), Some(true));
     }
 
     #[tokio::test]

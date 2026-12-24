@@ -83,6 +83,17 @@ pub(super) fn redact_secret_error(err: &str, secret: &str, safe_label: &str) -> 
     )
 }
 
+/// Resolve the initial page URL for `browser_open`: prefer `start_url` (core
+/// schema name), fall back to `url` (common caller habit for `browser open`).
+/// Whitespace-only values are ignored.
+fn browser_open_start_url(args: &Value) -> Option<&str> {
+    ["start_url", "url"]
+        .into_iter()
+        .filter_map(|key| args[key].as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
 pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Value {
     let sid_arg = args["session_id"]
         .as_str()
@@ -92,7 +103,8 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
     match name {
         "browser_open" => {
             let allow_unsafe = args["allow_unsafe_schemes"].as_bool().unwrap_or(false);
-            if let Some(url) = args["start_url"].as_str() {
+            let start_url = browser_open_start_url(args);
+            if let Some(url) = start_url {
                 if let Err(e) = cua_engine_browser::validate_browser_url(url, allow_unsafe) {
                     return tool_err(e);
                 }
@@ -109,7 +121,7 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
             };
             let opts = cua_engine_browser::LaunchOptions {
                 headed: args["headed"].as_bool().unwrap_or(false),
-                start_url: args["start_url"].as_str().map(str::to_string),
+                start_url: start_url.map(str::to_string),
                 window_size: (
                     args["width"].as_u64().unwrap_or(1440) as u32,
                     args["height"].as_u64().unwrap_or(900) as u32,
@@ -122,7 +134,7 @@ pub(super) async fn handle_browser_session_tool(name: &str, args: &Value) -> Val
                 Ok(s) => s,
                 Err(e) => return tool_err(e),
             };
-            if let Some(url) = args["start_url"].as_str() {
+            if let Some(url) = start_url {
                 let _ = session.navigate(url).await;
             }
             let loc = session.page_location().await.ok();
@@ -487,4 +499,45 @@ fn extract_req_from_args(
         selectors,
         limit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{browser_open_start_url, handle_browser_session_tool};
+    use serde_json::json;
+
+    #[test]
+    fn browser_open_start_url_prefers_start_url_and_falls_back_to_url() {
+        assert_eq!(
+            browser_open_start_url(
+                &json!({"start_url": "https://a.example", "url": "https://b.example"})
+            ),
+            Some("https://a.example")
+        );
+        assert_eq!(
+            browser_open_start_url(&json!({"url": "  https://b.example/path  "})),
+            Some("https://b.example/path")
+        );
+        assert_eq!(
+            browser_open_start_url(&json!({"start_url": "   ", "url": "https://b.example"})),
+            Some("https://b.example")
+        );
+        assert_eq!(browser_open_start_url(&json!({"start_url": " "})), None);
+        assert_eq!(browser_open_start_url(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn browser_open_url_alias_is_scheme_validated() {
+        let js_res =
+            handle_browser_session_tool("browser_open", &json!({"url": "javascript:alert(1)"}))
+                .await;
+        assert_eq!(js_res["isError"].as_bool(), Some(true));
+
+        let file_res = handle_browser_session_tool(
+            "browser_open",
+            &json!({"url": "file:///C:/Windows/win.ini"}),
+        )
+        .await;
+        assert_eq!(file_res["isError"].as_bool(), Some(true));
+    }
 }

@@ -37,6 +37,9 @@ const AUTO_ERROR_RETRY_SECS: u64 = 15 * 60;
 /// TTL for sharing the latest discovered tag across multiple Agent processes.
 const SHARED_LATEST_CACHE_TTL_SECS: u64 = 15 * 60;
 const AUTO_UPDATE_LOCK_STALE_SECS: u64 = 15 * 60;
+/// Only sweep staged `.new.<pid>` files untouched for at least 24 hours so an
+/// in-flight download/copy in another live process is never deleted.
+const STALE_STAGED_MIN_AGE_SECS: u64 = 24 * 60 * 60;
 
 const SKILL_MD_EMBEDDED: &str = include_str!("../../../skills/cua-hub/SKILL.md");
 
@@ -368,6 +371,62 @@ fn sweep_stale_old_backups(current_exe: &Path) {
     }
 }
 
+/// Pure predicate: staged temp files look like `.{exe_base}.new.<pid>` and are
+/// only stale once their mtime is >= [`STALE_STAGED_MIN_AGE_SECS`] old.
+fn is_stale_staged_name(name: &str, exe_base: &str, modified: SystemTime, now: SystemTime) -> bool {
+    let prefix = format!(".{exe_base}.new.");
+    let Some(suffix) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    now.duration_since(modified)
+        .map(|age| age.as_secs() >= STALE_STAGED_MIN_AGE_SECS)
+        .unwrap_or(false)
+}
+
+/// Remove stale `.new.<pid>` files inside `dir` older than 24h. Returns count removed.
+fn sweep_staged_files_in(dir: &Path, exe_base: &str, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&format!(".{exe_base}.new.")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|modified| is_stale_staged_name(name_str, exe_base, modified, now))
+            .unwrap_or(false);
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn sweep_stale_staged_backups(current_exe: &Path) {
+    let Some(parent) = current_exe.parent() else {
+        return;
+    };
+    let Some(base) = current_exe.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let _ = sweep_staged_files_in(parent, base, SystemTime::now());
+}
+
+fn sweep_stale_backups(current_exe: &Path) {
+    sweep_stale_old_backups(current_exe);
+    sweep_stale_staged_backups(current_exe);
+}
+
 /// Replace `current_exe` safely with `new_bin` (renaming active `.exe` to a unique
 /// `.old.<pid>` backup on Windows so consecutive updates never collide on a locked `.old`).
 pub fn replace_executable_safely(current_exe: &Path, new_bin: &Path) -> Result<()> {
@@ -382,7 +441,7 @@ pub fn replace_executable_safely(current_exe: &Path, new_bin: &Path) -> Result<(
         std::fs::set_permissions(new_bin, perms)?;
     }
 
-    sweep_stale_old_backups(current_exe);
+    sweep_stale_backups(current_exe);
 
     let parent = current_exe
         .parent()
@@ -546,21 +605,87 @@ fn canonical_exe_key(exe: &Path) -> String {
         .to_string()
 }
 
-fn meta_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+fn github_http_client(no_redirect: bool, no_proxy: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .user_agent(format!("cua-hub/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("build GitHub redirect probe HTTP client")
+        .timeout(Duration::from_secs(if no_redirect { 20 } else { 120 }));
+    if no_redirect {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().context("build GitHub HTTP client")
 }
 
-fn download_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(format!("cua-hub/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .context("build GitHub release download HTTP client")
+fn env_https_proxy() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+}
+
+/// Only loopback proxies (127.0.0.0/8, localhost, [::1]) qualify for direct
+/// fallback when they refuse connections (e.g. closed Clash/v2ray on :7890).
+/// Remote or corporate proxy servers are network policy boundaries and are
+/// never bypassed automatically.
+fn is_loopback_proxy_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(url) = reqwest::Url::parse(&candidate) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare == "::1" {
+        return true;
+    }
+    bare.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Send a GET via `primary`. Only when the failure is a connection error AND the
+/// configured proxy points to loopback do we retry once via `direct` (`.no_proxy()`).
+async fn send_get_with_fallback(
+    primary: &reqwest::Client,
+    direct: &reqwest::Client,
+    proxy_env: Option<&str>,
+    build_req: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    match build_req(primary).send().await {
+        Ok(resp) => Ok(resp),
+        Err(err) if err.is_connect() && proxy_env.map(is_loopback_proxy_url).unwrap_or(false) => {
+            build_req(direct)
+                .send()
+                .await
+                .context("retry GitHub request directly after loopback proxy connect failure")
+        }
+        Err(err) => Err(err).context("send GitHub HTTP request"),
+    }
+}
+
+async fn github_get_with_env_fallback(
+    no_redirect: bool,
+    build_req: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    let primary = github_http_client(no_redirect, false)?;
+    let direct = github_http_client(no_redirect, true)?;
+    let proxy_env = env_https_proxy();
+    send_get_with_fallback(&primary, &direct, proxy_env.as_deref(), build_req).await
 }
 
 fn github_token_from_env() -> Option<String> {
@@ -576,38 +701,37 @@ fn github_token_from_env() -> Option<String> {
 /// falls back to the REST API if needed).
 async fn discover_latest_tag() -> Result<String> {
     let probe_url = format!("{REPO_WEB_BASE}/releases/latest");
-    if let Ok(client) = meta_http_client() {
-        if let Ok(resp) = client.get(&probe_url).send().await {
-            if let Some(loc) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            {
-                if let Some(tag) = parse_tag_from_redirect_location(loc) {
-                    return Ok(tag);
-                }
+    if let Ok(resp) = github_get_with_env_fallback(true, |client| client.get(&probe_url)).await {
+        if let Some(loc) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(tag) = parse_tag_from_redirect_location(loc) {
+                return Ok(tag);
             }
         }
     }
 
     // Fallback: GitHub REST API (with optional token to avoid anonymous rate limits).
-    let client = download_http_client()?;
     let api_url = format!("{REPO_API_BASE}/releases/latest");
-    let mut req = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json");
-    if let Some(tok) = github_token_from_env() {
-        req = req.bearer_auth(tok);
-    }
-    let release = req
-        .send()
-        .await
-        .with_context(|| format!("fetch GitHub release from {api_url}"))?
-        .error_for_status()
-        .with_context(|| format!("GitHub release request failed for {api_url}"))?
-        .json::<Value>()
-        .await
-        .context("decode GitHub release response")?;
+    let token = github_token_from_env();
+    let release = github_get_with_env_fallback(false, |client| {
+        let mut req = client
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(tok) = token.as_deref() {
+            req = req.bearer_auth(tok);
+        }
+        req
+    })
+    .await
+    .with_context(|| format!("fetch GitHub release from {api_url}"))?
+    .error_for_status()
+    .with_context(|| format!("GitHub release request failed for {api_url}"))?
+    .json::<Value>()
+    .await
+    .context("decode GitHub release response")?;
     release["tag_name"]
         .as_str()
         .map(ToOwned::to_owned)
@@ -633,7 +757,6 @@ async fn install_release_by_tag(
     install_skill: bool,
     verbose: bool,
 ) -> Result<InstalledRelease> {
-    let client = download_http_client()?;
     let asset_name = platform_asset_name(std::env::consts::OS, std::env::consts::ARCH, tag)?;
     let base_url = std::env::var("CUA_HUB_RELEASE_BASE_URL")
         .ok()
@@ -647,9 +770,7 @@ async fn install_release_by_tag(
     if verbose {
         eprintln!("downloading {asset_name} from {asset_url}...");
     }
-    let archive_bytes = client
-        .get(&asset_url)
-        .send()
+    let archive_bytes = github_get_with_env_fallback(false, |client| client.get(&asset_url))
         .await
         .with_context(|| format!("download {asset_url}"))?
         .error_for_status()
@@ -657,9 +778,7 @@ async fn install_release_by_tag(
         .bytes()
         .await?;
 
-    let manifest = client
-        .get(&sums_url)
-        .send()
+    let manifest = github_get_with_env_fallback(false, |client| client.get(&sums_url))
         .await
         .with_context(|| format!("download {sums_url}"))?
         .error_for_status()
@@ -737,6 +856,9 @@ pub async fn run_update_structured(
     target_version: Option<String>,
     install_skill: bool,
 ) -> Result<UpdateOutcome> {
+    if let Ok(exe) = std::env::current_exe() {
+        sweep_stale_backups(&exe);
+    }
     let tag = match target_version.as_deref() {
         Some(v) => normalize_tag(v),
         None => discover_latest_tag().await?,
@@ -1122,6 +1244,11 @@ impl Drop for AutoUpdateLock {
 /// or installed on disk.
 async fn auto_update_once() -> Result<()> {
     init_notice_from_disk();
+    // Sweep stale `.old*` and aged `.new.*` leftovers on every worker tick, even
+    // when auto-update is disabled or GitHub fetch later fails.
+    if let Ok(exe) = std::env::current_exe() {
+        sweep_stale_backups(&exe);
+    }
     if !auto_update_enabled() {
         return Ok(());
     }
@@ -1280,6 +1407,193 @@ pub async fn watch_for_updates() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_proxy_detection_only_matches_local_addresses() {
+        for ok in [
+            "http://127.0.0.1:7890",
+            "127.0.0.1:7890",
+            "http://localhost:10810",
+            "socks5://127.0.0.1:10808",
+            "http://[::1]:7890",
+            "http://127.0.0.2:8080",
+        ] {
+            assert!(is_loopback_proxy_url(ok), "expected loopback: {ok}");
+        }
+        for not_local in [
+            "",
+            "http://192.168.1.5:7890",
+            "http://10.0.0.8:7890",
+            "http://proxy.corp.example:8080",
+            "not a url",
+        ] {
+            assert!(
+                !is_loopback_proxy_url(not_local),
+                "must not treat as loopback: {not_local}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_staged_sweep_removes_only_old_new_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "cua-staged-sweep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        let old_time = now - Duration::from_secs(STALE_STAGED_MIN_AGE_SECS + 3600);
+        let fresh_time = now - Duration::from_secs(60);
+
+        let stale_path = dir.join(".cua-hub.exe.new.111");
+        let fresh_path = dir.join(".cua-hub.exe.new.222");
+        let future_path = dir.join(".cua-hub.exe.new.333");
+        let old_backup = dir.join("cua-hub.exe.old.444");
+        for p in [&stale_path, &fresh_path, &future_path, &old_backup] {
+            std::fs::write(p, b"exe").unwrap();
+        }
+        // Open with write access: Windows SetFileTime requires FILE_WRITE_ATTRIBUTES
+        // (File::open is read-only and fails with AccessDenied on Windows). Drop each
+        // handle before sweeping so deletion never races an open handle.
+        for (path, mtime) in [
+            (&stale_path, old_time),
+            (&fresh_path, fresh_time),
+            (&future_path, now + Duration::from_secs(3600)),
+        ] {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+            drop(file);
+        }
+
+        let removed = sweep_staged_files_in(&dir, "cua-hub.exe", now);
+        assert_eq!(removed, 1);
+        assert!(!stale_path.exists(), "24h-old staged temp must be removed");
+        assert!(
+            fresh_path.exists(),
+            "fresh in-flight staged file must survive"
+        );
+        assert!(
+            future_path.exists(),
+            "future-mtime staged file must survive"
+        );
+        assert!(
+            old_backup.exists(),
+            ".old backups handled by existing sweep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dead_loopback_proxy_falls_back_but_remote_proxy_never_bypassed() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Counting local HTTP server on 127.0.0.1:0 (handles multiple connections).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server_port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_t = Arc::clone(&stop);
+        let hits_t = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let body = b"ok";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Reserve then drop a local port so nothing listens there (10061 refused).
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dead_proxy = format!("http://127.0.0.1:{dead_port}");
+        let target_url = format!("http://127.0.0.1:{server_port}/ping");
+
+        // Explicit proxy with `no_proxy(None)` so ambient NO_PROXY cannot make
+        // `primary` bypass the dead proxy and cause a false-positive pass.
+        let proxy = reqwest::Proxy::all(&dead_proxy).unwrap().no_proxy(None);
+        let primary = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let direct = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // 1. Prove `primary` itself really fails through the dead proxy and the
+        // local HTTP server receives zero requests from it.
+        let primary_alone = primary.get(&target_url).send().await;
+        assert!(
+            primary_alone
+                .as_ref()
+                .err()
+                .map(|e| e.is_connect())
+                .unwrap_or(false),
+            "primary must fail with connect error via dead proxy: {:?}",
+            primary_alone.map(|r| r.status())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "server must not be hit yet");
+
+        // 2. With loopback proxy env set, fallback reaches the server exactly once.
+        let resp =
+            send_get_with_fallback(&primary, &direct, Some(&dead_proxy), |c| c.get(&target_url))
+                .await
+                .expect("loopback dead proxy must fall back to direct connection");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "server must be hit by fallback once"
+        );
+
+        // 3. Non-loopback proxy must never be bypassed: fails and hits nothing new.
+        let remote_proxy_guard =
+            send_get_with_fallback(&primary, &direct, Some("http://192.168.1.5:7890"), |c| {
+                c.get(&target_url)
+            })
+            .await;
+        assert!(
+            remote_proxy_guard.is_err(),
+            "non-loopback proxy must not be bypassed"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "remote proxy guard must not hit server"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
 
     #[test]
     fn semver_comparison_and_asset_names() {
