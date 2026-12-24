@@ -2300,10 +2300,17 @@ async fn execute_sub_goal(
 }
 
 fn redact_if_secret(step: &Value, res: Value, safe_label: &str) -> Value {
-    if step["secret_env"].as_str().is_some() && !is_err(&res) {
+    if step["secret_env"].as_str().is_none() {
+        return res;
+    }
+    if !is_err(&res) {
         return tool_ok(json!({ "ok": true, "note": format!("injected {safe_label}") }));
     }
-    res
+    // Underlying input tools may echo typed text or UIA readback values in their
+    // failure text. Never forward those error payloads for secret_env inputs.
+    tool_err(format!(
+        "{safe_label} failed (error and readback details redacted for secret_env)"
+    ))
 }
 
 async fn execute_wait_for(step: &Value, window: Option<&Value>, session_id: Option<&str>) -> Value {
@@ -2759,6 +2766,40 @@ async fn evaluate_condition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_env_error_branch_is_redacted_and_keeps_error_flag() {
+        let step = json!({"secret_env": "CUA_TEST_SECRET"});
+        let res = tool_err("typing failed; readback was CuaSecret_123456 near target");
+        let redacted = redact_if_secret(&step, res, "secret field password");
+        assert!(
+            is_err(&redacted),
+            "redacted failure must remain isError=true"
+        );
+        let text = result_text(&redacted);
+        assert!(!text.contains("CuaSecret_123456"), "secret leaked: {text}");
+        assert!(
+            text.contains("redacted for secret_env"),
+            "unexpected text: {text}"
+        );
+    }
+
+    #[test]
+    fn secret_env_success_and_non_secret_error_paths_behave_as_expected() {
+        let secret_step = json!({"secret_env": "CUA_TEST_SECRET"});
+        let ok_res = redact_if_secret(
+            &secret_step,
+            tool_ok(json!({"ok": true, "echo": "CuaSecret_123456"})),
+            "secret field password",
+        );
+        assert!(!is_err(&ok_res));
+        assert!(!result_text(&ok_res).contains("CuaSecret_123456"));
+
+        let plain_step = json!({"text": "ordinary"});
+        let plain_err = redact_if_secret(&plain_step, tool_err("plain failure detail"), "field");
+        assert!(is_err(&plain_err));
+        assert_eq!(result_text(&plain_err), "plain failure detail");
+    }
 
     #[test]
     fn parse_semantic_selector_handles_browser_and_desktop_forms() {

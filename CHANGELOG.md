@@ -7,6 +7,7 @@
 ## Unreleased
 
 - **修复上游巡检误报与静默失效**：不再把分支基线（如 OpenCUA `main`）或换前缀的新产品线 tag（如 `cua-spaces-*`）与旧产品线基线硬比版本号；优先在原 tag 前缀内查找最新 tag，找不到或 API 限流/鉴权失败时标 `unknown` 并让巡检工作流失败报警，不再静默输出 “no upstream updates”；新增离线单元测试并纳入 CI `manifests` 门禁。
+- **补齐 `secret_env` 错误分支脱敏**：`run_flow` 使用 `secret_env` 注入密码的步骤失败时，此前 `redact_if_secret` 会原样透传底层输入工具的 `isError` 文本（可能回显输入明文或 UIA 回读值）；现在成功与失败分支统一脱敏，失败仍保持 `isError=true` 并返回不含明文与回读细节的失败说明。
 - **修复 WinForms 合并树下 `active_dialog` 顶层字段缺失**：`window_state` / `sense`（`target="window"`）此前因 `covered_by`（≥60% 面积判重）提前跳过已合并进主窗 UIA 树的子弹窗，导致 `active_dialog` 不输出；现在判重只负责避免重复拼接弹窗树文本，`active_dialog` 摘要独立收集（含高危标记与按钮，仍不重复拼接树段落）。
 
 ## 0.4.0 — 2026-12-22
