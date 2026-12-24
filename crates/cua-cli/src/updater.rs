@@ -1456,18 +1456,18 @@ mod tests {
         for p in [&stale_path, &fresh_path, &future_path, &old_backup] {
             std::fs::write(p, b"exe").unwrap();
         }
-        std::fs::File::open(&stale_path)
-            .unwrap()
-            .set_modified(old_time)
-            .unwrap();
-        std::fs::File::open(&fresh_path)
-            .unwrap()
-            .set_modified(fresh_time)
-            .unwrap();
-        std::fs::File::open(&future_path)
-            .unwrap()
-            .set_modified(now + Duration::from_secs(3600))
-            .unwrap();
+        // Open with write access: Windows SetFileTime requires FILE_WRITE_ATTRIBUTES
+        // (File::open is read-only and fails with AccessDenied on Windows). Drop each
+        // handle before sweeping so deletion never races an open handle.
+        for (path, mtime) in [
+            (&stale_path, old_time),
+            (&fresh_path, fresh_time),
+            (&future_path, now + Duration::from_secs(3600)),
+        ] {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(mtime).unwrap();
+            drop(file);
+        }
 
         let removed = sweep_staged_files_in(&dir, "cua-hub.exe", now);
         assert_eq!(removed, 1);
