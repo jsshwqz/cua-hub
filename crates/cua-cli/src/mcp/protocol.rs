@@ -164,7 +164,7 @@ pub(super) const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Tool exposure profile for `cua-hub serve --tools <super|core|all>` (or `CUA_HUB_TOOLS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ToolProfile {
-    /// Ultra-compact 8-tool orthogonal facade (<1.8k tokens): sense, run_flow, extract, browser, skill, human, app_fast, raw.
+    /// Compact 8-tool orthogonal facade (schema <=9,000 chars, ~2.1k tokens): sense, run_flow, extract, browser, skill, human, app_fast, raw.
     Super,
     /// Curated core automation & browser tools (~18 essential tools).
     Core,

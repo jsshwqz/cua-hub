@@ -7,6 +7,7 @@
 ## Unreleased
 
 - **修复上游巡检误报与静默失效**：不再把分支基线（如 OpenCUA `main`）或换前缀的新产品线 tag（如 `cua-spaces-*`）与旧产品线基线硬比版本号；优先在原 tag 前缀内查找最新 tag，找不到或 API 限流/鉴权失败时标 `unknown` 并让巡检工作流失败报警，不再静默输出 “no upstream updates”；新增离线单元测试并纳入 CI `manifests` 门禁。
+- **纠正 `super` Schema `<1.8k Tokens` 失实宣传**：真机 `tools/list` 紧凑 Schema 实测 7,964 字符、`tiktoken` 计数 2,060（`o200k_base`）/ 1,897（`cl100k_base`）tokens，超出文档所写的 1,800 tokens；README、`skills/cua-hub/SKILL.md`、`integrations/skill/SKILL.md`、npm README、生态提交文档与代码注释统一改为真实字符预算（≤9,000 字符）与实测 token 量级，补充 core/all 实测 token 数、super 相对 all 的真实 Schema 缩减比例（约 90%），并注明 `--tools` 仅过滤 `tools/list` 而非服务端权限沙箱。
 - **修复 WinForms 合并树下 `active_dialog` 顶层字段缺失**：`window_state` / `sense`（`target="window"`）此前因 `covered_by`（≥60% 面积判重）提前跳过已合并进主窗 UIA 树的子弹窗，导致 `active_dialog` 不输出；现在判重只负责避免重复拼接弹窗树文本，`active_dialog` 摘要独立收集（含高危标记与按钮，仍不重复拼接树段落）。
 
 ## 0.4.0 — 2026-12-22

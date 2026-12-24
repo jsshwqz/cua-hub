@@ -1,7 +1,7 @@
 //! High-density 8-tool MCP facade (`--tools super`, `CUA_HUB_TOOLS=super`).
 //!
 //! Collapses 50+ fine-grained desktop/browser/control tools into 8 orthogonal
-//! tools (<1.8k tokens total schema) while keeping `--tools core` and
+//! tools (schema budget <=9,000 compact chars, ~2.1k tokens) while keeping `--tools core` and
 //! `--tools all` 100% backward-compatible.
 
 use std::collections::HashMap;

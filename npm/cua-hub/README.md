@@ -19,7 +19,7 @@ Use `npx` in any MCP client (`Antigravity`, `Claude Desktop`, `Claude Code`, `Cu
 }
 ```
 
-- `--tools super` *(Recommended)*: Exposes **8 orthogonal super-tools** (`sense`, `run_flow`, `extract`, `browser`, `skill`, `human`, `app_fast`, `raw`) in **< 1.8k schema tokens** (~82% token savings).
+- `--tools super` *(Recommended)*: Exposes **8 orthogonal super-tools** (`sense`, `run_flow`, `extract`, `browser`, `skill`, `human`, `app_fast`, `raw`) within **9,000 compact schema chars** (measured 7,964 chars / ~2.1k tokens on v0.4.0, ~90% smaller schema than `all`).
 - `--tools core`: Exposes **18 flat core tools** (`window_state`, `invoke_element`, `browser_open`, `pointer_control`, etc.).
 - `--tools all`: Exposes the complete **60-tool** catalog.
 

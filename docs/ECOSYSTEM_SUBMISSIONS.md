@@ -72,7 +72,7 @@
 - **可选环境变量说明**：
   | 变量名 | 是否必填 | 默认值 | 用途说明 |
   | :--- | :--- | :--- | :--- |
-  | `CUA_HUB_TOOLS` | 否 | `all` | 工具暴露档位：`super`（8 工具 <1.8k Tokens）、`core`（18 工具）、`all`（60 工具） |
+  | `CUA_HUB_TOOLS` | 否 | `all` | 工具暴露档位：`super`（8 工具，紧凑 Schema ≤9,000 字符 / 约 2.1k Tokens）、`core`（18 工具）、`all`（60 工具） |
   | `CUA_HUB_CONTROL_POLICY` | 否 | `auto_yield` | 人机鼠标控制权策略：`manual`（人工锁死防抢）、`auto_yield`、`unrestricted` |
   | `CUA_HUB_POINTER_MOTION` | 否 | `smooth` | 鼠标轨迹模式：`smooth`（教学弧线+光环）或 `instant`（瞬移） |
   | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | 否 | 空 | 仅在调用内置 `run_task` / `browser_task` 子循环时需要；宿主 Agent 直驱 `sense`/`run_flow`/`browser` 无需配置任何 Key |
