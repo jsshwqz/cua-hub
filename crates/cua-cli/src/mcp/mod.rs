@@ -978,6 +978,10 @@ mod tests {
 
     #[test]
     fn external_input_pauses_chain_with_step_number_and_resumes_from_last_verified_effect() {
+        // This test reads/writes the shared takeover epoch, last-agent cursor and
+        // external-input map; hold the global test lock for the whole body so a
+        // concurrent chain test cannot preempt step 0 or leave a stale event.
+        let _guard = TEST_GLOBAL_LOCK.blocking_lock();
         reset_concurrency_state();
         let rt = tokio::runtime::Runtime::new().unwrap();
 
