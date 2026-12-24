@@ -841,15 +841,13 @@ mod tests {
     #[tokio::test]
     async fn mcp_skill_compile_list_inspect_dry_run_and_delete() {
         let _global_guard = super::super::chain::TEST_GLOBAL_LOCK.lock().await;
-        let dir = {
-            let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let d = std::env::temp_dir().join(format!("cua_super_skill_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&d);
-            std::env::set_var("CUA_HUB_SKILLS_DIR", &d);
-            d
-        };
+        // Hold the env lock for the entire test body; previously it was dropped right after
+        // set_var, letting another test clear CUA_HUB_SKILLS_DIR mid-run and redirect writes
+        // into the real `data/skills` directory.
+        let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("cua_super_skill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("CUA_HUB_SKILLS_DIR", &dir);
 
         let compiled = handle_skill(&json!({
             "action": "compile",
@@ -942,13 +940,8 @@ mod tests {
         cua_io::recorder::reset_for_tests();
         cua_io::supervise::global_state().reset_running();
 
-        {
-            let _env_guard = crate::skill_compiler::TEST_SKILL_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            std::env::remove_var("CUA_HUB_SKILLS_DIR");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        std::env::remove_var("CUA_HUB_SKILLS_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
