@@ -3,7 +3,7 @@
 //! clients.
 
 mod audit;
-mod chain;
+pub(crate) mod chain;
 mod dialog_guard;
 mod flow;
 mod protocol;
@@ -705,6 +705,8 @@ mod tests {
     fn model_driven_entry_points_default_to_asking() {
         // Both of these let a model choose the command, so silence cannot mean
         // consent: a caller has to pass `yes`, or be able to answer a prompt.
+        // Isolate ambient approval-default env vars and config files.
+        let _approval_env = super::protocol::ApprovalEnvGuard::new();
         let run = run_options_from_args(&json!({ "task": "x" })).expect("run options");
         assert!(!run.yes, "run_task must not default to auto-yes");
         assert!(!run.allow_high);
@@ -1663,8 +1665,12 @@ mod tests {
     #[tokio::test]
     async fn pointer_control_switches_owner_and_updates_preferences() {
         let _guard = TEST_GLOBAL_LOCK.lock().await;
-        let tmp = std::env::temp_dir().join("cua-hub-test-mcp-pointer-control.json");
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-mcp-pointer-control-{}.json",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&tmp);
+        let prev_prefs_path = std::env::var_os("CUA_HUB_PREFS_PATH");
         std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
         cua_io::supervise::global_state().reset_running();
 
@@ -1720,8 +1726,14 @@ mod tests {
         .await;
         assert_eq!(bad["isError"], true);
 
+        // Restore clean agent state while CUA_HUB_PREFS_PATH still points at the
+        // isolated temp file so nothing is written to the real user prefs file.
+        let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
         cua_io::supervise::global_state().reset_running();
-        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        match prev_prefs_path {
+            Some(v) => std::env::set_var("CUA_HUB_PREFS_PATH", v),
+            None => std::env::remove_var("CUA_HUB_PREFS_PATH"),
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 

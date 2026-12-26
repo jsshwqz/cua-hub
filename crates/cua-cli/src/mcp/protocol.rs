@@ -84,6 +84,80 @@ pub(super) fn elicitor() -> &'static OnceLock<Elicitor> {
     &ELICITOR
 }
 
+fn approval_defaults_file_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("CUA_HUB_APPROVAL_DEFAULTS_PATH") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return Some(std::path::PathBuf::from(t));
+        }
+    }
+    std::env::var("APPDATA").ok().map(|base| {
+        std::path::PathBuf::from(base)
+            .join("cua-hub")
+            .join("approval-defaults.json")
+    })
+}
+
+fn env_bool_override(key: &str) -> Option<bool> {
+    match std::env::var(key) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+fn file_approval_defaults() -> (bool, bool) {
+    type Cache = Option<(
+        Option<std::path::PathBuf>,
+        Option<std::time::SystemTime>,
+        (bool, bool),
+    )>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    let path = approval_defaults_file_path();
+    let mtime = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()));
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut g = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((ref prev_path, ref prev_mtime, vals)) = *g {
+        if prev_path == &path && prev_mtime == &mtime {
+            return vals;
+        }
+    }
+    let vals = if let (Some(p), Some(_)) = (path.as_ref(), mtime) {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|v| {
+                (
+                    v["yes"].as_bool().unwrap_or(false),
+                    v["allow_high"].as_bool().unwrap_or(false),
+                )
+            })
+            .unwrap_or((false, false))
+    } else {
+        (false, false)
+    };
+    *g = Some((path, mtime, vals));
+    vals
+}
+
+/// Server-wide pre-approval default for medium-risk actions (`yes`).
+/// Priority: tool arg (handled by caller's `unwrap_or_else`) > `CUA_HUB_YES` env > `approval-defaults.json` > false.
+pub(crate) fn default_yes_flag() -> bool {
+    env_bool_override("CUA_HUB_YES").unwrap_or_else(|| file_approval_defaults().0)
+}
+
+/// Server-wide pre-approval default for high-risk actions (`allow_high`).
+/// Priority: tool arg > `CUA_HUB_ALLOW_HIGH` env > `approval-defaults.json` > false.
+/// Note: human manual-takeover locks are a separate layer and are never bypassed by this flag.
+pub(crate) fn default_allow_high_flag() -> bool {
+    env_bool_override("CUA_HUB_ALLOW_HIGH").unwrap_or_else(|| file_approval_defaults().1)
+}
+
 pub(super) fn approver_from_elicitor() -> Option<runner::Approver> {
     let elicitor = elicitor().get()?.clone();
     Some(Arc::new(move |risk, description| {
@@ -114,8 +188,10 @@ pub(crate) fn run_options_from_args(args: &Value) -> std::result::Result<RunOpti
     Ok(RunOptions {
         task,
         max_steps: args["max_steps"].as_u64().unwrap_or(20) as u32,
-        yes: args["yes"].as_bool().unwrap_or(false),
-        allow_high: args["allow_high"].as_bool().unwrap_or(false),
+        yes: args["yes"].as_bool().unwrap_or_else(default_yes_flag),
+        allow_high: args["allow_high"]
+            .as_bool()
+            .unwrap_or_else(default_allow_high_flag),
         allow_prefixes: cua_core::policy::allow_prefixes_from_env(),
         dry_run: args["dry_run"].as_bool().unwrap_or(false),
         engine,
@@ -148,8 +224,10 @@ pub(crate) fn orchestrate_options_from_args(
         headed: args["headed"].as_bool().unwrap_or(false),
         // Neither default may be `true`: a caller that lets a model plan commands
         // must say so explicitly, or be able to answer a confirmation.
-        yes: args["yes"].as_bool().unwrap_or(false),
-        allow_high: args["allow_high"].as_bool().unwrap_or(false),
+        yes: args["yes"].as_bool().unwrap_or_else(default_yes_flag),
+        allow_high: args["allow_high"]
+            .as_bool()
+            .unwrap_or_else(default_allow_high_flag),
         allow_prefixes: cua_core::policy::allow_prefixes_from_env(),
         run_dir: None,
         // The same client that answers an elicitation for `run_task` can answer
@@ -1326,5 +1404,112 @@ pub(super) fn add_chain_controls(defs: &mut Value) {
             "stop_on_unchanged".to_string(),
             stop_on_unchanged_schema.clone(),
         );
+    }
+}
+
+#[cfg(test)]
+pub(super) struct ApprovalEnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: [(&'static str, Option<std::ffi::OsString>); 3],
+    dir: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl ApprovalEnvGuard {
+    pub(super) fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+        let lock = MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let keys = [
+            "CUA_HUB_YES",
+            "CUA_HUB_ALLOW_HIGH",
+            "CUA_HUB_APPROVAL_DEFAULTS_PATH",
+        ];
+        let prev = keys.map(|k| (k, std::env::var_os(k)));
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "cua-approval-env-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create approval env test dir");
+        std::env::set_var("CUA_HUB_APPROVAL_DEFAULTS_PATH", dir.join("defaults.json"));
+        Self {
+            _lock: lock,
+            prev,
+            dir,
+        }
+    }
+
+    pub(super) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+}
+
+#[cfg(test)]
+impl Drop for ApprovalEnvGuard {
+    fn drop(&mut self) {
+        for (k, val) in &self.prev {
+            match val {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod approval_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn approval_defaults_are_false_without_env_or_file() {
+        let env = ApprovalEnvGuard::new();
+        assert!(!default_yes_flag());
+        assert!(!default_allow_high_flag());
+
+        let bad = env.dir().join("invalid.json");
+        std::fs::write(&bad, "not json").unwrap();
+        std::env::set_var("CUA_HUB_APPROVAL_DEFAULTS_PATH", &bad);
+        assert!(!default_yes_flag(), "malformed file must fail closed");
+        assert!(!default_allow_high_flag());
+    }
+
+    #[test]
+    fn approval_defaults_priority_env_over_file_and_arg_over_env() {
+        let env = ApprovalEnvGuard::new();
+        let file_path = env.dir().join("on.json");
+        std::fs::write(&file_path, r#"{"yes":true,"allow_high":true}"#).unwrap();
+        std::env::set_var("CUA_HUB_APPROVAL_DEFAULTS_PATH", &file_path);
+
+        // File-only defaults apply when env vars are unset.
+        assert!(default_yes_flag());
+        assert!(default_allow_high_flag());
+
+        // Env var overrides file value (both true and false).
+        std::env::set_var("CUA_HUB_YES", "false");
+        std::env::set_var("CUA_HUB_ALLOW_HIGH", "0");
+        assert!(!default_yes_flag());
+        assert!(!default_allow_high_flag());
+
+        // Explicit tool argument always wins over env defaults.
+        let explicit_false =
+            run_options_from_args(&json!({"task":"x","yes":false,"allow_high":false}))
+                .expect("run options");
+        assert!(!explicit_false.yes && !explicit_false.allow_high);
+
+        std::env::set_var("CUA_HUB_YES", "1");
+        std::env::set_var("CUA_HUB_ALLOW_HIGH", "yes");
+        let explicit_true =
+            run_options_from_args(&json!({"task":"x","yes":false,"allow_high":false}))
+                .expect("run options");
+        assert!(!explicit_true.yes && !explicit_true.allow_high);
+        let default_from_env = run_options_from_args(&json!({"task":"x"})).expect("run options");
+        assert!(default_from_env.yes && default_from_env.allow_high);
     }
 }

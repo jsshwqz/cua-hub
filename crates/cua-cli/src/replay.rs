@@ -271,16 +271,27 @@ mod tests {
 
     #[test]
     fn reads_summary_from_outcome() {
-        let dir = std::env::temp_dir().join(format!("cua-replay-test-{}", std::process::id()));
+        // Use a dedicated isolated parent directory and query the filesystem
+        // listing directly so ambient run directories and the process-global
+        // SQLite database cannot crowd out or shadow this fixture.
+        let root = std::env::temp_dir().join(format!(
+            "cua-replay-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let dir = root.join("run-demo");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("outcome.json"),
             r#"{"task":"demo","outcome":"completed: ok","steps":3}"#,
         )
         .unwrap();
-        let runs = list_runs(dir.parent().unwrap(), 10).unwrap();
+        let runs = list_runs_from_fs(&root, 10).unwrap();
         assert!(runs.iter().any(|r| r.task == "demo" && r.steps == 3));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

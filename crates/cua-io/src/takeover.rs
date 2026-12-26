@@ -64,6 +64,8 @@ pub struct TakeoverState {
     anchor_valid: AtomicBool,
     /// Timestamp (ms) of the last physical `VK_ESCAPE` keydown for double-Esc e-stop.
     last_esc_ms: AtomicU64,
+    /// Cross-process synced grace deadline (`GetTickCount64`) for mouse-move after handback to AI.
+    handback_grace_until: AtomicU64,
 }
 
 pub const RUNNING: u8 = 0;
@@ -97,6 +99,7 @@ impl TakeoverState {
             anchor_y: AtomicI32::new(0),
             anchor_valid: AtomicBool::new(false),
             last_esc_ms: AtomicU64::new(0),
+            handback_grace_until: AtomicU64::new(0),
         }
     }
 
@@ -132,6 +135,27 @@ impl TakeoverState {
         self.manual_hold.load(Ordering::Relaxed)
     }
 
+    /// Applies the cross-process shared lease flags onto local atomics without persisting back.
+    pub fn apply_shared_lease(&self, manual_hold: bool, paused: bool, stopped: bool) {
+        self.manual_hold
+            .store(manual_hold || stopped, Ordering::Relaxed);
+        if stopped {
+            self.status.store(STOPPED, Ordering::Relaxed);
+        } else if paused || manual_hold {
+            self.status.store(PAUSED, Ordering::Relaxed);
+        } else {
+            self.status.store(RUNNING, Ordering::Relaxed);
+        }
+    }
+
+    pub fn last_human_ms(&self) -> u64 {
+        self.last_human.load(Ordering::Relaxed)
+    }
+
+    pub fn set_last_human_ms(&self, ts: u64) {
+        self.last_human.store(ts, Ordering::Relaxed);
+    }
+
     pub fn owner(&self) -> ControlOwner {
         if self.status() == RUNNING {
             ControlOwner::Agent
@@ -155,9 +179,22 @@ impl TakeoverState {
             .compare_exchange(RUNNING, PAUSED, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    pub fn handback_grace_until(&self) -> u64 {
+        self.handback_grace_until.load(Ordering::Relaxed)
+    }
+
+    pub fn set_handback_grace(&self, until_ms: u64) {
+        self.handback_grace_until.store(until_ms, Ordering::Relaxed);
+    }
+
+    pub fn reset_mouse_anchor(&self) {
+        self.anchor_valid.store(false, Ordering::Relaxed);
+    }
+
     /// Explicitly hand desktop control back to the AI agent (clears `manual_hold`).
     pub fn hand_to_agent(&self) {
         self.manual_hold.store(false, Ordering::Relaxed);
+        self.reset_mouse_anchor();
         self.last_human.store(now_ms(), Ordering::Relaxed);
         let _ = self
             .status
@@ -234,6 +271,56 @@ impl TakeoverState {
             self.anchor_x.store(x, Ordering::Relaxed);
             self.anchor_y.store(y, Ordering::Relaxed);
             self.note_human_input(now_ms);
+            return true;
+        }
+        false
+    }
+
+    /// Under `ManualSwitch` (`policy="manual"`), ANY deliberate physical mouse movement
+    /// (> `MOUSE_PREEMPT_THRESHOLD_PX` Manhattan from anchor) locks control to Human — even
+    /// when the agent is idle (`agent_busy == false`). `grace_until_ms` suppresses micro-moves
+    /// right after an explicit handback to AI so moving the mouse away from `[交还AI]` doesn't
+    /// immediately re-lock Human. Returns `true` ONLY on the transition that engages human hold
+    /// (so callers persist to disk once per gesture, never on every mouse-move sample).
+    pub fn note_manual_switch_mouse_move(
+        &self,
+        x: i32,
+        y: i32,
+        now_ms: u64,
+        grace_until_ms: u64,
+    ) -> bool {
+        if self.is_manual_hold() || self.is_paused() || self.is_stopped() {
+            self.set_last_human_ms(now_ms);
+            self.anchor_x.store(x, Ordering::Relaxed);
+            self.anchor_y.store(y, Ordering::Relaxed);
+            self.anchor_valid.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if now_ms < grace_until_ms {
+            self.anchor_x.store(x, Ordering::Relaxed);
+            self.anchor_y.store(y, Ordering::Relaxed);
+            self.anchor_valid.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if !self.anchor_valid.swap(true, Ordering::Relaxed) {
+            self.anchor_x.store(x, Ordering::Relaxed);
+            self.anchor_y.store(y, Ordering::Relaxed);
+            return false;
+        }
+        let ax = self.anchor_x.load(Ordering::Relaxed);
+        let ay = self.anchor_y.load(Ordering::Relaxed);
+        let dist = x
+            .saturating_sub(ax)
+            .abs()
+            .saturating_add(y.saturating_sub(ay).abs());
+        if dist > MOUSE_PREEMPT_THRESHOLD_PX {
+            self.anchor_x.store(x, Ordering::Relaxed);
+            self.anchor_y.store(y, Ordering::Relaxed);
+            // Explicit manual-switch preemption must ALWAYS engage manual_hold (never depend on
+            // a stale process-local policy cache inside note_human_input) and revoke in-flight queues.
+            self.hand_to_human();
+            self.set_last_human_ms(now_ms);
+            self.abort_epoch.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
@@ -353,12 +440,101 @@ pub(crate) fn is_injected_mouse_event(flags: u32) -> bool {
     flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
 }
 
+/// Whether screen point `(x, y)` lands on our own supervision control bar window.
+/// Clicks/moves on the bar are handled ONLY by the bar's own button logic — never by the
+/// global physical-input hook (which otherwise pre-locks Human and fights `toggle`).
+/// Pure user32 window queries (no locks, no disk I/O), safe inside `WH_MOUSE_LL`.
+#[cfg(windows)]
+pub(crate) fn is_over_supervise_bar(x: i32, y: i32) -> bool {
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetClassNameW, IsWindowVisible, WindowFromPoint, GA_ROOT,
+        };
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root.0.is_null() { hwnd } else { root };
+        if !IsWindowVisible(target).as_bool() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(target, &mut buf);
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        cls == "CUA_Supervise_Bar"
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_over_supervise_bar(_x: i32, _y: i32) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub use imp::spawn_takeover_shared;
 
+/// Whether a physical key event belongs to one of cua-hub's own Ctrl+Alt control hotkeys.
+/// Such keystrokes must not be treated as generic human-input preemption before WM_HOTKEY
+/// arrives (otherwise pressing Ctrl pauses first and Ctrl+Alt+M immediately toggles back to AI).
+pub(crate) fn is_manual_hotkey_chord(vk: u32, ctrl_down: bool, alt_down: bool) -> bool {
+    ctrl_down && alt_down && is_manual_hotkey_letter(vk)
+}
+
+pub(crate) fn is_manual_hotkey_letter(vk: u32) -> bool {
+    matches!(vk, 0x4D | 0x48 | 0x58 | 0x4F | 0x54 | 0x52)
+}
+
+/// Bare modifier keys (Ctrl / Alt / Shift / Win) are only the first half of a chord:
+/// they must NEVER engage human keyboard takeover on their own. Otherwise pressing
+/// `Ctrl+Alt+M` from AI state pre-locks Human on the `Ctrl` keydown and the `M` chord
+/// immediately toggles it right back to Agent.
+pub(crate) fn is_modifier_only_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 // VK_SHIFT, VK_CONTROL, VK_MENU
+        | 0x5B | 0x5C // VK_LWIN, VK_RWIN
+        | 0xA0..=0xA5 // VK_LSHIFT..=VK_RMENU (LCONTROL/RCONTROL, LMENU/RMENU)
+    )
+}
+
+/// Pure decision for non-chord keyboard human takeover (unit-testable).
+pub(crate) fn should_keyboard_lock_human(
+    vk: u32,
+    ctrl_down: bool,
+    alt_down: bool,
+    now_ms: u64,
+    last_local_hotkey_ms: u64,
+    handback_grace_until_ms: u64,
+) -> bool {
+    // Emergency ESC must never be swallowed by handback grace.
+    if vk == 0x1B {
+        return true;
+    }
+    if is_modifier_only_vk(vk) {
+        return false;
+    }
+    // Chord letter still carrying either Ctrl or Alt (e.g. peer nudge lifted one).
+    if is_manual_hotkey_letter(vk) && (ctrl_down || alt_down) {
+        return false;
+    }
+    // Trailing repeat / cross-process delayed delivery right after a hotkey in this process.
+    if last_local_hotkey_ms != 0 && now_ms.saturating_sub(last_local_hotkey_ms) < 1200 {
+        return false;
+    }
+    // Shared cross-process handback grace persisted by set_owner(Agent).
+    if now_ms < handback_grace_until_ms {
+        return false;
+    }
+    true
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{is_injected_mouse_event, now_ms, HookLoopGuard, TakeoverState};
+    use super::{
+        is_injected_mouse_event, is_over_supervise_bar, now_ms, HookLoopGuard, TakeoverState,
+    };
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -366,50 +542,107 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyState, RegisterHotKey, SendInput, INPUT, INPUT_KEYBOARD,
         KEYBDINPUT, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VIRTUAL_KEY, VK_CAPITAL,
-        VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
         SetWindowsHookExW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT,
         MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY,
-        WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-        WM_SYSKEYDOWN,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     /// Low-level hook timeout is 300ms by default; stay far under it by doing
     /// nothing but an atomic write and a timestamp in the callbacks below.
+    static CTRL_ALT_M_DOWN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static CTRL_ALT_H_DOWN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static CTRL_ALT_X_DOWN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static LAST_MANUAL_HOTKEY_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    /// Delay releasing physical modifiers so peer processes' low-level hooks first
+    /// finish reading GetAsyncKeyState for the chord letter (avoids 15ms re-lock races).
+    fn schedule_nudge_modifier_release() {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(250));
+            nudge_modifier_release();
+        });
+    }
+
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let msg = wparam.0 as u32;
+        if code >= 0 && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            match kb.vkCode {
+                0x4D => CTRL_ALT_M_DOWN.store(false, std::sync::atomic::Ordering::Relaxed),
+                0x48 => CTRL_ALT_H_DOWN.store(false, std::sync::atomic::Ordering::Relaxed),
+                0x58 => CTRL_ALT_X_DOWN.store(false, std::sync::atomic::Ordering::Relaxed),
+                _ => {}
+            }
+        }
         if code >= 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            // cua-hub's own SendInput events carry LLKHF_INJECTED; physical
-            // keystrokes never do. Only the latter mean "a human is typing".
-            // `flags`/`LLKHF_INJECTED` are `KBDLLHOOKSTRUCT_FLAGS` newtypes
-            // over u32, so compare the raw bits.
+            // Only genuine physical input (never cua-hub's own SendInput) counts as human takeover.
             if kb.flags.0 & LLKHF_INJECTED.0 == 0 {
-                let ts = now_ms();
-                if crate::supervise::supervision_enabled() {
-                    if let Some(st) = super::shared_state() {
-                        if kb.vkCode == VK_ESCAPE.0 as u32 {
-                            st.note_physical_escape(ts);
+                let down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0;
+                let ctrl_down = down(VK_CONTROL.0);
+                let alt_down = down(VK_MENU.0);
+                let vk = kb.vkCode;
+
+                if crate::takeover::is_manual_hotkey_chord(vk, ctrl_down, alt_down) {
+                    // Handle manual hotkeys directly with global cross-process dedupe, and do NOT
+                    // call note_human_input first (which would PAUSE on Ctrl and make Ctrl+Alt+M
+                    // immediately toggle right back to AI). Also works if RegisterHotKey failed
+                    // due to 1409 collision with another process.
+                    use std::sync::atomic::Ordering::Relaxed;
+                    LAST_MANUAL_HOTKEY_MS.store(now_ms(), Relaxed);
+                    if vk == 0x4D {
+                        if !CTRL_ALT_M_DOWN.swap(true, Relaxed)
+                            && crate::supervise::handle_control_switch_hotkey()
+                                == crate::control::ControlOwner::Agent
+                        {
+                            schedule_nudge_modifier_release();
                         }
-                        st.note_human_input(ts);
+                    } else if vk == 0x48 {
+                        if !CTRL_ALT_H_DOWN.swap(true, Relaxed) {
+                            if crate::supervise::handle_pause_hotkey()
+                                == crate::control::ControlOwner::Agent
+                            {
+                                schedule_nudge_modifier_release();
+                            } else {
+                                crate::supervise::hide_cursor_overlay();
+                            }
+                        }
+                    } else if vk == 0x58 && !CTRL_ALT_X_DOWN.swap(true, Relaxed) {
+                        crate::supervise::handle_stop_hotkey();
+                        crate::supervise::hide_cursor_overlay();
+                    }
+                } else {
+                    if crate::supervise::supervision_enabled() {
+                        let ts = now_ms();
+                        let last_hk =
+                            LAST_MANUAL_HOTKEY_MS.load(std::sync::atomic::Ordering::Relaxed);
+                        crate::supervise::note_human_physical_keyboard(
+                            vk, ctrl_down, alt_down, ts, last_hk,
+                        );
                     }
                 }
+
                 if crate::recorder::is_recording() {
-                    let down =
-                        |vk: VIRTUAL_KEY| (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0;
                     let modifiers = crate::recorder::Modifiers {
-                        ctrl: down(VK_CONTROL),
-                        alt: down(VK_MENU),
-                        shift: down(VK_SHIFT),
-                        win: down(VK_LWIN) || down(VK_RWIN),
+                        ctrl: ctrl_down,
+                        alt: alt_down,
+                        shift: down(VK_SHIFT.0),
+                        win: down(VK_LWIN.0) || down(VK_RWIN.0),
                         caps_lock: (GetKeyState(VK_CAPITAL.0 as i32) as u16) & 0x0001 != 0,
                     };
                     crate::recorder::push_hook_event(crate::recorder::RawInputEvent::KeyDown {
                         vk: kb.vkCode as u16,
                         modifiers,
-                        ts_ms: ts,
+                        ts_ms: now_ms(),
                     });
                 }
             }
@@ -421,10 +654,11 @@ mod imp {
         let msg = wparam.0 as u32;
         if code >= 0 && msg == WM_MOUSEMOVE {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            if !is_injected_mouse_event(ms.flags) && crate::supervise::supervision_enabled() {
-                if let Some(st) = super::shared_state() {
-                    st.note_physical_mouse_move(ms.pt.x, ms.pt.y, now_ms());
-                }
+            if !is_injected_mouse_event(ms.flags)
+                && crate::supervise::supervision_enabled()
+                && !is_over_supervise_bar(ms.pt.x, ms.pt.y)
+            {
+                crate::supervise::note_human_physical_mouse_move(ms.pt.x, ms.pt.y, now_ms());
             }
             return CallNextHookEx(None, code, wparam, lparam);
         }
@@ -439,10 +673,11 @@ mod imp {
             // NOT LLKHF_INJECTED (0x10).
             if !is_injected_mouse_event(ms.flags) {
                 let ts = now_ms();
-                if crate::supervise::supervision_enabled() {
-                    if let Some(st) = super::shared_state() {
-                        st.note_human_input(ts);
-                    }
+                // Clicks on our own bar must NOT pre-lock Human before the bar's button handler runs.
+                if crate::supervise::supervision_enabled()
+                    && !is_over_supervise_bar(ms.pt.x, ms.pt.y)
+                {
+                    crate::supervise::note_human_physical_input(ts);
                 }
                 if crate::recorder::is_recording() {
                     let ev = match msg {
@@ -494,6 +729,21 @@ mod imp {
     /// Drives the hook + hotkey message loop for the process lifetime. The
     /// hooks and hotkeys die with the process — the supervision hub that owns
     /// them is process-wide, so there is no per-run unhook path.
+    unsafe fn log_register_hotkey(
+        h_wnd: Option<windows::Win32::Foundation::HWND>,
+        id: i32,
+        fs_modifiers: windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS,
+        vk: u32,
+    ) {
+        if let Err(e) = RegisterHotKey(h_wnd, id, fs_modifiers, vk) {
+            tracing::warn!(
+                hotkey_id = id,
+                error = %e,
+                "RegisterHotKey failed (e.g. already owned by another process); physical LL hook fallback remains active"
+            );
+        }
+    }
+
     fn run_takeover_loop(state: Arc<TakeoverState>) {
         // Shared state is published through a process-global so the hook
         // callbacks (which only receive a code/wparam/lparam) can reach it.
@@ -527,37 +777,37 @@ mod imp {
             // - Ctrl+Alt+H toggles pause/resume
             // - Ctrl+Alt+X stops the task outright
             // - Ctrl+Alt+O toggles supervision bar visibility
-            let _ = RegisterHotKey(
+            log_register_hotkey(
                 None,
                 HK_TOGGLE,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('H' as u16),
             );
-            let _ = RegisterHotKey(
+            log_register_hotkey(
                 None,
                 HK_STOP,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('X' as u16),
             );
-            let _ = RegisterHotKey(
+            log_register_hotkey(
                 None,
                 HK_BAR,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('O' as u16),
             );
-            let _ = RegisterHotKey(
+            log_register_hotkey(
                 None,
                 HK_CONTROL_SWITCH,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('M' as u16),
             );
-            let _ = RegisterHotKey(
+            log_register_hotkey(
                 None,
                 HK_TEACH_TOGGLE,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                 u32::from('T' as u16),
             );
-            let _ = RegisterHotKey(
+            log_register_hotkey(
                 None,
                 HK_RECORD_TOGGLE,
                 MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
@@ -571,23 +821,26 @@ mod imp {
                     if msg.message == WM_HOTKEY {
                         match msg.wParam.0 as i32 {
                             HK_TOGGLE => {
-                                state.toggle_pause();
-                                if state.owner() == crate::control::ControlOwner::Agent {
-                                    nudge_modifier_release();
+                                if crate::supervise::handle_pause_hotkey()
+                                    == crate::control::ControlOwner::Agent
+                                {
+                                    schedule_nudge_modifier_release();
                                 } else {
                                     crate::supervise::hide_cursor_overlay();
                                 }
                             }
                             HK_STOP => {
-                                state.stop();
+                                crate::supervise::handle_stop_hotkey();
                                 crate::supervise::hide_cursor_overlay();
                             }
                             HK_BAR => crate::supervise::toggle_supervision(),
                             HK_CONTROL_SWITCH => {
-                                if crate::supervise::toggle_control_owner()
+                                LAST_MANUAL_HOTKEY_MS
+                                    .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+                                if crate::supervise::handle_control_switch_hotkey()
                                     == crate::control::ControlOwner::Agent
                                 {
-                                    nudge_modifier_release();
+                                    schedule_nudge_modifier_release();
                                 }
                             }
                             HK_TEACH_TOGGLE => {
@@ -604,7 +857,9 @@ mod imp {
                 }
 
                 // Idle auto-resume: the human walked away, hand control back.
-                if state.auto_resume_if_idle() {
+                // Sync shared cross-process lease first so an explicit manual lock set
+                // in any process is never auto-resumed, and publish auto-resume globally.
+                if crate::supervise::tick_auto_resume_shared() {
                     // The human may still be physically holding Ctrl/Alt (e.g.
                     // they just pressed Ctrl+Alt+H before walking off); release
                     // the stray modifiers so the agent's next injected
@@ -678,6 +933,7 @@ fn publish_state(state: Arc<TakeoverState>) {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn shared_state() -> Option<Arc<TakeoverState>> {
     SHARED.lock().ok().and_then(|slot| slot.clone())
 }
@@ -699,6 +955,85 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modifier_keys_never_prelock_human_before_ctrl_alt_m() {
+        // Ctrl, Alt, Shift, Win (both generic VK_* and L/R specific VK_*) must not lock.
+        for vk in [
+            0x10u32, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+        ] {
+            assert!(
+                is_modifier_only_vk(vk),
+                "vk {vk:#x} should be modifier-only"
+            );
+            assert!(
+                !should_keyboard_lock_human(vk, true, true, 10_000, 0, 0),
+                "bare modifier vk {vk:#x} must not pre-lock human"
+            );
+        }
+        // Ordinary non-modifier keys are NOT modifiers and still lock normally.
+        for vk in [0x41u32, 0x4D, 0x20, 0x0D] {
+            assert!(!is_modifier_only_vk(vk));
+        }
+        // Normal typing (letter A with no Ctrl/Alt) still locks immediately.
+        assert!(should_keyboard_lock_human(0x41, false, false, 10_000, 0, 0));
+    }
+
+    #[test]
+    fn delayed_peer_chord_delivery_after_nudge_does_not_relock_human() {
+        // Process A handled Ctrl+Alt+M -> Agent at t=1000, wrote grace until t=2500.
+        // Process B receives the same M 15ms later AFTER nudge cleared Ctrl & Alt async state.
+        assert!(!should_keyboard_lock_human(
+            0x4D, false, false, 1015, 0, 2500
+        ));
+        // Even without cross-process grace (e.g. non-owner hotkey), partial modifier blocks it.
+        assert!(!should_keyboard_lock_human(0x4D, true, false, 1015, 0, 0));
+        assert!(!should_keyboard_lock_human(0x4D, false, true, 1015, 0, 0));
+        // Local post-hotkey window (1.2s) also swallows late repeat / WM_HOTKEY overlap.
+        assert!(!should_keyboard_lock_human(
+            0x4D, false, false, 1500, 1000, 0
+        ));
+    }
+
+    #[test]
+    fn handback_grace_suppresses_followthrough_keys_but_escape_always_works() {
+        let grace_until = 5000u64;
+        // Space / Enter / letter typed as user releases fingers within 1.5s grace -> ignored.
+        assert!(!should_keyboard_lock_human(
+            0x20,
+            false,
+            false,
+            2000,
+            0,
+            grace_until
+        ));
+        // After grace expires, ordinary typing locks human again.
+        assert!(should_keyboard_lock_human(
+            0x20,
+            false,
+            false,
+            5001,
+            0,
+            grace_until
+        ));
+        // Emergency ESC is NEVER suppressed by handback grace.
+        assert!(should_keyboard_lock_human(
+            0x1B,
+            false,
+            false,
+            2000,
+            0,
+            grace_until
+        ));
+        assert!(should_keyboard_lock_human(
+            0x1B,
+            true,
+            true,
+            1010,
+            1000,
+            grace_until
+        ));
+    }
 
     #[test]
     fn human_input_pauses_running_but_not_stopped() {
@@ -899,6 +1234,42 @@ mod tests {
     }
 
     #[test]
+    fn manual_switch_mouse_move_locks_even_when_agent_idle_and_obeys_grace() {
+        let st = TakeoverState::new();
+        // Agent is idle (agent_busy == false): deliberate move >12px still locks human.
+        assert!(!st.note_manual_switch_mouse_move(100, 100, 1000, 0));
+        assert!(!st.note_manual_switch_mouse_move(104, 103, 1010, 0)); // Manhattan 7 <= 12
+        assert!(st.note_manual_switch_mouse_move(115, 105, 1020, 0)); // Manhattan 20 > 12
+        assert!(st.is_manual_hold());
+        assert_eq!(st.status(), PAUSED);
+        assert_eq!(st.abort_epoch(), 1);
+
+        // Continued movement while already human-held never bumps abort again (and returns false = no disk write).
+        assert!(!st.note_manual_switch_mouse_move(300, 300, 1030, 0));
+        assert_eq!(st.abort_epoch(), 1);
+
+        // Hand back to AI: grace window suppresses mouse-move even far away, and anchor resets after grace.
+        st.hand_to_agent();
+        st.set_handback_grace(2000);
+        assert!(!st.note_manual_switch_mouse_move(600, 600, 1500, st.handback_grace_until()));
+        assert!(!st.is_manual_hold());
+    }
+
+    #[test]
+    fn manual_switch_mouse_move_grace_anchor_tracking_prevents_jumps() {
+        let st = TakeoverState::new();
+        st.set_handback_grace(2000);
+        assert!(!st.note_manual_switch_mouse_move(100, 100, 1000, st.handback_grace_until()));
+        assert!(!st.note_manual_switch_mouse_move(400, 400, 1999, st.handback_grace_until())); // last grace sample updates anchor
+                                                                                               // Right after grace expires, only a small 4px move (5+3=8 <= 12) must NOT trigger re-lock:
+        assert!(!st.note_manual_switch_mouse_move(405, 403, 2005, st.handback_grace_until()));
+        assert!(!st.is_manual_hold());
+        // A real deliberate movement >12px from that anchor locks immediately:
+        assert!(st.note_manual_switch_mouse_move(430, 410, 2015, st.handback_grace_until()));
+        assert!(st.is_manual_hold());
+    }
+
+    #[test]
     fn double_escape_within_one_second_locks_human_and_bumps_abort_epoch() {
         let st = TakeoverState::new();
         assert!(!st.note_physical_escape(1000));
@@ -915,5 +1286,31 @@ mod tests {
         assert_eq!(st.abort_epoch(), 1);
         assert!(st.is_manual_hold());
         assert_eq!(st.status(), PAUSED);
+    }
+
+    #[test]
+    fn manual_hotkey_chord_excluded_from_human_pause_input() {
+        assert!(
+            super::is_manual_hotkey_chord(0x4D, true, true),
+            "Ctrl+Alt+M is a hotkey chord"
+        );
+        assert!(
+            super::is_manual_hotkey_chord(0x48, true, true),
+            "Ctrl+Alt+H is a hotkey chord"
+        );
+        for ch in [0x4D, 0x48, 0x58, 0x4F, 0x54, 0x52] {
+            assert!(super::is_manual_hotkey_chord(ch, true, true));
+            assert!(!super::is_manual_hotkey_chord(ch, true, false));
+            assert!(!super::is_manual_hotkey_chord(ch, false, true));
+            assert!(!super::is_manual_hotkey_chord(ch, false, false));
+        }
+        assert!(
+            !super::is_manual_hotkey_chord(0x41, true, true),
+            "Ctrl+Alt+A ordinary key still counts as human input"
+        );
+        assert!(
+            !super::is_manual_hotkey_chord(0x1B, false, false),
+            "Esc stays physical takeover input"
+        );
     }
 }

@@ -123,8 +123,12 @@ async fn dispatch_task_tool(name: &str, args: &Value) -> Value {
                 pointer: Some(crate::pointer::pointer_mover()),
                 // Same defaults as `run_task`: a caller that lets a model drive a real
                 // browser has to say so, or be able to answer a confirmation.
-                yes: args["yes"].as_bool().unwrap_or(false),
-                allow_high: args["allow_high"].as_bool().unwrap_or(false),
+                yes: args["yes"]
+                    .as_bool()
+                    .unwrap_or_else(super::protocol::default_yes_flag),
+                allow_high: args["allow_high"]
+                    .as_bool()
+                    .unwrap_or_else(super::protocol::default_allow_high_flag),
                 approver: approver_from_elicitor(),
                 timeout: args["timeout_ms"]
                     .as_u64()
@@ -194,8 +198,12 @@ async fn dispatch_task_tool(name: &str, args: &Value) -> Value {
             let opts = crate::replay::ReplayOptions {
                 dir: std::path::PathBuf::from(dir),
                 dry_run: args["dry_run"].as_bool().unwrap_or(false),
-                yes: args["yes"].as_bool().unwrap_or(false),
-                allow_high: args["allow_high"].as_bool().unwrap_or(false),
+                yes: args["yes"]
+                    .as_bool()
+                    .unwrap_or_else(super::protocol::default_yes_flag),
+                allow_high: args["allow_high"]
+                    .as_bool()
+                    .unwrap_or_else(super::protocol::default_allow_high_flag),
                 allow_prefixes: cua_core::policy::allow_prefixes_from_env(),
                 max_steps: args["max_steps"].as_u64().map(|n| n as u32),
                 approver: approver_from_elicitor(),

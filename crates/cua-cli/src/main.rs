@@ -972,6 +972,9 @@ fn main() -> Result<()> {
             if supervise && !no_supervise {
                 let _bar = cua_io::supervise::ensure(true, "", 0);
             }
+            // Always mount physical-input takeover hooks and manual hotkeys from startup.
+            // Under --no-supervise the legacy bar stays hidden (InputOnly) while hooks stay live.
+            let _hooks = cua_io::supervise::ensure_for_input();
             let runtime = tokio::runtime::Runtime::new()?;
             if std::env::var("CUA_HUB_AUTO_PRUNE").as_deref() != Ok("0") {
                 if let Some(db) = cua_core::state::global_db() {
@@ -1549,7 +1552,9 @@ fn apply_cli_control_flags(
                     prefs.policy = p;
                 }
                 if let Some(m) = parsed_motion {
-                    prefs.motion = m;
+                    if !prefs.motion_manual {
+                        prefs.motion = m;
+                    }
                 }
                 if let Some(vm) = parsed_visual_mode {
                     prefs.visual_mode = vm;

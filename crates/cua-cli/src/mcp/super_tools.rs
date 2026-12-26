@@ -644,8 +644,8 @@ async fn handle_skill(args: &Value) -> Value {
                 }
                 return flow::run_flow(&flow_args).await;
             }
-            let yes = args["yes"].as_bool().unwrap_or(false);
-            let allow_high = args["allow_high"].as_bool().unwrap_or(false);
+            let yes = args["yes"].as_bool().unwrap_or_else(super::protocol::default_yes_flag);
+            let allow_high = args["allow_high"].as_bool().unwrap_or_else(super::protocol::default_allow_high_flag);
             match skill_compiler::run_compiled_skill(name, &vars, dry_run, yes, allow_high).await {
                 Ok(()) => tool_ok(json!({
                     "ok": true,
