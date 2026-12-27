@@ -13,7 +13,7 @@
 </p>
 
 > [!IMPORTANT]
-> **发布状态（2026-12-24）**：`v0.4.1` 通过 **GitHub Releases**、**npm** 与 **Official MCP Registry** 同步分发，`npx -y cua-hub@latest serve --tools super` 即可使用（修复合并窗口树下 `active_dialog` 丢失、`browser open` 兼容 `url`、`human`/`extract` Schema 对齐、`secret_env` 失败脱敏、自更新陈旧 `.new` 清扫与回环死代理自动回退直连，并纠正 `super` Schema token 宣传）。
+> **发布状态（2026-12-27）**：`v0.4.2` 已通过 **GitHub Releases** 分发（下载下方预编译包或运行 `cua-hub update` 即可升级），落地跨进程手动接管租约与悬浮条三按钮/热键加固、`motion_manual` 人工模式持久化、默认关闭的可选 `approval-defaults` 配置，并新增 `secret-audit` CI 门禁（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。npm 与 Official MCP Registry 当前仍为 `v0.4.1`，待维护者手动同步。
 
 <p align="center">
   <a href="#核心亮点">核心亮点</a> ·
@@ -275,10 +275,10 @@ cua-hub console --bind 127.0.0.1:8787
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | `x86_64` | `cua-hub-windows-x64-0.4.1.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
-| **Linux** | `x86_64` | `cua-hub-linux-x64-0.4.1.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
-| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.4.1.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
-| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.4.1.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
+| **Windows** | `x86_64` | `cua-hub-windows-x64-0.4.2.zip` | ✅ 生产真机 + CI 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
+| **Linux** | `x86_64` | `cua-hub-linux-x64-0.4.2.tar.gz` | ✅ 生产真机 + CI 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
+| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.4.2.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
+| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.4.2.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
 
 ---
 
@@ -292,7 +292,7 @@ cua-hub console --bind 127.0.0.1:8787
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
 - 🔄 **[上游生态同步指南 (`docs/UPGRADING.md`)](docs/UPGRADING.md)** —— 依赖库与行业前沿协议跟踪准则。
 - 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD / EPLAN / PLC 等复杂工程软件的规则包与接入模板。
-- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.4.1` 及历史各版本详细变更记录。
+- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.4.2` 及历史各版本详细变更记录。
 
 ---
 

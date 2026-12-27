@@ -1,6 +1,6 @@
 # 仓库内的版本对照与演进历史
 
-本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.4.1` 的核心版本演进里程碑。
+本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.4.2` 的核心版本演进里程碑。
 
 ---
 
@@ -22,6 +22,7 @@
 
 | 版本 | 发布日期 | 核心技术里程碑与重大特性 |
 | :--- | :--- | :--- |
+| **v0.4.2** | 2026-12-27 | **多进程手动接管可靠性与人工模式持久化（PR #136–#137，零新增 MCP 工具）**：跨进程共享人工接管租约（命名互斥锁 + 磁盘 prefs 同步）与严格锁序、交还宽限期；悬浮条按钮按 client 坐标触发不再预锁，裸修饰键不误锁、全局热键低级钩子去重与松修饰键延迟、光标在自有悬浮条上不计物理接管；新增持久 `motion_manual` 使手动切换极速/教学优先于启动环境变量；新增默认关闭的 `approval-defaults`（工具参数 > 环境变量 > JSON > false，不绕过 `manual_hold`）；新增 CI `secret-audit` 门禁与跨平台 clippy/测试环境隔离修复。 |
 | **v0.4.1** | 2026-12-24 | **审计修复集中落地与自更新/弹窗健壮性加固（PR #128–#132，零新增 MCP 工具）**：修复 WinForms 合并进主窗 UIA 树时 `active_dialog` 顶层摘要缺失；`browser open` 兼容 `url` 别名并校验协议、`human`/`extract` Schema 与实现一致；`run_flow` 的 `secret_env` 失败分支强制脱敏；自更新启动即清扫超 24h 陈旧 `.new` 并在回环死代理拒连时回退直连（非回环代理永不绕过）；纠正 `super` Schema `<1.8k` 宣传并注明 `--tools` 仅过滤工具列表非权限沙箱。 |
 | **v0.4.0** | 2026-12-22 | **Windows 弹窗根因修复、零配置重复弹窗自动快消与首次弹窗 `active_dialog` 直出（零新增 MCP 工具）**：修复 Windows `related_windows` 误填类名 `#32770` 与 `focused=false` 导致 `auto_dialogs` 失配问题；新增 `dialog_guard` 会话记忆与最多 16 次连续安全弹窗本地循环排空（覆盖 `run_flow` 与独立 `key`/`click`/`raw`、含报错排空自动重试、防死循环校验及 CAPTCHA/2FA/破坏性硬拦截）；`window_state`/`sense` 自动展开活跃模态窗并直出 `active_dialog`，`human(action="dialog_rules")` 支持 MCP 管理弹窗规则。 |
 | **v0.3.9** | 2026-12-21 | **自更新解压子进程 stdio 隔离与 Windows 无黑框加固（PR #116）**：`extract_archive` 强制 `Stdio::null()` 隔离 `stdin`/`stdout`、捕获 `stderr` 报错并在 Windows 启用 `CREATE_NO_WINDOW`，经 `windows-latest` `.zip` 与 Ubuntu `.tar.gz` 双平台真实解压单测通过。 |
