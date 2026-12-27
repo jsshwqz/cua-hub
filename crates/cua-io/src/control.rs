@@ -153,6 +153,10 @@ impl VisualMode {
 pub struct ControlPreferences {
     pub policy: ControlPolicy,
     pub motion: PointerMotion,
+    /// Set once the user explicitly chooses pointer motion (bar `[极速]/[教学]`, hotkey, or MCP `motion`).
+    /// While `false`, `--pointer-motion` / `CUA_HUB_POINTER_MOTION` only act as startup defaults.
+    #[serde(default)]
+    pub motion_manual: bool,
     pub visual_cursor: bool,
     pub visual_mode: VisualMode,
     pub auto_resume_ms: u64,
@@ -160,6 +164,20 @@ pub struct ControlPreferences {
     pub glide_max_ms: u64,
     pub click_dwell_ms: u64,
     pub auto_release_after_action: bool,
+    /// Shared cross-process explicit human lock (`true` = human holds desktop lease).
+    pub manual_hold: bool,
+    /// Shared cross-process paused flag (`true` = agent is paused).
+    pub control_paused: bool,
+    /// Shared cross-process stopped flag (`true` = stopped by human).
+    pub control_stopped: bool,
+    /// Last human input timestamp (epoch ms) shared across processes for cross-process idle auto-resume.
+    #[serde(default)]
+    pub last_human_ms: u64,
+    /// Cross-process hotkey dedupe key + timestamp (prevents WM_HOTKEY + LL hook double-toggle).
+    pub hotkey_dedupe_key: String,
+    pub hotkey_dedupe_ms: u64,
+    /// `GetTickCount64()` deadline before which physical mouse-move re-lock after explicit handback is ignored.
+    pub handback_until_ms: u64,
 }
 
 impl Default for ControlPreferences {
@@ -167,6 +185,7 @@ impl Default for ControlPreferences {
         Self {
             policy: ControlPolicy::AutoYield,
             motion: PointerMotion::Instant,
+            motion_manual: false,
             visual_cursor: true,
             visual_mode: VisualMode::Ambient,
             auto_resume_ms: 2500,
@@ -174,6 +193,13 @@ impl Default for ControlPreferences {
             glide_max_ms: 380,
             click_dwell_ms: 55,
             auto_release_after_action: false,
+            manual_hold: false,
+            control_paused: false,
+            control_stopped: false,
+            last_human_ms: 0,
+            hotkey_dedupe_key: String::new(),
+            hotkey_dedupe_ms: 0,
+            handback_until_ms: 0,
         }
     }
 }
@@ -191,7 +217,7 @@ struct PrefsCache {
     last_mtime: Option<SystemTime>,
 }
 
-const PREFS_RELOAD_INTERVAL: Duration = Duration::from_millis(400);
+const PREFS_RELOAD_INTERVAL: Duration = Duration::from_millis(50);
 
 static PREFS_STORE: OnceLock<Mutex<Option<PrefsCache>>> = OnceLock::new();
 
@@ -331,13 +357,91 @@ fn save_persisted_prefs(prefs: &ControlPreferences) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(path, text);
+        // Atomic replace so concurrent cua-hub processes never read half-written JSON.
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Reloads `control_prefs.json` from disk immediately whenever its mtime changed (no throttle),
+/// updating the local cache so control-lease checks across processes react within milliseconds.
+fn last_reloaded_path() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn refresh_prefs_if_disk_changed() {
+    let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cache) = guard.as_mut() {
+        let cur_path = prefs_path();
+        let path_changed = {
+            let mut prev = last_reloaded_path()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let changed = *prev != cur_path;
+            *prev = cur_path.clone();
+            changed
+        };
+        let disk_mtime = read_prefs_mtime();
+        if path_changed || disk_mtime != cache.last_mtime {
+            if let Some(raw) = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+                if let Ok(mut fresh) = serde_json::from_str::<ControlPreferences>(&raw) {
+                    fresh.auto_resume_ms = fresh.auto_resume_ms.clamp(200, 60_000);
+                    cache.prefs = fresh;
+                    cache.last_mtime = disk_mtime;
+                }
+            } else {
+                // File removed: reset to defaults.
+                cache.prefs = ControlPreferences::default();
+                cache.last_mtime = disk_mtime;
+            }
+        }
+        cache.last_checked = Instant::now();
+    } else {
+        drop(guard);
+        let _ = current_prefs();
+    }
+}
+
+/// Reads preferences fresh from disk bypassing the cache (used inside the cross-process mutex).
+/// Falls back to current cached in-memory preferences when the prefs file does not exist yet.
+pub fn read_prefs_fresh() -> ControlPreferences {
+    if let Some(mut fresh) = prefs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<ControlPreferences>(&s).ok())
+    {
+        fresh.auto_resume_ms = fresh.auto_resume_ms.clamp(200, 60_000);
+        let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cache) = guard.as_mut() {
+            cache.prefs = fresh.clone();
+            cache.last_mtime = read_prefs_mtime();
+            cache.last_checked = Instant::now();
+        }
+        fresh
+    } else {
+        current_prefs()
+    }
+}
+
+/// Applies `CUA_HUB_*` env overrides, except when the user already made an explicit
+/// runtime motion choice (`motion_manual == true`): then the persisted `(motion, visual_cursor)`
+/// pair wins over startup `--pointer-motion` / `CUA_HUB_POINTER_MOTION` defaults.
+fn apply_effective_env_overrides(base: &mut ControlPreferences) {
+    let persisted_motion = base.motion;
+    let persisted_visual_cursor = base.visual_cursor;
+    let motion_manual = base.motion_manual;
+    apply_env_overrides(base, |k| std::env::var(k).ok());
+    if motion_manual {
+        base.motion = persisted_motion;
+        base.visual_cursor = persisted_visual_cursor;
     }
 }
 
 /// Returns effective preferences (persisted or updated in-memory + live env overrides).
 /// Automatically reloads `control_prefs.json` across `cua-hub` processes when modified on disk
-/// (throttled to once every 400ms), so clicking the single Windows System Tray switch updates
+/// (throttled to once every 50ms), so clicking any control bar, hotkey, or pointer_control updates
 /// all running `cua-hub` servers (HTTP, SSE, stdio) seamlessly.
 pub fn current_prefs() -> ControlPreferences {
     let mut base = {
@@ -350,14 +454,14 @@ pub fn current_prefs() -> ControlPreferences {
         if cache.last_checked.elapsed() >= PREFS_RELOAD_INTERVAL {
             cache.last_checked = Instant::now();
             let disk_mtime = read_prefs_mtime();
-            if disk_mtime.is_some() && disk_mtime != cache.last_mtime {
+            if disk_mtime != cache.last_mtime {
                 cache.prefs = load_persisted_prefs();
                 cache.last_mtime = disk_mtime;
             }
         }
         cache.prefs.clone()
     };
-    apply_env_overrides(&mut base, |k| std::env::var(k).ok());
+    apply_effective_env_overrides(&mut base);
     base
 }
 
@@ -370,6 +474,22 @@ pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> C
             last_checked: Instant::now(),
             last_mtime: read_prefs_mtime(),
         });
+        // Refresh from disk first if another process modified prefs since our last read,
+        // so mutating a few fields here does not clobber concurrent cross-process updates.
+        let disk_mtime = read_prefs_mtime();
+        if persist {
+            // Unconditional fresh read on persisted writes eliminates same-timestamp clobber races.
+            if let Some(fresh) = prefs_path()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|raw| serde_json::from_str::<ControlPreferences>(&raw).ok())
+            {
+                cache.prefs = fresh;
+            }
+            cache.last_mtime = disk_mtime;
+        } else if disk_mtime != cache.last_mtime {
+            cache.prefs = load_persisted_prefs();
+            cache.last_mtime = disk_mtime;
+        }
         f(&mut cache.prefs);
         cache.prefs.auto_resume_ms = cache.prefs.auto_resume_ms.clamp(200, 60_000);
         if persist {
@@ -380,7 +500,7 @@ pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> C
         cache.prefs.clone()
     };
     let mut effective = updated;
-    apply_env_overrides(&mut effective, |k| std::env::var(k).ok());
+    apply_effective_env_overrides(&mut effective);
     effective
 }
 
@@ -429,6 +549,7 @@ pub fn cycle_visual_mode() -> ControlPreferences {
 pub fn toggle_teach_mode() -> ControlPreferences {
     update_prefs(
         |prefs| {
+            prefs.motion_manual = true;
             let currently_teach = prefs.motion == PointerMotion::Smooth && prefs.visual_cursor;
             if currently_teach {
                 prefs.motion = PointerMotion::Instant;
@@ -706,6 +827,47 @@ pub(crate) mod tests {
         assert_eq!(reloaded.visual_mode, VisualMode::Off);
         assert!(!reloaded.visual_cursor);
 
+        reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn explicit_teach_choice_survives_instant_env_override() {
+        let _guard = TEST_CONTROL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join("cua-hub-test-explicit-motion-env.json");
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        std::env::set_var("CUA_HUB_POINTER_MOTION", "instant");
+        reset_for_tests();
+
+        // Before any manual choice, startup/env default (`instant`) still applies.
+        assert_eq!(current_prefs().motion, PointerMotion::Instant);
+        assert!(!current_prefs().motion_manual);
+
+        // Clicking [极速] -> teach mode must win over CUA_HUB_POINTER_MOTION=instant.
+        let p1 = toggle_teach_mode();
+        assert_eq!(p1.motion, PointerMotion::Smooth);
+        assert!(p1.visual_cursor);
+        assert!(p1.motion_manual);
+        assert_eq!(current_prefs().motion, PointerMotion::Smooth);
+        assert_eq!(current_motion(), PointerMotion::Smooth);
+        assert!(visual_cursor_enabled());
+
+        // Cross-process reload from disk must keep explicit motion as well.
+        std::thread::sleep(Duration::from_millis(60));
+        refresh_prefs_if_disk_changed();
+        assert_eq!(current_prefs().motion, PointerMotion::Smooth);
+        assert!(current_prefs().visual_cursor);
+
+        // Toggling back to Instant persists and keeps visual_cursor=false.
+        let p2 = toggle_teach_mode();
+        assert_eq!(p2.motion, PointerMotion::Instant);
+        assert!(!p2.visual_cursor);
+        assert!(p2.motion_manual);
+        assert_eq!(current_prefs().motion, PointerMotion::Instant);
+
+        std::env::remove_var("CUA_HUB_POINTER_MOTION");
         reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");
         let _ = std::fs::remove_file(&tmp);

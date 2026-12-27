@@ -1684,12 +1684,46 @@ mod elements_tests {
         );
     }
 
+    struct PrefsPathGuard(Option<std::ffi::OsString>);
+
+    impl PrefsPathGuard {
+        fn set_to(path: &std::path::Path) -> Self {
+            let prev = std::env::var_os("CUA_HUB_PREFS_PATH");
+            std::env::set_var("CUA_HUB_PREFS_PATH", path);
+            Self(prev)
+        }
+    }
+
+    impl Drop for PrefsPathGuard {
+        fn drop(&mut self) {
+            cua_io::supervise::global_state().reset_running();
+            match &self.0 {
+                Some(v) => std::env::set_var("CUA_HUB_PREFS_PATH", v),
+                None => std::env::remove_var("CUA_HUB_PREFS_PATH"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn instant_macro_executes_without_llm_and_persists_step_timings() {
+        // Serialize with control/pointer state tests and point CUA_HUB_PREFS_PATH
+        // at an isolated prefs file so parallel release/pause operations cannot
+        // flip check_agent_control() mid-test.
+        let _global_guard = crate::mcp::chain::TEST_GLOBAL_LOCK.lock().await;
         let tmp =
             std::env::temp_dir().join(format!("cua-hub-instant-macro-ok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("mkdir");
+        let _prefs_guard = PrefsPathGuard::set_to(&tmp.join("control_prefs.json"));
+        cua_io::control::update_prefs(
+            |p| {
+                p.manual_hold = false;
+                p.control_paused = false;
+                p.control_stopped = false;
+            },
+            true,
+        );
+        let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
         let db = StateDb::open(&tmp.join("state.db")).expect("temp state db");
 
         let instant =

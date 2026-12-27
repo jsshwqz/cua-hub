@@ -2738,6 +2738,10 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
                 }
                 if let Some(m) = parsed_motion {
                     prefs.motion = m;
+                    prefs.motion_manual = true;
+                    if m == cua_io::control::PointerMotion::Smooth && parsed_visual.is_none() {
+                        prefs.visual_cursor = true;
+                    }
                 }
                 if cycle_visual {
                     prefs.visual_mode = prefs.visual_mode.next();

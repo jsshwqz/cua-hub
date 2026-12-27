@@ -50,9 +50,9 @@ mod imp {
         SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
         GWL_EXSTYLE, HTCAPTION, HTCLIENT, LWA_ALPHA, LWA_COLORKEY, PM_REMOVE, SM_CXSCREEN,
         SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_DESTROY,
-        WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     pub const BAR_WIDTH: i32 = 608;
@@ -68,7 +68,7 @@ mod imp {
         }
     }
 
-    /// The `[AI 控]` / `[人工控]` control-lease switch rect, in client coordinates.
+    /// The `切人工` / `交还AI` control-lease switch rect (action-labelled), in client coordinates.
     pub fn control_rect() -> RECT {
         RECT {
             left: BAR_WIDTH - 208,
@@ -148,6 +148,14 @@ mod imp {
         }
     }
 
+    /// WM_LBUTTONDOWN / WM_LBUTTONUP `lParam` ALREADY carries CLIENT coordinates
+    /// (unlike WM_NCHITTEST whose `lParam` is screen coordinates). Never apply
+    /// screen_to_client on button mouse messages, or non-zero window origins
+    /// double-offset every click into negative client coords (Zone::Drag).
+    pub fn client_click_point_from_lparam(lparam: LPARAM) -> POINT {
+        point_from_lparam(lparam)
+    }
+
     /// Converts a screen point to this window's client coordinates. The bar is
     /// a borderless `WS_POPUP`, so the client origin equals the window origin.
     unsafe fn screen_to_client(hwnd: HWND, pt: &mut POINT) {
@@ -203,6 +211,7 @@ mod imp {
         }
 
         /// Status-line text shown when the agent is not the one in control.
+        #[allow(dead_code)]
         fn status_text(&self) -> &'static str {
             match self {
                 // Empty means "let the runner's status show through".
@@ -364,6 +373,8 @@ mod imp {
                     )
                 })
                 .unwrap_or_else(|| (((screen_w - BAR_WIDTH) / 2).max(10), 14));
+            // Never stack multiple processes' bars on the exact same pixels: offset to a free slot.
+            let (left, top) = offset_from_existing_bars(left, top, screen_w, screen_h);
 
             // Interactive: no WS_EX_TRANSPARENT here — the bit is toggled
             // dynamically while the agent executes an input action. NOACTIVATE
@@ -525,6 +536,52 @@ mod imp {
         }
     }
 
+    unsafe extern "system" fn enum_bars_cb(
+        hwnd: windows::Win32::Foundation::HWND,
+        lparam: LPARAM,
+    ) -> windows::core::BOOL {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindowVisible};
+            let out = &mut *(lparam.0 as *mut Vec<(i32, i32, i32, i32)>);
+            if IsWindowVisible(hwnd).as_bool() {
+                let mut cls = [0u16; 64];
+                let n = GetClassNameW(hwnd, &mut cls);
+                let s = String::from_utf16_lossy(&cls[..n as usize]);
+                if s == "CUA_Supervise_Bar" {
+                    let mut r = RECT::default();
+                    if GetWindowRect(hwnd, &mut r).is_ok() {
+                        out.push((r.left, r.top, r.right, r.bottom));
+                    }
+                }
+            }
+            windows::core::BOOL(1)
+        }
+    }
+
+    fn offset_from_existing_bars(left: i32, top: i32, screen_w: i32, screen_h: i32) -> (i32, i32) {
+        use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+        let mut occupied: Vec<(i32, i32, i32, i32)> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_bars_cb),
+                LPARAM((&mut occupied as *mut Vec<(i32, i32, i32, i32)>) as isize),
+            );
+        }
+        crate::overlay::pick_non_overlapping_bar_pos(
+            (left, top),
+            BAR_WIDTH,
+            BAR_HEIGHT,
+            screen_w,
+            screen_h,
+            &occupied,
+        )
+    }
+
+    static CAPTION_DOWN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static CAPTION_DOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static CAPTION_DOWN_VALID: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     unsafe extern "system" fn bar_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -545,19 +602,16 @@ mod imp {
                 }
             }
             WM_LBUTTONDOWN => {
-                let mut pt = point_from_lparam(lparam);
-                screen_to_client(hwnd, &mut pt);
+                let pt = client_click_point_from_lparam(lparam);
                 match zone_at(pt.x, pt.y) {
                     Zone::RecordToggle => {
                         let _ = crate::supervise::toggle_recording();
                         let _ =
                             windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                     }
-                    Zone::ControlToggle => {
-                        let _ = crate::supervise::toggle_control_owner();
-                        let _ =
-                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-                    }
+                    // ControlToggle intentionally acts on WM_LBUTTONUP (clean press+release click),
+                    // so press-down visuals never race with global mouse hooks.
+                    Zone::ControlToggle => {}
                     Zone::TeachToggle => {
                         let _ = crate::supervise::toggle_teach_mode();
                         let _ =
@@ -569,8 +623,38 @@ mod imp {
                 }
                 LRESULT(0)
             }
+            WM_LBUTTONUP => {
+                let pt = client_click_point_from_lparam(lparam);
+                if zone_at(pt.x, pt.y) == Zone::ControlToggle {
+                    crate::supervise::toggle_control_owner();
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_NCLBUTTONDOWN => {
+                if wparam.0 == HTCAPTION as usize {
+                    let mut p = POINT { x: 0, y: 0 };
+                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p).is_ok() {
+                        CAPTION_DOWN_X.store(p.x, std::sync::atomic::Ordering::Relaxed);
+                        CAPTION_DOWN_Y.store(p.y, std::sync::atomic::Ordering::Relaxed);
+                        CAPTION_DOWN_VALID.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_EXITSIZEMOVE => {
-                // OS drag finished: persist the new position for next time.
+                // Click (press+release without dragging >4px) on bar body/status text = toggle owner.
+                // Real drag (>4px movement) moves the bar as usual.
+                let mut moved_from_down = false;
+                if CAPTION_DOWN_VALID.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    let dx0 = CAPTION_DOWN_X.load(std::sync::atomic::Ordering::Relaxed);
+                    let dy0 = CAPTION_DOWN_Y.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut p = POINT { x: 0, y: 0 };
+                    if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p).is_ok() {
+                        let d = (p.x - dx0).abs() + (p.y - dy0).abs();
+                        moved_from_down = d > 4;
+                    }
+                }
                 let mut rect = RECT::default();
                 if GetWindowRect(hwnd, &mut rect).is_ok() {
                     crate::supervise::update_bar_bounds(
@@ -580,6 +664,10 @@ mod imp {
                         rect.bottom,
                     );
                     crate::supervise::persist_position(rect.left, rect.top);
+                }
+                if !moved_from_down {
+                    crate::supervise::toggle_control_owner();
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
             }
@@ -599,6 +687,9 @@ mod imp {
                             }
                         }
                     }
+                    // Pull cross-process lease changes (other bar, hotkey, MCP human tool)
+                    // before repainting so every bar shows the same live owner.
+                    crate::supervise::sync_global_from_prefs();
                     let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
@@ -783,16 +874,14 @@ mod imp {
             "点右侧 [■ 停止] 或按 Ctrl+Alt+R 生成微技能"
         } else {
             match mode {
-                RunMode::Paused if manual_hold => {
-                    "点 [人工控] 或 Ctrl+Alt+M 交还 AI · Ctrl+Alt+R 录制"
-                }
-                RunMode::Paused => "松手后自动恢复，或点 [人工控] / Ctrl+Alt+M 切换",
-                RunMode::Stopped => mode.status_text(),
+                RunMode::Paused if manual_hold => "人工锁定 · 点 [交还AI] 或 Ctrl+Alt+M 切回",
+                RunMode::Paused => "人工暂停 · 点 [交还AI] 或 Ctrl+Alt+M 切回",
+                RunMode::Stopped => "已停止 · 点 [交还AI] 或 Ctrl+Alt+M 恢复",
                 RunMode::Running => {
                     if idle {
-                        "Ctrl+Alt+R 录制 · Ctrl+Alt+M 切权 · Ctrl+Alt+T 教学"
+                        "AI 待机 · 点 [切人工] 或 Ctrl+Alt+M"
                     } else if status.is_empty() {
-                        "AI 正在执行桌面操作..."
+                        "AI 执行中 · 动鼠标或按 Ctrl+Alt+M 切人工"
                     } else {
                         status
                     }
@@ -834,21 +923,22 @@ mod imp {
         };
         draw_pill_button(mem_dc, record_rect(), rec_bg, rec_border, rec_fg, rec_label);
 
-        let (ctrl_bg, ctrl_border, ctrl_fg, ctrl_label) = if mode == RunMode::Running {
-            (
-                COLORREF(0x00243022),
-                COLORREF(0x0096DC00),
-                COLORREF(0x00B8FF80),
-                "AI 控",
-            )
-        } else {
-            (
-                COLORREF(0x0010283A),
-                COLORREF(0x0000B0FF),
-                COLORREF(0x0040D0FF),
-                "人工控",
-            )
-        };
+        let (ctrl_bg, ctrl_border, ctrl_fg, ctrl_label) =
+            if mode == RunMode::Running && !manual_hold {
+                (
+                    COLORREF(0x00243022),
+                    COLORREF(0x0096DC00),
+                    COLORREF(0x00B8FF80),
+                    "切人工",
+                )
+            } else {
+                (
+                    COLORREF(0x0010283A),
+                    COLORREF(0x0000B0FF),
+                    COLORREF(0x0040D0FF),
+                    "交还AI",
+                )
+            };
         draw_pill_button(
             mem_dc,
             control_rect(),
@@ -1097,5 +1187,105 @@ mod tests {
         let lp = LPARAM(((200u32) << 16 | 100u32) as isize);
         let pt = point_from_lparam(lp);
         assert_eq!((pt.x, pt.y), (100, 200));
+    }
+}
+
+/// Axis-aligned rectangle overlap test in `(left, top, right, bottom)` coordinates.
+#[cfg(any(windows, test))]
+pub(crate) fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
+
+/// Picks an on-screen bar position that does not overlap any already-open control bar,
+/// so multiple cua-hub processes never render stacked, ambiguous control bars on one spot.
+#[cfg(any(windows, test))]
+pub(crate) fn pick_non_overlapping_bar_pos(
+    initial: (i32, i32),
+    bar_w: i32,
+    bar_h: i32,
+    screen_w: i32,
+    screen_h: i32,
+    occupied: &[(i32, i32, i32, i32)],
+) -> (i32, i32) {
+    let clamp_c = |x: i32, y: i32| {
+        let mx = (screen_w - bar_w).max(0);
+        let my = (screen_h - bar_h).max(0);
+        (x.clamp(0, mx), y.clamp(0, my))
+    };
+    let free = |pos: (i32, i32)| {
+        let cand = (pos.0, pos.1, pos.0 + bar_w, pos.1 + bar_h);
+        !occupied.iter().any(|b| rects_overlap(cand, *b))
+    };
+    let c0 = clamp_c(initial.0, initial.1);
+    if free(c0) {
+        return c0;
+    }
+    // Try stacked rows below initial position first, then next columns.
+    for step in 1..24 {
+        let row_try = clamp_c(c0.0, c0.1 + step * (bar_h + 8));
+        if free(row_try) {
+            return row_try;
+        }
+        let col_try = clamp_c(c0.0 - step * (bar_w + 12), c0.1);
+        if free(col_try) {
+            return col_try;
+        }
+    }
+    c0
+}
+
+#[cfg(test)]
+mod bar_layout_tests {
+    #[test]
+    fn non_overlapping_positions_offset_second_bar() {
+        let occ = vec![(1050, 137, 1658, 187)];
+        let pos =
+            crate::overlay::pick_non_overlapping_bar_pos((1050, 137), 608, 50, 1920, 1080, &occ);
+        assert_ne!(pos, (1050, 137));
+        let rect = (pos.0, pos.1, pos.0 + 608, pos.1 + 50);
+        assert!(
+            !crate::overlay::rects_overlap(rect, occ[0]),
+            "bars must not overlap"
+        );
+        assert!(pos.1 + 50 <= 1080 && pos.0 >= 0);
+
+        // No occupied bars -> keeps requested position.
+        assert_eq!(
+            crate::overlay::pick_non_overlapping_bar_pos((1050, 137), 608, 50, 1920, 1080, &[]),
+            (1050, 137)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn button_click_client_lparam_not_double_offset_by_window_screen_origin() {
+        use windows::Win32::Foundation::LPARAM;
+        // Bar at screen (1305, 80): real Windows WM_LBUTTONUP on control button center
+        // carries CLIENT lParam (435, 25), NOT screen (1740, 105).
+        let lp = LPARAM(435 | (25 << 16));
+        let pt = super::imp::client_click_point_from_lparam(lp);
+        assert_eq!((pt.x, pt.y), (435, 25));
+        assert_eq!(
+            super::imp::zone_at(pt.x, pt.y),
+            super::imp::Zone::ControlToggle
+        );
+
+        // Also verify record button (x=360, y=25) does not alias control button.
+        let lp_rec = LPARAM(360 | (25 << 16));
+        let pt_rec = super::imp::client_click_point_from_lparam(lp_rec);
+        assert_eq!(
+            super::imp::zone_at(pt_rec.x, pt_rec.y),
+            super::imp::Zone::RecordToggle
+        );
+
+        // Negative client x (left edge) sign-extends and stays Drag, never panics.
+        let raw_lp: i64 = ((-5i16) as u16 as i64) | (20i64 << 16);
+        let lp_neg = LPARAM(raw_lp as isize);
+        let pt_neg = super::imp::client_click_point_from_lparam(lp_neg);
+        assert_eq!((pt_neg.x, pt_neg.y), (-5, 20));
+        assert_eq!(
+            super::imp::zone_at(pt_neg.x, pt_neg.y),
+            super::imp::Zone::Drag
+        );
     }
 }

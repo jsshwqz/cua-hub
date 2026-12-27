@@ -223,7 +223,8 @@ pub fn ensure(enabled: bool, task: &str, max_steps: usize) -> Option<Arc<Supervi
 }
 
 /// Lazily mounts the supervision hub (hooks + hotkeys) and passive visual HUD
-/// before direct desktop input actions. The legacy full-width bar is kept
+/// before direct desktop input actions — also called at serve startup so hooks are live
+/// even with `--no-supervise` (which hides the legacy bar, not human-input hooks). The legacy full-width bar is kept
 /// dormant: ordinary desktop/MCP actions use the zero-obstruction HUD, and the
 /// bar only appears when explicitly enabled by `--supervise`, recording,
 /// `Ctrl+Alt+O`, or the tray menu.
@@ -231,10 +232,9 @@ pub fn ensure_for_input() -> Option<Arc<Supervision>> {
     if let Some(existing) = current_hub() {
         return Some(existing);
     }
-    if EXPLICITLY_DISABLED.load(Ordering::Relaxed)
-        || !supervise_env_enabled()
-        || control::current_policy() == ControlPolicy::Unrestricted
-    {
+    // --no-supervise only keeps the legacy bar hidden; human-input hooks and manual hotkeys
+    // must remain live so the operator can always seize the mouse back from AI.
+    if !supervise_env_enabled() || control::current_policy() == ControlPolicy::Unrestricted {
         return None;
     }
     #[cfg(windows)]
@@ -275,28 +275,43 @@ pub fn supervision_enabled() -> bool {
 }
 
 pub fn current_owner() -> ControlOwner {
+    sync_global_from_prefs();
     global_state().owner()
 }
 
 pub fn is_manual_hold() -> bool {
+    sync_global_from_prefs();
     global_state().is_manual_hold()
 }
 
 pub fn set_owner(owner: ControlOwner) -> ControlOwner {
-    let state = global_state();
-    match owner {
-        ControlOwner::Human => {
-            state.hand_to_human();
-            hide_cursor_overlay();
+    {
+        let _g = lock_lease_local();
+        let state = global_state();
+        match owner {
+            ControlOwner::Human => {
+                state.set_handback_grace(0);
+                state.hand_to_human();
+                if state.is_stopped() {
+                    // Explicit switch to human leaves STOPPED and enters human manual pause.
+                    state.apply_shared_lease(true, true, false);
+                }
+            }
+            ControlOwner::Agent => {
+                // Explicit hand-back to AI clears human stop lock so AI is genuinely allowed to act.
+                if state.is_stopped() {
+                    state.reset_running();
+                }
+                state.hand_to_agent();
+                // 1.5s grace on physical mouse-move so moving the mouse away from `[交还AI]` / releasing Ctrl+Alt+M
+                // doesn't immediately re-lock human before AI can start.
+                state.set_handback_grace(crate::takeover::now_ms().saturating_add(1500));
+            }
         }
-        ControlOwner::Agent => state.hand_to_agent(),
+        // Persist while still holding the lease lock so a concurrent sync timer cannot
+        // observe stale disk state and overwrite our fresh local state before write.
+        force_persist_global_lease_locked();
     }
-    refresh_bar();
-    state.owner()
-}
-
-pub fn toggle_control_owner() -> ControlOwner {
-    let owner = global_state().toggle_control_owner();
     if owner == ControlOwner::Human {
         hide_cursor_overlay();
     }
@@ -304,13 +319,47 @@ pub fn toggle_control_owner() -> ControlOwner {
     owner
 }
 
+pub fn toggle_control_owner() -> ControlOwner {
+    let target = {
+        let _g = lock_lease_local();
+        sync_global_from_prefs_locked();
+        let st = global_state();
+        if st.is_manual_hold() || st.is_paused() || st.is_stopped() {
+            ControlOwner::Agent
+        } else {
+            ControlOwner::Human
+        }
+    };
+    set_owner(target)
+}
+
 pub fn toggle_teach_mode() -> ControlPreferences {
     let prefs = control::toggle_teach_mode();
     if !(prefs.motion == control::PointerMotion::Smooth && prefs.visual_cursor) {
         hide_cursor_overlay();
+    } else {
+        show_teach_mode_confirmation();
     }
     refresh_bar();
     prefs
+}
+
+/// Briefly shows the AI cursor halo with a teach-mode caption at the current cursor position
+/// so toggling `[极速]` -> `[教学]` gives immediate visible feedback even while AI is idle.
+/// The overlay auto-hides itself after ~2.9s via `STANDBY_HIDE_MS`.
+pub fn show_teach_mode_confirmation() {
+    #[cfg(windows)]
+    if control::visual_cursor_enabled() {
+        if let Some(hud) = passive_hud() {
+            if let Some(cursor) = &hud.cursor {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok()
+                {
+                    cursor.show_at(pt.x, pt.y, "教学模式 · 平滑移动已开启");
+                }
+            }
+        }
+    }
 }
 
 /// Lazily mounts the supervision hub & low-level hooks when starting a demo recording.
@@ -381,6 +430,279 @@ pub fn toggle_recording() -> Result<crate::recorder::RecorderStatus> {
     }
 }
 
+/// Reloads shared `control_prefs.json` lease flags into this process's `TakeoverState`.
+/// `owner`/`manual_hold` live in memory per process unless persisted; syncing here makes
+/// every cua-hub process (HTTP daemon, bridge stdio child, per-client stdio child) obey
+/// the same human lease within milliseconds.
+fn lease_local_mutex() -> &'static std::sync::Mutex<()> {
+    static M: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn lock_lease_local() -> std::sync::MutexGuard<'static, ()> {
+    lease_local_mutex()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+// Inner helpers assume caller holds `lease_local_mutex()` (`lock_lease_local()`).
+// Lock hierarchy everywhere: lease_local_mutex -> prefs_mutex (never the reverse).
+type SyncedLeaseSnapshot = Option<(Option<std::path::PathBuf>, bool, bool, bool, u64)>;
+
+fn last_lease_synced() -> &'static std::sync::Mutex<SyncedLeaseSnapshot> {
+    static S: std::sync::OnceLock<std::sync::Mutex<SyncedLeaseSnapshot>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn remember_synced_lease(mh: bool, paused: bool, stopped: bool, grace_until: u64) {
+    let mut g = last_lease_synced()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *g = Some((control::prefs_path(), mh, paused, stopped, grace_until));
+}
+
+fn sync_global_from_prefs_locked() {
+    control::refresh_prefs_if_disk_changed();
+    let p = control::current_prefs();
+    let st = global_state();
+    st.apply_shared_lease(p.manual_hold, p.control_paused, p.control_stopped);
+    st.set_handback_grace(p.handback_until_ms);
+    if p.last_human_ms > st.last_human_ms() {
+        st.set_last_human_ms(p.last_human_ms);
+    }
+    remember_synced_lease(
+        st.is_manual_hold(),
+        st.is_paused(),
+        st.is_stopped(),
+        st.handback_grace_until(),
+    );
+}
+
+fn persist_global_lease_locked_mode(force: bool) {
+    let st = global_state();
+    let mh = st.is_manual_hold();
+    let paused = st.is_paused();
+    let stopped = st.is_stopped();
+    // Compare with the lease we last persisted/synced for this exact prefs path (not stale cached prefs).
+    // Mouse-move idle updates only touch `last_human` and therefore never trigger a disk write.
+    let grace_until = st.handback_grace_until();
+    let key = (control::prefs_path(), mh, paused, stopped, grace_until);
+    let already_synced = {
+        let g = last_lease_synced()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.as_ref() == Some(&key)
+    };
+    if force || !already_synced {
+        let last_human_ms = st.last_human_ms();
+        control::update_prefs(
+            move |p| {
+                p.manual_hold = mh;
+                p.control_paused = paused;
+                p.control_stopped = stopped;
+                p.handback_until_ms = grace_until;
+                if last_human_ms > p.last_human_ms {
+                    p.last_human_ms = last_human_ms;
+                }
+            },
+            true,
+        );
+        remember_synced_lease(mh, paused, stopped, grace_until);
+    }
+}
+
+fn persist_global_lease_locked() {
+    persist_global_lease_locked_mode(false);
+}
+
+fn force_persist_global_lease_locked() {
+    persist_global_lease_locked_mode(true);
+}
+
+pub fn sync_global_from_prefs() {
+    let _g = lock_lease_local();
+    sync_global_from_prefs_locked();
+}
+
+/// Publishes local `TakeoverState` lease flags to shared `control_prefs.json` if changed.
+/// Only writes to disk on actual state transitions (no per-keystroke write storm).
+pub fn persist_global_lease() {
+    let _g = lock_lease_local();
+    force_persist_global_lease_locked();
+}
+
+/// Physical human keyboard/click input from WH_KEYBOARD_LL: mutate local state and publish
+/// to shared prefs atomically under the lease mutex so background sync timers cannot revert it.
+pub fn note_human_physical_input(ts: u64) {
+    {
+        let _g = lock_lease_local();
+        global_state().note_human_input(ts);
+        persist_global_lease_locked();
+    }
+}
+
+/// Keyboard-specific physical input handler that avoids modifier pre-lock and
+/// post-hotkey cross-process re-lock races.
+pub fn note_human_physical_keyboard(
+    vk: u32,
+    ctrl_down: bool,
+    alt_down: bool,
+    ts: u64,
+    last_local_hotkey_ms: u64,
+) {
+    if !supervision_enabled() {
+        return;
+    }
+    {
+        let _g = lock_lease_local();
+        sync_global_from_prefs_locked();
+        let st = global_state();
+        if vk == 0x1B {
+            st.note_physical_escape(ts);
+        }
+        let grace = st.handback_grace_until();
+        if crate::takeover::should_keyboard_lock_human(
+            vk,
+            ctrl_down,
+            alt_down,
+            ts,
+            last_local_hotkey_ms,
+            grace,
+        ) {
+            st.note_human_input(ts);
+            force_persist_global_lease_locked();
+        }
+    }
+}
+
+pub fn note_human_physical_escape(ts: u64) {
+    {
+        let _g = lock_lease_local();
+        global_state().note_physical_escape(ts);
+        persist_global_lease_locked();
+    }
+}
+
+pub fn note_human_physical_mouse_move(x: i32, y: i32, ts: u64) {
+    {
+        let _g = lock_lease_local();
+        sync_global_from_prefs_locked();
+        let st = global_state();
+        if control::current_policy() == ControlPolicy::ManualSwitch {
+            let grace = st.handback_grace_until();
+            // Under policy=manual, deliberate physical mouse movement locks Human even when AI is idle.
+            // Persist ONLY on the transition into human hold (never on every mousemove while locked).
+            if st.note_manual_switch_mouse_move(x, y, ts, grace) {
+                force_persist_global_lease_locked();
+            }
+        } else {
+            st.note_physical_mouse_move(x, y, ts);
+            persist_global_lease_locked();
+        }
+    }
+}
+
+/// Idle tick from run_takeover_loop: sync shared lease and perform idle auto-resume
+/// in one critical section (never auto-resumes an explicit shared manual_hold).
+pub fn tick_auto_resume_shared() -> bool {
+    let _g = lock_lease_local();
+    sync_global_from_prefs_locked();
+    if global_state().auto_resume_if_idle() {
+        persist_global_lease_locked();
+        true
+    } else {
+        false
+    }
+}
+
+fn with_lease_mutex<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    {
+        unsafe {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{
+                CreateMutexW, ReleaseMutex, WaitForSingleObject,
+            };
+            let name: Vec<u16> = "Local\\CuaHubControlLeaseMutex\0".encode_utf16().collect();
+            if let Ok(h) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
+                let waited = WaitForSingleObject(h, 500);
+                // WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership
+                let owns = waited.0 == 0 || waited.0 == 0x80;
+                let out = f();
+                if owns {
+                    let _ = ReleaseMutex(h);
+                }
+                let _ = CloseHandle(h);
+                out
+            } else {
+                f()
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = M.lock().unwrap_or_else(|p| p.into_inner());
+        f()
+    }
+}
+
+fn run_deduped_hotkey(key: &str, f: impl FnOnce()) {
+    with_lease_mutex(|| {
+        let prefs = control::read_prefs_fresh();
+        let now = crate::takeover::now_ms();
+        // A single physical Ctrl+Alt+key press may be delivered to both WH_KEYBOARD_LL (in N
+        // processes) and WM_HOTKEY. Collapse all deliveries inside a 350ms window to one action.
+        if prefs.hotkey_dedupe_key == key && now.saturating_sub(prefs.hotkey_dedupe_ms) < 350 {
+            return;
+        }
+        control::update_prefs(
+            |p| {
+                p.hotkey_dedupe_key = key.to_string();
+                p.hotkey_dedupe_ms = now;
+            },
+            true,
+        );
+        f();
+    });
+}
+
+pub fn handle_control_switch_hotkey() -> ControlOwner {
+    run_deduped_hotkey("control_switch", || {
+        if current_owner() == ControlOwner::Human {
+            set_owner(ControlOwner::Agent);
+        } else {
+            set_owner(ControlOwner::Human);
+        }
+    });
+    current_owner()
+}
+
+pub fn handle_pause_hotkey() -> ControlOwner {
+    run_deduped_hotkey("pause_resume", || {
+        if global_state().is_paused() {
+            set_owner(ControlOwner::Agent);
+        } else {
+            set_owner(ControlOwner::Human);
+        }
+    });
+    current_owner()
+}
+
+pub fn handle_stop_hotkey() {
+    run_deduped_hotkey("stop_task", || {
+        {
+            let _g = lock_lease_local();
+            global_state().stop();
+            global_state().apply_shared_lease(true, false, true);
+            force_persist_global_lease_locked();
+        }
+        refresh_bar();
+    });
+}
+
 pub fn sync_policy_settings() {
     let prefs = control::current_prefs();
     global_state().set_idle_auto_resume_ms(prefs.auto_resume_ms);
@@ -390,7 +712,9 @@ pub fn sync_policy_settings() {
             sup.disable();
         }
     } else if prefs.policy == ControlPolicy::ManualSwitch && global_state().is_paused() {
+        let _g = lock_lease_local();
         global_state().hand_to_human();
+        force_persist_global_lease_locked();
     }
     refresh_bar();
 }
@@ -432,6 +756,7 @@ pub fn check_agent_control() -> Result<()> {
     if control::current_policy() == ControlPolicy::Unrestricted {
         return Ok(());
     }
+    sync_global_from_prefs();
     let state = global_state();
     if state.is_stopped() {
         return Err(Error::Input(
@@ -440,7 +765,7 @@ pub fn check_agent_control() -> Result<()> {
     }
     if state.is_paused() {
         return Err(Error::Input(
-            "control_held_by_human: human holds desktop input control; click [人工控]/[AI 控], press Ctrl+Alt+M, or call pointer_control(action=\"acquire\")".into(),
+            "control_held_by_human: human holds desktop input control; click [交还AI]/[切人工], press Ctrl+Alt+M, or call pointer_control(action=\"acquire\")".into(),
         ));
     }
     Ok(())
@@ -451,6 +776,7 @@ pub fn is_agent_interrupted() -> bool {
     if control::current_policy() == ControlPolicy::Unrestricted {
         return false;
     }
+    sync_global_from_prefs();
     let state = global_state();
     state.is_paused() || state.is_stopped()
 }
@@ -683,10 +1009,11 @@ impl MountKind {
 fn create(task: &str, max_steps: usize, mount: MountKind) -> Arc<Supervision> {
     let state = global_state().clone();
     state.set_idle_auto_resume_ms(control::current_prefs().auto_resume_ms);
-    let initially_active = mount.starts_active();
-    // InputOnly keeps both flags false until an explicit enable/show-bar call.
-    let enabled = Arc::new(AtomicBool::new(initially_active));
-    let visible = Arc::new(AtomicBool::new(initially_active));
+    // `enabled` controls physical-input takeover hooks/hotkeys; `visible` controls the
+    // legacy bar. InputOnly hides the bar but keeps hooks active for human takeover.
+    let bar_visible = mount.starts_active();
+    let enabled = Arc::new(AtomicBool::new(true));
+    let visible = Arc::new(AtomicBool::new(bar_visible));
     let quit = Arc::new(AtomicBool::new(false));
     let action = Arc::new(AtomicBool::new(false));
     // Hooks first so the very first human keystroke is already observed when
@@ -721,7 +1048,12 @@ impl Supervision {
         self.enabled.store(true, Ordering::Relaxed);
         self.visible.store(true, Ordering::Relaxed);
         self.action.store(false, Ordering::Relaxed);
-        self.state.reset_running();
+        {
+            let _g = lock_lease_local();
+            self.state.reset_running();
+            // A new task must never override an explicit shared human manual lock.
+            sync_global_from_prefs_locked();
+        }
         #[cfg(windows)]
         if let Some(bar) = &self.bar {
             bar.begin_task(task, max_steps);
@@ -786,6 +1118,7 @@ impl Supervision {
         self.visible.store(false, Ordering::Relaxed);
         // A paused agent must not stay parked just because the bar went away.
         self.state.resume_running();
+        persist_global_lease();
     }
 
     /// Back on (hotkey fallback / next supervised task).
@@ -981,6 +1314,158 @@ mod tests {
         global_state().reset_running();
         control::reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cross_process_manual_lease_shared_via_prefs_file() {
+        let _guard = control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-shared-lease-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        control::reset_for_tests();
+        global_state().reset_running();
+        set_owner(ControlOwner::Agent);
+
+        // Process A (local global_state) hands control to human.
+        assert_eq!(set_owner(ControlOwner::Human), ControlOwner::Human);
+
+        // Simulate a fresh independent process with clean in-memory state (status=RUNNING)
+        // but the SAME shared prefs file on disk.
+        global_state().reset_running();
+        assert_eq!(
+            global_state().owner(),
+            ControlOwner::Agent,
+            "fresh RAM alone looks RUNNING"
+        );
+        assert!(
+            is_manual_hold(),
+            "is_manual_hold must sync from shared prefs file"
+        );
+        assert_eq!(global_state().owner(), ControlOwner::Human);
+        let err = check_agent_control().unwrap_err().to_string();
+        assert!(err.contains("control_held_by_human"), "{err}");
+
+        // Explicit set_owner(Agent) in any process releases the shared lock for all.
+        assert_eq!(set_owner(ControlOwner::Agent), ControlOwner::Agent);
+        set_owner(ControlOwner::Agent);
+        global_state().reset_running();
+        assert!(!is_manual_hold(), "release propagated via shared prefs");
+        assert!(check_agent_control().is_ok());
+
+        set_owner(ControlOwner::Agent);
+        global_state().reset_running();
+        control::reset_for_tests();
+        // Keep CUA_HUB_PREFS_PATH pointed at a throwaway file (never user's real prefs).
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn control_switch_hotkey_dedupes_multi_delivery_and_survives_stop() {
+        let _guard = control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-hotkey-dedupe-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        control::reset_for_tests();
+        global_state().reset_running();
+        control::update_prefs(|p| p.policy = ControlPolicy::ManualSwitch, true);
+
+        // Simulate human typing Ctrl first (must not break hotkey if filtered; even if another
+        // window's unpatched note_human_input paused us, dedupe handles physical chord properly).
+        set_owner(ControlOwner::Agent);
+        assert_eq!(handle_control_switch_hotkey(), ControlOwner::Human);
+        assert!(is_manual_hold());
+
+        // Same physical press delivered again via WM_HOTKEY / second process within 350ms:
+        // must NOT toggle back to Agent.
+        assert_eq!(handle_control_switch_hotkey(), ControlOwner::Human);
+        assert_eq!(handle_control_switch_hotkey(), ControlOwner::Human);
+
+        std::thread::sleep(std::time::Duration::from_millis(380));
+        assert_eq!(handle_control_switch_hotkey(), ControlOwner::Agent);
+        assert!(!is_manual_hold());
+        assert!(check_agent_control().is_ok());
+
+        // Ctrl+Alt+X stop locks AI globally; explicit hand-back to Agent clears STOPPED.
+        handle_stop_hotkey();
+        assert!(check_agent_control().is_err());
+        assert_eq!(current_owner(), ControlOwner::Human);
+        assert_eq!(set_owner(ControlOwner::Agent), ControlOwner::Agent);
+        assert!(check_agent_control().is_ok());
+
+        global_state().reset_running();
+        control::reset_for_tests();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn bar_toggle_is_idempotent_under_repeated_delivery_and_mouse_move_locks_when_idle() {
+        let _guard = control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-bar-toggle-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        control::reset_for_tests();
+        global_state().reset_running();
+        global_state().set_handback_grace(0);
+        global_state().reset_mouse_anchor();
+        control::update_prefs(|p| p.policy = ControlPolicy::ManualSwitch, true);
+        set_owner(ControlOwner::Agent);
+        global_state().set_handback_grace(0);
+
+        // From Agent -> one bar click toggles to Human and locks AI cross-process via prefs file.
+        assert_eq!(toggle_control_owner(), ControlOwner::Human);
+        assert!(is_manual_hold());
+        assert!(check_agent_control().is_err());
+
+        // Second bar click (explicit human click later) -> returns cleanly to Agent and clears hold.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(toggle_control_owner(), ControlOwner::Agent);
+        assert!(!is_manual_hold());
+        assert!(check_agent_control().is_ok());
+        assert!(control::read_prefs_fresh().handback_until_ms > 0);
+
+        // Mouse move on desktop while AI idle (after grace window passed) locks human again.
+        control::update_prefs(|p| p.handback_until_ms = 0, true);
+        global_state().set_handback_grace(0);
+        global_state().reset_mouse_anchor();
+        let t0 = crate::takeover::now_ms();
+        note_human_physical_mouse_move(500, 500, t0);
+        note_human_physical_mouse_move(520, 520, t0 + 10);
+        assert!(
+            is_manual_hold(),
+            "physical mouse move under manual policy locks idle AI"
+        );
+        assert!(check_agent_control().is_err());
+
+        // After clean handback, mouse move within grace window does NOT re-lock.
+        set_owner(ControlOwner::Agent);
+        assert!(!is_manual_hold());
+        let now = crate::takeover::now_ms();
+        note_human_physical_mouse_move(600, 600, now);
+        note_human_physical_mouse_move(650, 650, now + 10);
+        assert!(
+            !is_manual_hold(),
+            "mouse movement during handback grace must not re-lock human"
+        );
+
+        global_state().reset_running();
+        global_state().set_handback_grace(0);
+        control::reset_for_tests();
         let _ = std::fs::remove_file(&tmp);
     }
 }
