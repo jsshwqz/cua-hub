@@ -1191,12 +1191,14 @@ mod tests {
 }
 
 /// Axis-aligned rectangle overlap test in `(left, top, right, bottom)` coordinates.
+#[cfg(any(windows, test))]
 pub(crate) fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
 }
 
 /// Picks an on-screen bar position that does not overlap any already-open control bar,
 /// so multiple cua-hub processes never render stacked, ambiguous control bars on one spot.
+#[cfg(any(windows, test))]
 pub(crate) fn pick_non_overlapping_bar_pos(
     initial: (i32, i32),
     bar_w: i32,

@@ -467,17 +467,13 @@ pub(crate) fn is_over_supervise_bar(x: i32, y: i32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn is_over_supervise_bar(_x: i32, _y: i32) -> bool {
-    false
-}
-
 #[cfg(windows)]
 pub use imp::spawn_takeover_shared;
 
 /// Whether a physical key event belongs to one of cua-hub's own Ctrl+Alt control hotkeys.
 /// Such keystrokes must not be treated as generic human-input preemption before WM_HOTKEY
 /// arrives (otherwise pressing Ctrl pauses first and Ctrl+Alt+M immediately toggles back to AI).
+#[cfg(any(windows, test))]
 pub(crate) fn is_manual_hotkey_chord(vk: u32, ctrl_down: bool, alt_down: bool) -> bool {
     ctrl_down && alt_down && is_manual_hotkey_letter(vk)
 }
