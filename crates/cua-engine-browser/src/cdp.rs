@@ -1157,6 +1157,14 @@ fn build_cdp_message(id: u64, method: &str, params: Value, session_id: Option<&s
     msg
 }
 
+async fn release_steel_session(url: &str, api_key: Option<&str>) {
+    let mut req = reqwest::Client::new().post(url);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key).header("steel-api-key", key);
+    }
+    let _ = req.send().await;
+}
+
 impl BrowserSession {
     fn handle_incoming_event(&mut self, value: &Value) {
         if let Some((sid, tid)) = self.events.ingest_cdp_event(value) {
@@ -1298,12 +1306,7 @@ impl BrowserSession {
     /// terminating an attached user browser.
     pub async fn close(&mut self) -> Result<()> {
         if let Some((release_url, api_key)) = self.steel_release.take() {
-            let client = reqwest::Client::new();
-            let mut req = client.post(&release_url);
-            if let Some(key) = api_key {
-                req = req.bearer_auth(&key).header("steel-api-key", key);
-            }
-            let _ = req.send().await;
+            release_steel_session(&release_url, api_key.as_deref()).await;
             return Ok(());
         }
         if self.owned {
@@ -2909,19 +2912,33 @@ impl BrowserSession {
             bail!("Steel session creation failed HTTP {status}: {text}");
         }
         let payload: Value = resp.json().await.context("parse Steel session response")?;
+        let release_url = payload["id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| format!("{base}/v1/sessions/{id}/release"));
         let ws_url = payload["websocketUrl"]
             .as_str()
-            .or_else(|| payload["websocket_url"].as_str())
-            .ok_or_else(|| anyhow!("Steel session response missing websocketUrl"))?;
-        let session_id = payload["id"].as_str().map(str::to_string);
-        let mut session = Self::connect_to_endpoint(ws_url, target_query).await?;
+            .or_else(|| payload["websocket_url"].as_str());
+        let attached = match ws_url {
+            Some(url) => Self::connect_to_endpoint(url, target_query).await,
+            None => Err(anyhow!("Steel session response missing websocketUrl")),
+        };
+        let mut session = match attached {
+            Ok(session) => session,
+            Err(error) => {
+                // Steel already allocated the session, but no caller can close it yet.
+                if let Some(url) = release_url {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        release_steel_session(&url, api_key),
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        };
         session.allow_unsafe_schemes = allow_unsafe_schemes;
-        session.steel_release = session_id.map(|id| {
-            (
-                format!("{base}/v1/sessions/{id}/release"),
-                api_key.map(str::to_string),
-            )
-        });
+        session.steel_release = release_url.map(|url| (url, api_key.map(str::to_string)));
         Ok(session)
     }
 
@@ -3687,6 +3704,70 @@ mod tests {
             pid_part.chars().next().is_some_and(|c| c.is_ascii_digit()),
             "error does not report the killed pid: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_steel_attach_releases_the_created_session() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for (payload, expected, expected_releases) in [
+            (json!({"id": "s1"}), "missing websocketUrl", 1),
+            (
+                json!({"id": "s1", "websocketUrl": format!("ws://{addr}/cdp")}),
+                "failed to connect",
+                1,
+            ),
+            (json!({"id": " "}), "missing websocketUrl", 0),
+        ] {
+            let mut releases = 0;
+            let server = async {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                    }
+                    for (name, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            let len = value.trim().parse::<usize>().unwrap();
+                            stream.read_exact(&mut vec![0; len]).await.unwrap();
+                        }
+                    }
+                    let (status, body) = match headers.lines().next().unwrap() {
+                        "POST /v1/sessions HTTP/1.1" => (200, payload.to_string()),
+                        "GET /cdp HTTP/1.1" => (503, String::new()),
+                        "POST /v1/sessions/s1/release HTTP/1.1" => {
+                            releases += 1;
+                            (500, String::new()) // cleanup must not replace the attach error
+                        }
+                        request => panic!("unexpected request: {request}"),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let opts = LaunchOptions {
+                transport: Some(BrowserTransport::SteelApi {
+                    api_url: format!("http://{addr}"),
+                    api_key: None,
+                }),
+                ..Default::default()
+            };
+            let err = tokio::select! {
+                result = launch(opts) => result.err().expect("attach must fail"),
+                _ = server => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("launch timed out"),
+            };
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(releases, expected_releases, "payload: {payload}");
+        }
     }
 
     /// The check CI cannot make without a browser, and the one that caught the

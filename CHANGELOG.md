@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- **修复 Steel 浏览器会话泄漏**：`steel_api` 创建会话并返回 ID 后，若缺少 WebSocket 地址或 CDP 连接、目标页附加失败，现会尝试释放该会话，最多等待 5 秒，并保留原始错误。
+
 ## 0.4.2 — 2026-12-27
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本集中落地多进程手动接管可靠性与人工模式持久化（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
