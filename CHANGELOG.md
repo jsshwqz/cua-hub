@@ -6,6 +6,15 @@
 
 ## Unreleased
 
+## 0.4.2 — 2026-12-27
+
+> **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本集中落地多进程手动接管可靠性与人工模式持久化（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
+
+- **跨进程手动接管租约与悬浮条/热键加固**：AI 的 `computer_control` / `pointer_*` 自动持有跨进程 `agent_busy` 租约（`prefs.json` 与进程内状态经命名互斥锁同步，统一锁序防死锁），多 MCP 进程并存时 AI 操作与人工物理接管协调一致；悬浮条点击改用真实 client 坐标、按下不再预锁造成互点抵消，三按钮文案随真实状态刷新，`✋` 交还恢复全屏点击拖动，`×` 仅隐藏窗口不关进程，电源按钮走 `turn_off` 只停监督代理不隐藏控制条。`Ctrl+Alt+M` / `Ctrl+Alt+H` / `Ctrl+Alt+X` 经低级键盘钩子去重并在松修饰键后执行，裸 Shift/Alt/Ctrl 不再误锁鼠标；光标位于 `CUA_Supervise_Bar` 自身矩形内不计物理接管，未命中悬浮条时不回退点穿下方桌面；见 （PR #137）。
+- **指针运动模式 `motion_manual` 持久化优先于环境变量**：新增持久字段 `motion_manual`（手动切换非环境默认档时写入），手动选定的极速/教学档优先于启动环境变量 `CUA_POINTER_MOTION`，服务重启后保持用户选择档位；见 （PR #137）。
+- **可选默认审批配置（默认关闭）**：`computer_control` 审批默认值优先级为工具参数 > 环境变量 > JSON `approval-defaults` 配置 > `false`（默认关闭）；开启时仅豁免默认确认，绝不绕过 `manual_hold`（人工接管态仍拦截 AI 输入）；见 （PR #137）。
+- **CI 密钥审计门禁与跨平台/测试隔离加固**：新增 `secret-audit.yml` 密钥审计门禁与脚本自测，见 （PR #136）；补齐 Linux 非 test 构建下 `cua-io` 辅助函数的 `#[cfg(any(windows, test))]` 条件编译并移除无用非 Windows 桩函数，修复 `takeover`/`overlay` 单测并发状态污染与全局热键 mock 串扰、隔离测试配置目录避免读写真实用户配置，见 （PR #137）。
+
 ## 0.4.1 — 2026-12-24
 
 > **分发状态**：GitHub Releases、npm（`cua-hub` / `dsh-plugin-cua-hub`）与 Official MCP Registry 同步发布。本版本集中落地多 AI 能力实测审计后的 P1/P2 修复与文档纠偏（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
