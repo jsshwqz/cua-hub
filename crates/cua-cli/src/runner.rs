@@ -1,7 +1,7 @@
 //! Shared task runner used by the CLI and the MCP server.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -206,8 +206,7 @@ async fn run_instant_macro_with<F>(
 where
     F: FnMut(&Action) -> cua_core::Result<()>,
 {
-    let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
-    std::fs::create_dir_all(&run_dir)?;
+    let run_dir = prepare_run_dir(opts.run_dir.as_deref(), default_run_dir)?;
     let log_path = run_dir.join("steps.jsonl");
     let mut log_file = std::fs::File::create(&log_path)?;
     let mut history: Vec<StepRecord> = Vec::new();
@@ -497,8 +496,7 @@ pub async fn run_task(opts: RunOptions) -> Result<RunReport> {
         eprintln!("[dry-run] max_steps={}", opts.max_steps);
     }
 
-    let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
-    std::fs::create_dir_all(&run_dir)?;
+    let run_dir = prepare_run_dir(opts.run_dir.as_deref(), default_run_dir)?;
     let log_path = run_dir.join("steps.jsonl");
     let mut log_file = std::fs::File::create(&log_path)?;
     let mut history: Vec<StepRecord> = Vec::new();
@@ -1494,10 +1492,68 @@ pub fn default_run_dir() -> PathBuf {
     PathBuf::from(".runs").join(stamp.to_string())
 }
 
+/// Preserve explicit paths, but reserve a fresh default directory before opening
+/// any logs. Its basename is also the SQLite run ID.
+pub(crate) fn prepare_run_dir(
+    requested: Option<&Path>,
+    default: impl FnOnce() -> PathBuf,
+) -> std::io::Result<PathBuf> {
+    if let Some(dir) = requested {
+        std::fs::create_dir_all(dir)?;
+        return Ok(dir.to_owned());
+    }
+
+    let base = default();
+    if let Some(parent) = base.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut dir = base.clone();
+    let mut suffix = 0u64;
+    loop {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                let mut candidate = base.clone().into_os_string();
+                candidate.push(format!("-{suffix}"));
+                dir = candidate.into();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cua_core::ShellKind;
+
+    #[test]
+    fn same_second_runs_reserve_distinct_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "cua-hub-run-dirs-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let base = root.join("20261201-120000");
+        let reserve = || prepare_run_dir(None, || base.clone()).unwrap();
+        assert_eq!(reserve(), base);
+        let mut dirs = std::thread::scope(|scope| {
+            let first = scope.spawn(reserve);
+            [reserve(), first.join().unwrap()]
+        });
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            [
+                root.join("20261201-120000-1"),
+                root.join("20261201-120000-2")
+            ]
+        );
+        assert!(dirs.iter().all(|dir| dir.is_dir()));
+        assert_eq!(prepare_run_dir(Some(&base), default_run_dir).unwrap(), base);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn approver(answer: bool) -> Approver {
         std::sync::Arc::new(move |_risk, _description| {
