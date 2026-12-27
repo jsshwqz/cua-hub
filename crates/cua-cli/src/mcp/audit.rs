@@ -68,6 +68,10 @@ pub(super) fn determine_audit_effect(tool: &str, result: &Value) -> String {
     if result["isError"].as_bool().unwrap_or(false) {
         return "failed".to_string();
     }
+    // Historical outcomes describe earlier actions, not this query.
+    if tool == "list_runs" {
+        return "read_only".to_string();
+    }
     if let Some(parts) = result["content"].as_array() {
         for part in parts {
             if let Some(text) = part["text"].as_str() {
@@ -105,7 +109,6 @@ pub(super) fn determine_audit_effect(tool: &str, result: &Value) -> String {
         "list_windows",
         "list_apps",
         "clipboard_get",
-        "list_runs",
         "inspect_accessibility",
         "browser_state",
         "browser_extract",

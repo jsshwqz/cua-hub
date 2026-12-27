@@ -186,7 +186,8 @@ async fn dispatch_task_tool(name: &str, args: &Value) -> Value {
             let limit = args["limit"].as_u64().unwrap_or(20) as usize;
             let root = args["root"].as_str().unwrap_or(".runs");
             match crate::replay::list_runs(std::path::Path::new(root), limit) {
-                Ok(runs) => tool_ok(json!(runs)),
+                // A top-level array tells tool_ok these are already MCP content blocks.
+                Ok(runs) => tool_ok(json!({ "runs": runs })),
                 Err(e) => tool_err(e),
             }
         }
