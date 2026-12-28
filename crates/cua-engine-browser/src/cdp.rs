@@ -1717,96 +1717,85 @@ impl BrowserSession {
                 }
             }
         }
+
+        // Pre-click pixel baseline only needed when the element has no comparable state.
+        let pre_state = self
+            .read_object_state(&object_id, session_id.as_deref())
+            .await
+            .unwrap_or_default();
+        let shot_before_ref = if pre_state.found && !pre_state.comparable() {
+            self.screenshot_jpeg(PIXEL_DIFF_QUALITY)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // One synchronous JS block in the element's own realm: observe -> click -> drain -> disconnect.
         let click_fn = format!(
             r#"function() {{
                 const el = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this;
-                const read = {READ_ELEMENT_STATE_JS};
-                const before = read(el);
-                const beforeUrl = location.href;
+                if (!el) return {{ status: 'NOT_FOUND' }};
+                const read = {READ};
+                const summarize = {SUMMARIZE};
                 el.scrollIntoView({{ block: 'center', inline: 'nearest', behavior: 'instant' }});
+                {SYNC_OBS}
+                const before = read(el);
+                const beforePage = {PAGE_SIG};
                 el.click();
                 const after = read(el);
-                const afterUrl = location.href;
-                return {{ before, beforeUrl, after, afterUrl }};
-            }}"#
+                const afterPage = {PAGE_SIG};
+                const stats = summarize(__cuaObs.takeRecords());
+                __cuaObs.disconnect();
+                return {{
+                    status: 'OK',
+                    before,
+                    beforePage,
+                    after,
+                    afterPage,
+                    stats,
+                    connected: (el.isConnected !== false),
+                }};
+            }}"#,
+            READ = READ_ELEMENT_STATE_JS,
+            PAGE_SIG = PAGE_SIGNAL_JS,
+            SUMMARIZE = SUMMARIZE_MUTATIONS_JS,
+            SYNC_OBS = LOCAL_SYNC_OBS_JS,
         );
+
         let snap = self
             .call_fn_on(&object_id, &click_fn, session_id.as_deref())
             .await?;
+        if snap["status"].as_str() != Some("OK") {
+            return Ok("NOT_FOUND".to_string());
+        }
+
         let before: ElementState =
             serde_json::from_value(snap["before"].clone()).unwrap_or_default();
-        let mut after: ElementState =
-            serde_json::from_value(snap["after"].clone()).unwrap_or_default();
-        let before_url = snap["beforeUrl"].as_str().unwrap_or_default().to_string();
-        let after_url = snap["afterUrl"].as_str().unwrap_or_default().to_string();
+        let after: ElementState = serde_json::from_value(snap["after"].clone()).unwrap_or_default();
+        let before_page: PageSignal =
+            serde_json::from_value(snap["beforePage"].clone()).unwrap_or_default();
+        let after_page: PageSignal =
+            serde_json::from_value(snap["afterPage"].clone()).unwrap_or_default();
+        let sync_stats = DomMutationStats::from_value(&snap["stats"]);
+        let connected = snap["connected"].as_bool().unwrap_or(true);
+        let target_removed_sync = !connected || !after.found;
 
-        if judge_element_states(Some(&before), Some(&after)) == Some(cua_core::Effect::Changed) {
-            let moved = before.moved_fields(&after);
-            let reading = if moved.is_empty() {
-                after.fields().join(",")
-            } else {
-                moved.join(",")
-            };
-            return Ok(format!("clicked ref {ref_id} [effect=changed] ({reading})"));
-        }
-        if !before_url.is_empty() && !after_url.is_empty() && before_url != after_url {
-            return Ok(format!(
-                "clicked ref {ref_id} [effect=changed] (url navigated)"
-            ));
-        }
-
-        if before.comparable() {
-            for _ in 0..2 {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                match self
-                    .read_object_state(&object_id, session_id.as_deref())
-                    .await
-                {
-                    Ok(next) => {
-                        after = next;
-                        if judge_element_states(Some(&before), Some(&after))
-                            == Some(cua_core::Effect::Changed)
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok((cur_url, _)) = self.page_location().await {
-                            if !before_url.is_empty() && cur_url != before_url {
-                                return Ok(format!(
-                                    "clicked ref {ref_id} [effect=changed] (url navigated)"
-                                ));
-                            }
-                        }
-                        return Ok(format!(
-                            "clicked ref {ref_id} [effect=dispatched] (target detached after click)"
-                        ));
-                    }
-                }
-            }
-            if let Some(effect) = judge_element_states(Some(&before), Some(&after)) {
-                let moved = before.moved_fields(&after);
-                let reading = if moved.is_empty() {
-                    after.fields().join(",")
-                } else {
-                    moved.join(",")
-                };
-                return Ok(format!(
-                    "clicked ref {ref_id} [effect={}] ({reading})",
-                    effect.as_str()
-                ));
-            }
-        } else {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            if let Ok((cur_url, _)) = self.page_location().await {
-                if !before_url.is_empty() && cur_url != before_url {
-                    return Ok(format!(
-                        "clicked ref {ref_id} [effect=changed] (url navigated)"
-                    ));
-                }
-            }
-        }
-        Ok(format!("clicked ref {ref_id} [effect=dispatched]"))
+        self.resolve_click_verdict(ClickVerdictInput {
+            probe: ClickProbe::RefObject {
+                object_id: &object_id,
+                session_id: session_id.as_deref(),
+            },
+            target_label: format!("ref {ref_id}"),
+            before_el: before,
+            before_page,
+            after_sync_el: after,
+            after_sync_page: after_page,
+            sync_mutations: sync_stats,
+            target_removed_sync,
+            shot_before: shot_before_ref,
+        })
+        .await
     }
 
     /// Focus and type `text` into an accessibility candidate identified by `<frame>-<backendNodeId>`,
@@ -2343,6 +2332,211 @@ impl BrowserSession {
             .map_err(|e| anyhow!("unreadable element state: {e}"))
     }
 
+    pub async fn read_page_signal(&mut self) -> Result<PageSignal> {
+        let v = self.eval(&expand_page_signal_js()).await?;
+        serde_json::from_value::<PageSignal>(v).map_err(|e| anyhow!("unreadable page signal: {e}"))
+    }
+
+    async fn install_click_observer(&mut self, probe: &ClickProbe<'_>) -> Result<()> {
+        match probe {
+            ClickProbe::Selector(sel) => {
+                let script = format!(
+                    "(() => {{ const raw = {SEL}; const el = {FIND}; {HELPERS} __cuaInstallObs(); return true; }})()",
+                    SEL = serde_json::to_string(sel)?,
+                    FIND = FIND_ELEMENT_JS,
+                    HELPERS = click_helpers_js(true)
+                );
+                self.eval(&script).await?;
+                Ok(())
+            }
+            ClickProbe::RefObject {
+                object_id,
+                session_id,
+            } => {
+                let fn_decl = format!(
+                    "function() {{ const el = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this; {HELPERS} __cuaInstallObs(); return true; }}",
+                    HELPERS = click_helpers_js(true)
+                );
+                let _ = self.call_fn_on(object_id, &fn_decl, *session_id).await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn cleanup_click_observer(&mut self, probe: &ClickProbe<'_>) {
+        match probe {
+            ClickProbe::Selector(_) => {
+                let script = format!(
+                    "(() => {{ const el = null; {HELPERS} __cuaCleanupObs(); return true; }})()",
+                    HELPERS = click_helpers_js(false)
+                );
+                let _ = self.eval(&script).await;
+            }
+            ClickProbe::RefObject {
+                object_id,
+                session_id,
+            } => {
+                let fn_decl = format!(
+                    "function() {{ const el = this; {HELPERS} __cuaCleanupObs(); return true; }}",
+                    HELPERS = click_helpers_js(true)
+                );
+                let _ = self.call_fn_on(object_id, &fn_decl, *session_id).await;
+                let script = format!(
+                    "(() => {{ const el = null; {HELPERS} __cuaCleanupObs(); return true; }})()",
+                    HELPERS = click_helpers_js(false)
+                );
+                let _ = self.eval(&script).await;
+            }
+        }
+    }
+
+    /// Sample current element state, page signals, and pending observer records in one call.
+    async fn sample_click_probe(
+        &mut self,
+        probe: &ClickProbe<'_>,
+    ) -> Result<(ElementState, PageSignal, DomMutationStats, bool)> {
+        let val = match probe {
+            ClickProbe::Selector(sel) => {
+                let script = format!(
+                    r#"(() => {{
+                        const raw = {SEL};
+                        const el = {FIND};
+                        {HELPERS}
+                        return __cuaSample();
+                    }})()"#,
+                    SEL = serde_json::to_string(sel)?,
+                    FIND = FIND_ELEMENT_JS,
+                    HELPERS = click_helpers_js(true),
+                );
+                self.eval(&script).await?
+            }
+            ClickProbe::RefObject {
+                object_id,
+                session_id,
+            } => {
+                let fn_decl = format!(
+                    r#"function() {{
+                        const el = (this && this.nodeType === 3 && this.parentElement) ? this.parentElement : this;
+                        {HELPERS}
+                        return __cuaSample();
+                    }}"#,
+                    HELPERS = click_helpers_js(true),
+                );
+                self.call_fn_on(object_id, &fn_decl, *session_id).await?
+            }
+        };
+        let st: ElementState = serde_json::from_value(val["st"].clone()).unwrap_or_default();
+        let page: PageSignal = serde_json::from_value(val["page"].clone()).unwrap_or_default();
+        let stats = DomMutationStats::from_value(&val["stats"]);
+        let connected = val["connected"].as_bool().unwrap_or(false);
+        let removed = !connected || !st.found;
+        Ok((st, page, stats, removed))
+    }
+
+    /// Bounded async observation window shared by `click` and `click_ref` after the
+    /// synchronous click block did not already yield an `effect=changed` verdict.
+    async fn resolve_click_verdict(&mut self, input: ClickVerdictInput<'_>) -> Result<String> {
+        let ClickVerdictInput {
+            probe,
+            target_label,
+            before_el,
+            before_page,
+            after_sync_el,
+            after_sync_page,
+            sync_mutations,
+            target_removed_sync,
+            shot_before,
+        } = input;
+        let probe = &probe;
+        let target_label = target_label.as_str();
+        let before_el = &before_el;
+        let before_page = &before_page;
+        let shot_before = shot_before.as_slice();
+
+        let mut after = after_sync_el;
+        let mut after_page = after_sync_page;
+        let mut target_removed = target_removed_sync || !after.found;
+        let mut async_mutations = DomMutationStats::default();
+
+        let judge = |after: &ElementState,
+                     after_page: &PageSignal,
+                     target_removed: bool,
+                     async_mutations: DomMutationStats| {
+            decide_click_effect(&ClickEvidence {
+                before_el,
+                after_el: after,
+                target_removed,
+                before_page,
+                after_page,
+                sync_mutations,
+                async_mutations,
+            })
+        };
+
+        let mut verdict = judge(&after, &after_page, target_removed, async_mutations);
+
+        if verdict.0 != cua_core::Effect::Changed {
+            self.install_click_observer(probe).await?;
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                match self.sample_click_probe(probe).await {
+                    Ok((el_state, page, stats, removed)) => {
+                        after = el_state;
+                        after_page = page;
+                        async_mutations.accumulate(&stats);
+                        target_removed = removed || !after.found;
+                    }
+                    Err(_) => {
+                        // Target handle gone (e.g. its row was deleted): read page directly.
+                        after_page = self
+                            .read_page_signal()
+                            .await
+                            .unwrap_or_else(|_| after_page.clone());
+                        after.found = false;
+                        target_removed = true;
+                    }
+                }
+                verdict = judge(&after, &after_page, target_removed, async_mutations);
+                if verdict.0 == cua_core::Effect::Changed {
+                    break;
+                }
+            }
+            self.cleanup_click_observer(probe).await;
+        }
+
+        // Elements that publish no semantic state keep the original pixel-diff fallback
+        // when DOM/URL signals stayed quiet (covers canvas / pure visual toggles).
+        if verdict.0 == cua_core::Effect::Unchanged
+            && !before_el.comparable()
+            && !shot_before.is_empty()
+        {
+            let shot_after = self
+                .screenshot_jpeg(PIXEL_DIFF_QUALITY)
+                .await
+                .unwrap_or_default();
+            verdict = match judge_pixels(shot_before, &shot_after) {
+                Some(cua_core::Effect::Changed) => (
+                    cua_core::Effect::Changed,
+                    "no state on this element; pixels changed in the viewport".to_string(),
+                ),
+                Some(_) => (
+                    cua_core::Effect::Unchanged,
+                    "no state on this element; pixels identical in the viewport".to_string(),
+                ),
+                None => (
+                    cua_core::Effect::Unverifiable,
+                    "this element publishes no state and the page could not be compared -- nothing here says the click did anything".to_string(),
+                ),
+            };
+        }
+
+        Ok(format!(
+            "clicked {target_label} [effect={}] ({})",
+            verdict.0.as_str(),
+            verdict.1
+        ))
+    }
+
     /// Click the target and report **what it did**, never a bare `ok`.
     ///
     /// Automatically ensures target element is scrolled into view, resolves any
@@ -2531,8 +2725,8 @@ impl BrowserSession {
     }
 
     async fn click_inner(&mut self, selector: &str) -> Result<String> {
-        let before = self.read_state(selector).await?;
-        if !before.found {
+        let before_pre = self.read_state(selector).await?;
+        if !before_pre.found {
             return Ok("NOT_FOUND".into());
         }
 
@@ -2561,8 +2755,8 @@ impl BrowserSession {
 
         self.indicate_cursor(vis.cx, vis.cy).await;
 
-        // The pixels are only worth taking when the element cannot answer for itself.
-        let shot_before = if before.comparable() {
+        // Pixel screenshots are only kept for elements with no semantic state of their own.
+        let shot_before = if before_pre.comparable() {
             Vec::new()
         } else {
             self.screenshot_jpeg(PIXEL_DIFF_QUALITY)
@@ -2571,11 +2765,16 @@ impl BrowserSession {
         };
 
         let want_cache = cua_core::state::global_db().is_some();
+        // One synchronous JS block: read state -> observe -> click -> drain records -> disconnect.
+        // JS run-to-completion guarantees no timer or microtask runs inside this block, so every
+        // recorded mutation is a direct synchronous effect of this click.
         let script = format!(
             r#"(() => {{
                 const raw = {sel};
                 const el = ({FIND});
-                if (!el) return 'NOT_FOUND';
+                if (!el) return {{ status: 'NOT_FOUND' }};
+                const read = {READ};
+                const summarize = {SUMMARIZE};
                 let cacheMeta = null;
                 if ({want_cache}) {{
                     const tag = (el.tagName || '').toLowerCase();
@@ -2609,82 +2808,86 @@ impl BrowserSession {
                         hint
                     }};
                 }}
+                {SYNC_OBS}
+                const before = read(el);
+                const beforePage = {PAGE_SIG};
                 // Click proxy detection (label / inner input)
                 const proxy = el.querySelector ? (el.querySelector('input, label') || el) : el;
                 proxy.click();
-                return cacheMeta ? {{ status: 'OK', cache: cacheMeta }} : 'OK';
+                const after = read(el);
+                const afterPage = {PAGE_SIG};
+                const stats = summarize(__cuaObs.takeRecords());
+                __cuaObs.disconnect();
+                return {{
+                    status: 'OK',
+                    cache: cacheMeta,
+                    before,
+                    beforePage,
+                    after,
+                    afterPage,
+                    stats,
+                    connected: (el.isConnected !== false),
+                }};
             }})()"#,
             sel = serde_json::to_string(selector)?,
             FIND = FIND_ELEMENT_JS,
+            READ = READ_ELEMENT_STATE_JS,
+            PAGE_SIG = PAGE_SIGNAL_JS,
+            SUMMARIZE = SUMMARIZE_MUTATIONS_JS,
+            SYNC_OBS = LOCAL_SYNC_OBS_JS,
             want_cache = want_cache,
         );
         let fired = self.eval(&script).await?;
-        if fired.as_str() == Some("NOT_FOUND") {
+        if fired.as_str() == Some("NOT_FOUND") || fired["status"].as_str() != Some("OK") {
             return Ok("NOT_FOUND".into());
         }
+
         if let (Some(db), Some(meta)) = (cua_core::state::global_db(), fired.get("cache")) {
-            if let (Some(url), Some(tag), Some(cross_origin), Some(count), Some(hint)) = (
-                meta["url"].as_str(),
-                meta["tag"].as_str(),
-                meta["crossOrigin"].as_bool(),
-                meta["matchCount"].as_u64(),
-                meta["hint"].as_str(),
-            ) {
-                let _ = maybe_cache_selector_in_db(
-                    db,
-                    url,
-                    selector,
-                    hint,
-                    tag,
-                    cross_origin,
-                    count as usize,
-                );
+            if !meta.is_null() {
+                if let (Some(url), Some(tag), Some(cross_origin), Some(count), Some(hint)) = (
+                    meta["url"].as_str(),
+                    meta["tag"].as_str(),
+                    meta["crossOrigin"].as_bool(),
+                    meta["matchCount"].as_u64(),
+                    meta["hint"].as_str(),
+                ) {
+                    let _ = maybe_cache_selector_in_db(
+                        db,
+                        url,
+                        selector,
+                        hint,
+                        tag,
+                        cross_origin,
+                        count as usize,
+                    );
+                }
             }
         }
 
-        // React and friends apply the state change on the next tick, so one immediate
-        // read would report `unchanged` for a click that did land. Bounded polling,
-        // and the last reading is the one reported.
-        let mut after = before.clone();
-        for attempt in 0..3 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            after = self.read_state(selector).await?;
-            if judge_element_states(Some(&before), Some(&after)) == Some(cua_core::Effect::Changed)
-            {
-                break;
-            }
-            let _ = attempt;
-        }
-        if let Some(effect) = judge_element_states(Some(&before), Some(&after)) {
-            let moved = before.moved_fields(&after);
-            let reading = if moved.is_empty() {
-                after.fields().join(",")
-            } else {
-                moved.join(",")
-            };
-            return Ok(format!(
-                "clicked {selector} [effect={}] ({reading})",
-                effect.as_str()
-            ));
-        }
-        let shot_after = self
-            .screenshot_jpeg(PIXEL_DIFF_QUALITY)
-            .await
-            .unwrap_or_default();
-        Ok(match judge_pixels(&shot_before, &shot_after) {
-            Some(effect) => format!(
-                "clicked {selector} [effect={}] (no state on this element; {} in the viewport)",
-                effect.as_str(),
-                if effect == cua_core::Effect::Changed {
-                    "pixels changed"
-                } else {
-                    "pixels identical"
-                }
-            ),
-            None => format!(
-                "clicked {selector} [effect=unverifiable] (this element publishes no state and the page could not be compared -- nothing here says the click did anything)"
-            ),
+        let before: ElementState =
+            serde_json::from_value(fired["before"].clone()).unwrap_or(before_pre);
+        let after: ElementState =
+            serde_json::from_value(fired["after"].clone()).unwrap_or_default();
+        let before_page: PageSignal =
+            serde_json::from_value(fired["beforePage"].clone()).unwrap_or_default();
+        let after_page: PageSignal =
+            serde_json::from_value(fired["afterPage"].clone()).unwrap_or_default();
+        let sync_stats = DomMutationStats::from_value(&fired["stats"]);
+        let connected = fired["connected"].as_bool().unwrap_or(true);
+        let target_removed_sync = !connected || !after.found;
+
+        self.resolve_click_verdict(ClickVerdictInput {
+            probe: ClickProbe::Selector(selector),
+            target_label: selector.to_string(),
+            before_el: before,
+            before_page,
+            after_sync_el: after,
+            after_sync_page: after_page,
+            sync_mutations: sync_stats,
+            target_removed_sync,
+            shot_before,
         })
+        .await
     }
 
     /// Place the caret at the **end** of a contenteditable or iframe body, with no selection range.
@@ -3263,6 +3466,287 @@ impl ElementState {
 /// back to pixels and, failing that, reports `unverifiable`. A field that appeared on
 /// one side only counts as a move -- `checked` flipping from absent to present is
 /// exactly what a checkbox click is supposed to do.
+/// Lightweight page-level snapshot captured alongside element state during a click.
+/// Covers signals a button itself cannot publish (URL route, title, DOM element
+/// count, visible dialogs, and a hash of visible text).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PageSignal {
+    pub href: String,
+    pub title: String,
+    pub el_count: usize,
+    pub dialogs: usize,
+    pub text_hash: u32,
+    pub text_len: usize,
+}
+
+/// Counts of DOM mutation records observed during one sampling interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DomMutationStats {
+    pub count: usize,
+    pub el_added: usize,
+    pub el_removed: usize,
+    pub char_data: usize,
+}
+
+impl DomMutationStats {
+    fn accumulate(&mut self, other: &DomMutationStats) {
+        self.count += other.count;
+        self.el_added += other.el_added;
+        self.el_removed += other.el_removed;
+        self.char_data += other.char_data;
+    }
+
+    fn from_value(v: &Value) -> Self {
+        Self {
+            count: v["count"].as_u64().unwrap_or(0) as usize,
+            el_added: v["el_added"].as_u64().unwrap_or(0) as usize,
+            el_removed: v["el_removed"].as_u64().unwrap_or(0) as usize,
+            char_data: v["char_data"].as_u64().unwrap_or(0) as usize,
+        }
+    }
+}
+
+/// Evidence gathered for one click from both the target control and its surrounding page.
+pub struct ClickEvidence<'a> {
+    pub before_el: &'a ElementState,
+    pub after_el: &'a ElementState,
+    pub target_removed: bool,
+    pub before_page: &'a PageSignal,
+    pub after_page: &'a PageSignal,
+    pub sync_mutations: DomMutationStats,
+    pub async_mutations: DomMutationStats,
+}
+
+/// Judge a click from four evidence tiers.
+///
+/// Previously `browser_click` only compared 5 fields on the clicked element itself
+/// (`checked/selected/expanded/disabled/value`) and returned `[effect=unchanged]` as
+/// soon as those were equal. Ordinary `<button>` controls have `disabled=Some(false)`
+/// (so they count as "comparable") yet almost never change their own attributes when
+/// a click updates a table, opens a dialog, or performs an SPA route change (a nav
+/// button stays mounted). Downstream this false `unchanged` aborts `run_chain` when
+/// `stop_on_unchanged=true`, trips `run_flow` fallback after 2 steps, fails audits,
+/// and provokes models to re-click blindly.
+///
+/// Four tiers, matching `Effect`'s contract (`unchanged` = *every* readable state
+/// identical; `unverifiable` = too little readable to claim either way):
+/// 1. Target control's own semantic state moved (`checked`/`value`/`expanded`/...).
+/// 2. Unambiguous click-attributable change:
+///    - URL changed (SPA `pushState` / navigation, even if the button persists);
+///    - target element removed from DOM (e.g. clicking a row's "delete" button);
+///    - DOM mutations inside the **synchronous JS block** of `el.click()` — JS
+///      run-to-completion guarantees no timer/animation callback can interleave, so
+///      even a pure text update like `out.textContent = 'OK'` is 100% caused by click;
+///    - HTML element nodes added/removed (`nodeType === 1`, not text nodes) or
+///      element/dialog count or title changed in the bounded async window — covers
+///      popups, list loads and async renders without being fooled by text clocks.
+/// 3. Only text/attribute movement during the async window (could be async feedback or
+///    a background timer) -> `Effect::Unverifiable` with an explicit instruction to
+///    inspect via `browser_state` before retrying. Neither `changed` nor `unchanged`.
+/// 4. Nothing moved anywhere -> `Effect::Unchanged`.
+pub fn decide_click_effect(ev: &ClickEvidence<'_>) -> (cua_core::Effect, String) {
+    use cua_core::Effect;
+
+    if judge_element_states(Some(ev.before_el), Some(ev.after_el)) == Some(Effect::Changed) {
+        let moved = ev.before_el.moved_fields(ev.after_el);
+        let reading = if moved.is_empty() {
+            ev.after_el.fields().join(",")
+        } else {
+            moved.join(",")
+        };
+        return (Effect::Changed, reading);
+    }
+
+    if !ev.before_page.href.is_empty() && ev.before_page.href != ev.after_page.href {
+        return (
+            Effect::Changed,
+            format!(
+                "url navigated ({} -> {})",
+                ev.before_page.href, ev.after_page.href
+            ),
+        );
+    }
+
+    if ev.target_removed || !ev.after_el.found {
+        return (
+            Effect::Changed,
+            "target element removed from DOM after click".to_string(),
+        );
+    }
+
+    if ev.sync_mutations.count > 0 {
+        return (
+            Effect::Changed,
+            format!(
+                "DOM updated on click ({} synchronous mutation(s), page text len {} -> {})",
+                ev.sync_mutations.count, ev.before_page.text_len, ev.after_page.text_len
+            ),
+        );
+    }
+
+    let structure_moved = ev.async_mutations.el_added > 0
+        || ev.async_mutations.el_removed > 0
+        || ev.before_page.el_count != ev.after_page.el_count
+        || ev.before_page.dialogs != ev.after_page.dialogs;
+    if structure_moved {
+        return (
+            Effect::Changed,
+            format!(
+                "page DOM structure changed after click (elements +{}/-{}, dialogs {} -> {})",
+                ev.async_mutations.el_added,
+                ev.async_mutations.el_removed,
+                ev.before_page.dialogs,
+                ev.after_page.dialogs
+            ),
+        );
+    }
+
+    if ev.before_page.title != ev.after_page.title {
+        return (
+            Effect::Changed,
+            format!(
+                "page title changed (\"{}\" -> \"{}\")",
+                truncate(&ev.before_page.title, 40),
+                truncate(&ev.after_page.title, 40)
+            ),
+        );
+    }
+
+    if ev.before_page.text_hash != ev.after_page.text_hash || ev.async_mutations.count > 0 {
+        return (
+            Effect::Unverifiable,
+            "click dispatched; only page text or attributes moved during wait while target state stayed unchanged (async feedback or a background timer; call browser_state to confirm before retrying)".to_string(),
+        );
+    }
+
+    let reading = if ev.before_el.comparable() {
+        ev.after_el.fields().join(",")
+    } else {
+        "no state on this element and no DOM, text, or URL change observed".to_string()
+    };
+    (Effect::Unchanged, reading)
+}
+
+const PAGE_SIGNAL_JS: &str = r#"(() => {
+    const body = document.body;
+    const text = body ? (body.innerText || '') : '';
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+    }
+    let dialogs = 0;
+    try {
+        const list = document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]');
+        for (const d of list) {
+            const r = d.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) dialogs++;
+        }
+    } catch (_) {}
+    let href = '';
+    try {
+        href = String((window.top && window.top.location) ? window.top.location.href : (location.href || ''));
+    } catch (_) {
+        href = String(location.href || '');
+    }
+    return {
+        href,
+        title: String(document.title || ''),
+        el_count: document.getElementsByTagName('*').length,
+        dialogs,
+        text_hash: h,
+        text_len: text.length,
+    };
+})()"#;
+
+const SUMMARIZE_MUTATIONS_JS: &str = r#"((records) => {
+    let count = 0, el_added = 0, el_removed = 0, char_data = 0;
+    for (const m of records) {
+        count++;
+        if (m.type === 'characterData') { char_data++; continue; }
+        if (m.type === 'childList') {
+            for (const n of m.addedNodes) if (n.nodeType === 1) el_added++;
+            for (const n of m.removedNodes) if (n.nodeType === 1) el_removed++;
+        }
+    }
+    return { count, el_added, el_removed, char_data };
+})"#;
+
+/// Expand click-observation JS helpers into an expression/function body. `__HAS_EL__`
+/// is `true` when a local `const el` binding exists in scope, otherwise `false`.
+fn click_helpers_js(has_el: bool) -> String {
+    r#"
+const __cuaEl = __HAS_EL__ ? el : null;
+const __cuaDoc = (__cuaEl && __cuaEl.ownerDocument) ? __cuaEl.ownerDocument : document;
+const __cuaWin = __cuaDoc.defaultView || window;
+const __cuaInstallObs = () => {
+    if (__cuaWin.__cuaClickObs) { try { __cuaWin.__cuaClickObs.disconnect(); } catch (_) {} }
+    const root = __cuaDoc.documentElement || __cuaDoc.body || __cuaDoc;
+    const obs = new MutationObserver(() => {});
+    obs.observe(root, {
+        childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: ['class', 'hidden', 'open', 'aria-expanded', 'aria-selected', 'disabled', 'value', 'checked']
+    });
+    __cuaWin.__cuaClickObs = obs;
+};
+const __cuaCleanupObs = () => {
+    if (__cuaWin.__cuaClickObs) {
+        try { __cuaWin.__cuaClickObs.disconnect(); } catch (_) {}
+        try { delete __cuaWin.__cuaClickObs; } catch (_) { __cuaWin.__cuaClickObs = undefined; }
+    }
+};
+const __cuaTakeStats = () => {
+    if (!__cuaWin.__cuaClickObs) return { count: 0, el_added: 0, el_removed: 0, char_data: 0 };
+    return (__SUMMARIZE__)(__cuaWin.__cuaClickObs.takeRecords());
+};
+const __cuaSample = () => ({
+    st: __cuaEl ? (__READ_EL__)(__cuaEl) : { found: false },
+    page: __PAGE_SIGNAL__,
+    stats: __cuaTakeStats(),
+    connected: __cuaEl ? (__cuaEl.isConnected !== false) : false,
+});
+"#
+    .replace("__HAS_EL__", if has_el { "true" } else { "false" })
+    .replace("__SUMMARIZE__", SUMMARIZE_MUTATIONS_JS)
+    .replace("__READ_EL__", READ_ELEMENT_STATE_JS)
+    .replace("__PAGE_SIGNAL__", PAGE_SIGNAL_JS)
+}
+
+fn expand_page_signal_js() -> String {
+    PAGE_SIGNAL_JS.to_string()
+}
+
+/// How to re-read the clicked element during the async observation window.
+const LOCAL_SYNC_OBS_JS: &str = r#"
+const __cuaDoc = (el && el.ownerDocument) ? el.ownerDocument : document;
+const __cuaObs = new MutationObserver(() => {});
+__cuaObs.observe(__cuaDoc.documentElement || __cuaDoc, {
+    childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ['class', 'hidden', 'open', 'aria-expanded', 'aria-selected', 'disabled', 'value', 'checked']
+});
+"#;
+
+struct ClickVerdictInput<'a> {
+    probe: ClickProbe<'a>,
+    target_label: String,
+    before_el: ElementState,
+    before_page: PageSignal,
+    after_sync_el: ElementState,
+    after_sync_page: PageSignal,
+    sync_mutations: DomMutationStats,
+    target_removed_sync: bool,
+    shot_before: Vec<u8>,
+}
+
+enum ClickProbe<'a> {
+    Selector(&'a str),
+    RefObject {
+        object_id: &'a str,
+        session_id: Option<&'a str>,
+    },
+}
+
 pub fn judge_element_states(
     before: Option<&ElementState>,
     after: Option<&ElementState>,
@@ -4028,6 +4512,269 @@ mod tests {
     ///
     /// Ignored by default because it launches a browser. Run with
     /// `cargo test -p cua-engine-browser -- --ignored readback_verdicts`.
+    #[test]
+    fn click_effect_decision_distinguishes_real_change_from_background_noise() {
+        use cua_core::Effect;
+
+        let btn = || ElementState {
+            found: true,
+            kind: "button".to_string(),
+            disabled: Some(false),
+            ..Default::default()
+        };
+        let page = |href: &str, text_hash: u32| PageSignal {
+            href: href.to_string(),
+            title: "t".to_string(),
+            el_count: 10,
+            dialogs: 0,
+            text_hash,
+            text_len: 20,
+        };
+        let judge = |before: &ElementState,
+                     after: &ElementState,
+                     removed: bool,
+                     after_page: PageSignal,
+                     sync: DomMutationStats,
+                     async_m: DomMutationStats| {
+            let bp = page("http://example.test/", 1);
+            decide_click_effect(&ClickEvidence {
+                before_el: before,
+                after_el: after,
+                target_removed: removed,
+                before_page: &bp,
+                after_page: &after_page,
+                sync_mutations: sync,
+                async_mutations: async_m,
+            })
+        };
+        let before = btn();
+        let zero = DomMutationStats::default();
+
+        // 1. Element's own semantic state changed -> changed with field diff.
+        let mut cb_before = before.clone();
+        cb_before.kind = "checkbox".to_string();
+        cb_before.checked = Some(false);
+        let mut cb_after = cb_before.clone();
+        cb_after.checked = Some(true);
+        let (eff, why) = judge(
+            &cb_before,
+            &cb_after,
+            false,
+            page("http://example.test/", 1),
+            zero,
+            zero,
+        );
+        assert_eq!(eff, Effect::Changed);
+        assert_eq!(why, "checked Some(false)->Some(true)");
+
+        // 2. THE BUG REGRESSION: button's own attributes stay identical (disabled=false),
+        // but its inner <span> text changed synchronously during click.
+        let after_same_btn = btn();
+        let (eff, why) = judge(
+            &before,
+            &after_same_btn,
+            false,
+            page("http://example.test/", 2),
+            DomMutationStats {
+                count: 1,
+                el_added: 0,
+                el_removed: 0,
+                char_data: 0,
+            },
+            zero,
+        );
+        assert_eq!(eff, Effect::Changed, "inner text sync mutation: {why}");
+
+        // 3. SPA history.pushState changes URL while button stays mounted & unchanged.
+        let (eff, why) = judge(
+            &before,
+            &after_same_btn,
+            false,
+            page("http://example.test/next", 1),
+            zero,
+            zero,
+        );
+        assert_eq!(eff, Effect::Changed);
+        assert!(why.contains("url navigated"), "{why}");
+
+        // 4. Async DOM element insertion (toast / dropdown / list item) -> changed.
+        let (eff, _) = judge(
+            &before,
+            &after_same_btn,
+            false,
+            page("http://example.test/", 3),
+            zero,
+            DomMutationStats {
+                count: 1,
+                el_added: 1,
+                el_removed: 0,
+                char_data: 0,
+            },
+        );
+        assert_eq!(eff, Effect::Changed);
+
+        // 5. Target removed from DOM by the click (e.g. delete row button) -> changed.
+        let gone = ElementState {
+            found: false,
+            ..Default::default()
+        };
+        let (eff, why) = judge(
+            &before,
+            &gone,
+            true,
+            page("http://example.test/", 1),
+            zero,
+            zero,
+        );
+        assert_eq!(eff, Effect::Changed);
+        assert!(why.contains("removed"), "{why}");
+
+        // 6. Background clock tick ONLY changes characterData / text_hash asynchronously:
+        // must NOT claim `changed` (chain would advance blindly) and must NOT claim
+        // `unchanged` (flow would count a failed repeat and abort chains).
+        let (eff, why) = judge(
+            &before,
+            &after_same_btn,
+            false,
+            page("http://example.test/", 999),
+            zero,
+            DomMutationStats {
+                count: 4,
+                el_added: 0,
+                el_removed: 0,
+                char_data: 4,
+            },
+        );
+        assert_eq!(eff, Effect::Unverifiable, "{why}");
+        assert!(why.contains("browser_state"), "{why}");
+
+        // 7. Truly dead button: nothing changed anywhere -> unchanged.
+        let (eff, _) = judge(
+            &before,
+            &after_same_btn,
+            false,
+            page("http://example.test/", 1),
+            zero,
+            zero,
+        );
+        assert_eq!(eff, Effect::Unchanged);
+    }
+
+    #[tokio::test]
+    #[ignore = "launches a real browser"]
+    async fn click_effect_tracks_feedback_beyond_button_attributes() {
+        let _slot = temp_slot().await;
+        let binary = find_browser().expect("set CUA_HUB_BROWSER to a Chrome/Edge executable");
+        let html = r#"<!doctype html><meta charset=utf-8><title>cua click effect fixture</title>
+          <button id="b"><span id="txt">INIT</span></button>
+          <button id="add">add item</button><ul id="list"></ul>
+          <button id="noop">noop</button>
+          <div id="clock">0</div>
+          <button id="push">go</button>
+          <div id="row"><button id="del">delete</button></div>
+          <script>
+            document.getElementById('b').addEventListener('click', () => {
+              document.getElementById('txt').textContent = 'CLICKED';
+            });
+            document.getElementById('add').addEventListener('click', () => {
+              setTimeout(() => {
+                const li = document.createElement('li');
+                li.textContent = 'row';
+                document.getElementById('list').appendChild(li);
+              }, 80);
+            });
+            document.getElementById('push').addEventListener('click', () => {
+              history.pushState({}, '', '#after-push');
+            });
+            document.getElementById('del').addEventListener('click', () => {
+              document.getElementById('row').remove();
+            });
+          </script>"#;
+        let file = std::env::temp_dir().join("cua-click-effect-fixture.html");
+        std::fs::write(&file, html).unwrap();
+        let url = format!("file:///{}", file.display().to_string().replace('\\', "/"));
+
+        let mut session = launch_with(
+            &binary,
+            LaunchOptions {
+                allow_unsafe_schemes: true,
+                ..Default::default()
+            },
+            81,
+        )
+        .await
+        .expect("launch a real browser");
+        session.navigate(&url).await.unwrap();
+
+        // A. Button element attributes never change; only inner <span> text does.
+        let r = session.click("#b").await.unwrap();
+        assert!(r.contains("[effect=changed]"), "inner-text click: {r}");
+        let txt = session.read_state("#txt").await.unwrap();
+        assert_eq!(txt.text.as_deref(), Some("CLICKED"));
+
+        // B. Async list insertion (React-like setTimeout render) -> changed via element nodes.
+        let r = session.click("#add").await.unwrap();
+        assert!(r.contains("[effect=changed]"), "async insert click: {r}");
+
+        // C. Target removes its own row -> changed (target removed), not dispatched/unchanged.
+        let r = session.click("#del").await.unwrap();
+        assert!(r.contains("[effect=changed]"), "self-removing click: {r}");
+        assert!(r.contains("removed"), "{r}");
+
+        // D. SPA pushState -> changed via URL.
+        let r = session.click("#push").await.unwrap();
+        assert!(r.contains("[effect=changed]"), "pushState click: {r}");
+        assert!(r.contains("url"), "{r}");
+
+        // E. Background timer changes text asynchronously, clicked button does nothing:
+        // must NOT be reported as `changed` (would let a chain advance blindly) nor
+        // `unchanged` (would abort chains with stop_on_unchanged and trip flow fallback).
+        session
+            .eval("setInterval(() => { document.getElementById('clock').textContent = String(Date.now()); }, 40)")
+            .await
+            .unwrap();
+        let r = session.click("#noop").await.unwrap();
+        assert!(
+            !r.contains("[effect=changed]"),
+            "clock noise must not fake change: {r}"
+        );
+        assert!(
+            !r.contains("[effect=unchanged]"),
+            "clock noise must not read unchanged: {r}"
+        );
+        assert!(r.contains("[effect=unverifiable]"), "{r}");
+
+        // F. Same inner-text scenario via accessibility ref (`click_ref`) on a fresh button.
+        session
+            .eval("document.getElementById('txt').textContent = 'INIT';")
+            .await
+            .unwrap();
+        let doc = session.send("DOM.getDocument", json!({})).await.unwrap();
+        let root_id = doc["root"]["nodeId"].as_u64().unwrap();
+        let q = session
+            .send(
+                "DOM.querySelector",
+                json!({ "nodeId": root_id, "selector": "#b" }),
+            )
+            .await
+            .unwrap();
+        let node_id = q["nodeId"].as_u64().unwrap();
+        let desc = session
+            .send("DOM.describeNode", json!({ "nodeId": node_id }))
+            .await
+            .unwrap();
+        let backend_id = desc["node"]["backendNodeId"].as_i64().unwrap();
+        let ref_id = format!("f0-{backend_id}");
+        let rr = session.click_ref(&ref_id).await.unwrap();
+        assert!(rr.contains("clicked ref "), "{rr}");
+        assert!(
+            rr.contains("[effect=changed]"),
+            "ref inner-text click: {rr}"
+        );
+
+        let _ = session.close().await;
+    }
+
     #[tokio::test]
     #[ignore = "launches a real browser"]
     async fn readback_verdicts_on_a_real_page() {
