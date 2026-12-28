@@ -6,6 +6,16 @@
 
 ## Unreleased
 
+## 0.4.3 — 2026-12-28
+
+> **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本从 AI 实际使用者视角集中修复浏览器操控反馈失真五项硬伤（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
+
+- **`browser_extract` 批量模式真值汇总**：批量提取逐项返回真实成败与汇总统计，不再在个别条目失败时给出误导性成功结论；见 （PR #142）。
+- **`manual_hold` 人工接管态拦截浏览器副作用工具**：浏览器写/副作用工具在参数与安全校验之后、执行之前统一检查 `manual_hold` 并拒绝执行，只读观察类工具保持放行，AI 在人工接管期间仍可查看页面但不会抢操作；见 （PR #142）。
+- **`browser open` 单次导航与如实报错**：每次调用只发起一次导航（去掉隐式重试导致的重复打开），导航失败如实返回错误，不再误报成功；见 （PR #142）。
+- **网络错误页（`chrome-error`）真实诊断**：识别浏览器底层网络错误页并给出可执行的网络诊断信息、保留真实错误现场，不再把错误页当成正常业务页面返回；见 （PR #142）。
+- **`browser_click` 真实效果判定（防“鬼打墙”）**：不再只比按钮自身的 `checked/selected/expanded/disabled/value` 五个属性。点击同步窗口用纯局部 `MutationObserver` 捕获同步 DOM 变化，未命中时再经最多约 360ms 有界异步窗口观察元素节点增删、`top.location.href`、标题、可见对话框数与目标元素移除；仅背景纯文本/时钟噪音变化判为 `effect=unverifiable`（建议 AI 调 `browser_state` 核实），杜绝 `browser_chain(stop_on_unchanged=true)` 误杀有效链条、`browser_flow` 连续误判退回 System-2 重规划及 AI 反复重发点击；保留原元素属性判定格式与非可比元素像素兜底；见 （PR #142）。
+
 ## 0.4.2 — 2026-12-27
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本集中落地多进程手动接管可靠性与人工模式持久化（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。

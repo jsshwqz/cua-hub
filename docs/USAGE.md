@@ -1,8 +1,8 @@
-# cua-hub 完整使用手册 (v0.4.2)
+# cua-hub 完整使用手册 (v0.4.3)
 
 本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
-> **发布状态声明（2026-12-27）**：`v0.4.2` 通过 GitHub Releases 分发，运行 `cua-hub update` 或下载 GitHub Releases 压缩包即可升级。升级到 `v0.4.2+` 后启用跨进程手动接管租约与悬浮条/热键加固、`motion_manual` 持久化优先于启动环境变量，以及默认关闭的可选审批默认值；npm 与 Official MCP Registry 当前仍提供 `v0.4.1`，待手动同步后更新。
+> **发布状态声明（2026-12-28）**：`v0.4.3` 通过 GitHub Releases 分发，运行 `cua-hub update` 或下载 GitHub Releases 压缩包即可升级。升级到 `v0.4.3+` 后启用浏览器批量提取真值汇总、`manual_hold` 人工接管态下浏览器副作用工具拦截、`browser open` 单次导航与真实错误回报、网络错误页诊断与现场保留，以及 `browser_click` 基于真实 DOM/URL 变化的 `effect` 判定（避免 `stop_on_unchanged` 误杀链条与重复点击）。npm 与 Official MCP Registry 当前仍提供 `v0.4.1`，待手动同步后更新。
 
 ---
 
@@ -24,9 +24,9 @@
 
 前往 [Releases 页面](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应平台压缩包并加入系统 `PATH`：
 
-- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.4.2.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
-- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.4.2.tar.gz` → `tar -xzf cua-hub-linux-x64-0.4.2.tar.gz && sudo mv cua-hub /usr/local/bin/`
-- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.4.2.tar.gz` 或 `cua-hub-macos-x64-0.4.2.tar.gz`
+- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.4.3.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
+- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.4.3.tar.gz` → `tar -xzf cua-hub-linux-x64-0.4.3.tar.gz && sudo mv cua-hub /usr/local/bin/`
+- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.4.3.tar.gz` 或 `cua-hub-macos-x64-0.4.3.tar.gz`
 
 ### 一键本地自更新与标准 Skill 同步 (`update`)
 
