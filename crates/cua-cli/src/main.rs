@@ -532,7 +532,14 @@ enum DesktopCtlCmd {
     /// Launch a desktop application (guarded by FORBIDDEN_APPS).
     Launch { app: String },
     /// Focus a window by id or selector (guarded by HostGuard).
-    Focus { window: String },
+    Focus {
+        /// Window id (numeric string), exact/substring title, or app name.
+        #[arg(conflicts_with = "id")]
+        window: Option<String>,
+        /// Focus by numeric window id (matches `desktop-ctl windows` `id` field).
+        #[arg(long = "id", alias = "hwnd", value_name = "WINDOW_ID")]
+        id: Option<String>,
+    },
     /// Capture screen info.
     ScreenInfo,
     /// Click screen coordinates.
@@ -644,15 +651,43 @@ enum McpClientArg {
     Codex,
 }
 
+fn resolve_focus_selector(window: Option<String>, id: Option<String>) -> Result<String> {
+    let pick = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| window.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    match pick {
+        Some(s) => Ok(s.to_string()),
+        None => anyhow::bail!(
+            "focus needs a window id or selector. Examples:\n  cua-hub desktop-ctl focus 123456\n  cua-hub desktop-ctl focus --id 123456   (or --hwnd 123456)\n  cua-hub desktop-ctl focus Notepad\nRun `cua-hub desktop-ctl windows` to list numeric window ids."
+        ),
+    }
+}
+
+fn default_log_filter() -> String {
+    // Internal Win32/FFI probes for non-critical metadata (e.g. enumerating
+    // protected system processes' module paths/version info) fail with
+    // access-denied / resource-not-found by design and are handled by fallback
+    // code; do not flood the CLI's stderr with ERROR lines on every invocation.
+    "cua_hub=info,windows=off,windows_core=off,xcap=off,warn".to_string()
+}
+
+fn log_show_target() -> bool {
+    std::env::var("CUA_HUB_LOG_TARGET")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+}
+
 fn main() -> Result<()> {
     // One physical-pixel coordinate space for capture, accessibility and input.
     cua_io::make_dpi_aware();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cua_hub=info,warn".into()),
+                .unwrap_or_else(|_| default_log_filter().into()),
         )
-        .with_target(false)
+        .with_target(log_show_target())
         .with_writer(std::io::stderr)
         .init();
 
@@ -1366,8 +1401,9 @@ fn run_desktop_ctl(action: DesktopCtlCmd) -> Result<()> {
         DesktopCtlCmd::Launch { app } => {
             invoke_mcp_cli("launch_app", serde_json::json!({ "app": app }))
         }
-        DesktopCtlCmd::Focus { window } => {
-            invoke_mcp_cli("focus_window", serde_json::json!({ "window": window }))
+        DesktopCtlCmd::Focus { window, id } => {
+            let selector = resolve_focus_selector(window, id)?;
+            invoke_mcp_cli("focus_window", serde_json::json!({ "window": selector }))
         }
         DesktopCtlCmd::ScreenInfo => invoke_mcp_cli("screen_info", serde_json::json!({})),
         DesktopCtlCmd::Click { x, y } => {
@@ -1996,5 +2032,60 @@ mod cli_tests {
         assert!((percentile_ms(&samples, 95.0) - 95.0).abs() < 1.5);
         assert!((percentile_ms(&samples, 100.0) - 100.0).abs() < 0.01);
         assert_eq!(percentile_ms(&[], 50.0), 0.0);
+    }
+
+    #[test]
+    fn desktop_ctl_focus_supports_positional_id_flag_and_rejects_conflicts() {
+        use clap::Parser;
+
+        // Positional numeric id or title selector still works.
+        let cli = Cli::try_parse_from(["cua-hub", "desktop-ctl", "focus", "123456"])
+            .expect("positional window id must parse");
+        match cli.command {
+            Command::DesktopCtl {
+                action: DesktopCtlCmd::Focus { window, id },
+            } => {
+                assert_eq!(window.as_deref(), Some("123456"));
+                assert!(id.is_none());
+                assert_eq!(resolve_focus_selector(window, id).unwrap(), "123456");
+            }
+            _ => panic!("expected DesktopCtl::Focus"),
+        }
+
+        // `--id` and `--hwnd` flag forms parse cleanly and resolve.
+        for flag in ["--id", "--hwnd"] {
+            let cli = Cli::try_parse_from(["cua-hub", "desktop-ctl", "focus", flag, "5506974"])
+                .expect("flag form must parse");
+            match cli.command {
+                Command::DesktopCtl {
+                    action: DesktopCtlCmd::Focus { window, id },
+                } => {
+                    assert!(window.is_none());
+                    assert_eq!(resolve_focus_selector(window, id).unwrap(), "5506974");
+                }
+                _ => panic!("expected DesktopCtl::Focus"),
+            }
+        }
+
+        // Passing neither parses at clap layer (thanks to conflicts_with only) but
+        // resolve_focus_selector rejects with a helpful message; both-set fails in clap.
+        let bare = Cli::try_parse_from(["cua-hub", "desktop-ctl", "focus"]).unwrap();
+        match bare.command {
+            Command::DesktopCtl {
+                action:
+                    DesktopCtlCmd::Focus {
+                        window: w_none,
+                        id: i_none,
+                    },
+            } => assert!(resolve_focus_selector(w_none, i_none).is_err()),
+            _ => panic!("expected DesktopCtl::Focus"),
+        }
+        assert!(
+            Cli::try_parse_from(["cua-hub", "desktop-ctl", "focus", "123", "--id", "456"]).is_err()
+        );
+        assert!(resolve_focus_selector(None, Some("  ".into())).is_err());
+        assert!(default_log_filter()
+            .parse::<tracing_subscriber::EnvFilter>()
+            .is_ok());
     }
 }

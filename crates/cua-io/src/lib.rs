@@ -26,4 +26,7 @@ pub use capture::{
 };
 pub use clipboard::{get_text as clipboard_get, set_text as clipboard_set};
 pub use exec::{run_command, CommandOutput};
-pub use input::{apply, cursor_position, key_state, mouse_button};
+pub use input::{
+    apply, ascii_input_was_ime_corrupted, cursor_position, key_state, mouse_button,
+    text_needs_ime_bypass,
+};
