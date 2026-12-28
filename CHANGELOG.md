@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- 修复 MCP `list_runs` 将运行记录直接作为内容块返回、导致客户端校验失败的问题。现在通过一个 `text` 内容块返回 `{"runs":[...]}`，无记录时返回 `{"runs":[]}`。
+
 ## 0.4.2 — 2026-12-27
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本集中落地多进程手动接管可靠性与人工模式持久化（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
