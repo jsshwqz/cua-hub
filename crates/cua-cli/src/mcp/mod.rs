@@ -1428,10 +1428,13 @@ mod tests {
         )
         .await;
         assert_eq!(missing["isError"], true);
-        assert!(missing["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("CUA_NONEXISTENT_SECRET_VAR_XYZ"));
+        assert!(
+            missing["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("CUA_NONEXISTENT_SECRET_VAR_XYZ"),
+            "actual missing payload: {missing}"
+        );
 
         std::env::set_var("CUA_TEST_SECRET_TOKEN_M1", "super-secret-xyz");
         let (val, label) = resolve_browser_type_payload(&json!({
