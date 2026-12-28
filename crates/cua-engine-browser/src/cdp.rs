@@ -753,7 +753,20 @@ pub async fn launch(opts: LaunchOptions) -> Result<BrowserSession> {
     if let Some(start) = opts.start_url.as_deref() {
         validate_browser_url(start, opts.allow_unsafe_schemes)?;
     }
-    match opts
+    // Keep the initial navigation in one place (`session.navigate` below) instead of
+    // also passing `start_url` on the Chrome command line. Command-line loading raced
+    // with a second `Page.navigate` from callers, doubling load time on slow pages and
+    // dropping `CdpAttach`/`SteelApi` `start_url` support. `about:blank` boots instantly.
+    let initial_url = opts
+        .start_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut boot_opts = opts.clone();
+    boot_opts.start_url = None;
+
+    let session_result = match opts
         .transport
         .clone()
         .unwrap_or(BrowserTransport::Ephemeral)
@@ -779,9 +792,18 @@ pub async fn launch(opts: LaunchOptions) -> Result<BrowserSession> {
             let binary = find_browser().ok_or_else(|| {
                 anyhow!("no Chrome/Edge found; set CUA_HUB_BROWSER to the executable path")
             })?;
-            launch_with(&binary, opts, 80).await
+            launch_with(&binary, boot_opts, 80).await
+        }
+    };
+
+    let mut session = session_result?;
+    if let Some(url) = initial_url.as_deref() {
+        if let Err(e) = session.navigate(url).await {
+            let _ = session.close().await;
+            return Err(e).with_context(|| format!("open initial url `{url}`"));
         }
     }
+    Ok(session)
 }
 
 /// Check whether a persistent Chromium `--user-data-dir` already holds an active `SingletonLock`.
@@ -814,10 +836,7 @@ async fn launch_with(
     opts: LaunchOptions,
     wait_attempts: u32,
 ) -> Result<BrowserSession> {
-    let start_url = opts
-        .start_url
-        .clone()
-        .unwrap_or_else(|| "about:blank".into());
+    let start_url = "about:blank".to_string();
     validate_browser_url(&start_url, opts.allow_unsafe_schemes)?;
 
     let (profile_dir, delete_profile_on_drop, mut pending) = match &opts.transport {
@@ -1355,6 +1374,13 @@ impl BrowserSession {
         self.events.advance_navigation();
         self.child_sessions.clear();
         self.send("Page.navigate", json!({ "url": url })).await?;
+        self.wait_for_navigation_complete(url).await
+    }
+
+    /// Poll until the current tab finishes loading `target_url`, failing with a
+    /// diagnosable network/proxy error (instead of an "unsafe scheme" error or an
+    /// `about:blank` wipe) when Chrome lands on its internal `chrome-error://` page.
+    async fn wait_for_navigation_complete(&mut self, target_url: &str) -> Result<()> {
         let started = std::time::Instant::now();
         let mut polls = 0u32;
         while started.elapsed() < Duration::from_secs(20) {
@@ -1363,9 +1389,28 @@ impl BrowserSession {
                 .await
                 .unwrap_or_else(|_| json!("loading"));
             if ready == "complete" {
+                let landed_url = self
+                    .page_location()
+                    .await
+                    .map(|(u, _)| u)
+                    .unwrap_or_default();
+                if is_chrome_error_url(&landed_url) {
+                    return Err(self.chrome_error_page_error(target_url).await);
+                }
+                // Ignore the initial `about:blank` `complete` state before a cross-document
+                // navigation to a real URL has committed its document.
+                if target_url.trim() != "about:blank"
+                    && (landed_url.trim().is_empty() || landed_url.trim() == "about:blank")
+                {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    continue;
+                }
                 self.wait_dom_settled(120).await;
                 if let Ok((landed_url, _)) = self.page_location().await {
                     if !landed_url.is_empty() {
+                        if is_chrome_error_url(&landed_url) {
+                            return Err(self.chrome_error_page_error(target_url).await);
+                        }
                         if let Err(e) = validate_browser_url(&landed_url, self.allow_unsafe_schemes)
                         {
                             let _ = self
@@ -1387,7 +1432,30 @@ impl BrowserSession {
             polls += 1;
             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
-        bail!("page did not finish loading: {url}")
+        if let Ok((landed_url, _)) = self.page_location().await {
+            if is_chrome_error_url(&landed_url) {
+                return Err(self.chrome_error_page_error(target_url).await);
+            }
+        }
+        bail!("page did not finish loading within 20s: `{target_url}`")
+    }
+
+    async fn chrome_error_page_error(&mut self, target_url: &str) -> anyhow::Error {
+        let code: String = self
+            .eval("(() => { const el = document.querySelector('#error-code, .error-code'); return el ? String(el.textContent || '').trim() : ''; })()")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let code = cua_core::security::sanitize_untrusted_line(code.trim());
+        let detail = if code.is_empty() {
+            String::new()
+        } else {
+            format!(" ({code})")
+        };
+        anyhow!(
+            "page load failed for `{target_url}`: Chrome network error page (chrome-error://chromewebdata/){detail} — check network connectivity, proxy settings (HTTP_PROXY/HTTPS_PROXY), or target reachability (error page left open for inspection)"
+        )
     }
 
     /// Wait briefly until DOM mutations settle (50ms quiet window + `requestAnimationFrame`),
@@ -1976,7 +2044,9 @@ impl BrowserSession {
     }
 
     /// Navigate and extract structured JSON across up to 8 URLs inside temporary
-    /// background tabs, preserving the caller's active tab cleanly.
+    /// tabs, waiting for each page to actually finish loading (and surfacing
+    /// `chrome-error` load failures per URL), then closing only those temporary
+    /// tabs and restoring the caller's original active tab.
     pub async fn batch_extract_urls(
         &mut self,
         urls: &[String],
@@ -1991,23 +2061,80 @@ impl BrowserSession {
         for url in urls {
             validate_browser_url(url, self.allow_unsafe_schemes)?;
         }
-        let original_sid = self.session_id.clone();
+        // Validate `req.mode` / `selectors` before opening any temporary tabs.
+        let _ = build_extract_js(req)?;
+
+        let original_target_id = self.target_id.clone();
         let mut out = Vec::with_capacity(urls.len());
         for url in urls {
-            match self.new_tab(url).await {
-                Ok(_) => {
-                    let row = match self.extract_structured(req).await {
-                        Ok(data) => json!({ "url": url, "ok": true, "data": data }),
-                        Err(e) => json!({ "url": url, "ok": false, "error": e.to_string() }),
-                    };
-                    out.push(row);
-                    let _ = self.close_tab(None).await;
+            let opened = self.open_temp_blank_tab().await;
+            let (temp_target_id, temp_ws_url) = match opened {
+                Ok(v) => v,
+                Err(e) => {
+                    out.push(json!({ "url": url, "ok": false, "error": format!("{e:#}") }));
+                    continue;
                 }
-                Err(e) => out.push(json!({ "url": url, "ok": false, "error": e.to_string() })),
+            };
+
+            let nav_result = async {
+                self.ws = connect_async(&temp_ws_url)
+                    .await
+                    .context("connect to temporary batch tab")?
+                    .0;
+                self.target_id = temp_target_id.clone();
+                self.session_id = None;
+                self.child_sessions.clear();
+                let _ = self.enable_telemetry().await;
+                self.navigate(url).await?;
+                self.extract_structured(req).await
+            }
+            .await;
+
+            match nav_result {
+                Ok(data) => out.push(json!({ "url": url, "ok": true, "data": data })),
+                Err(e) => out.push(json!({ "url": url, "ok": false, "error": format!("{e:#}") })),
+            }
+
+            // Close this temporary target by id (never `switch_tab(0)`, which may
+            // land on an unrelated tab).
+            let _ = reqwest::get(format!(
+                "http://127.0.0.1:{}/json/close/{temp_target_id}",
+                self.port
+            ))
+            .await;
+        }
+
+        if !original_target_id.is_empty() {
+            if let Err(e) = self.switch_to_target_id(&original_target_id).await {
+                tracing::warn!(
+                    target_id = %original_target_id,
+                    error = %e,
+                    "failed to restore original tab after batch extract"
+                );
             }
         }
-        self.session_id = original_sid;
         Ok(out)
+    }
+
+    async fn open_temp_blank_tab(&self) -> Result<(String, String)> {
+        let mut endpoint =
+            reqwest::Url::parse(&format!("http://127.0.0.1:{}/json/new", self.port))?;
+        endpoint.query_pairs_mut().append_pair("url", "about:blank");
+        let value: Value = reqwest::Client::new()
+            .put(endpoint)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let id = value["id"].as_str().unwrap_or_default().to_string();
+        let ws_url = value["webSocketDebuggerUrl"]
+            .as_str()
+            .ok_or_else(|| anyhow!("temporary tab response has no websocket URL"))?
+            .to_string();
+        if id.is_empty() {
+            bail!("temporary tab response has no target id");
+        }
+        Ok((id, ws_url))
     }
 
     pub async fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
@@ -2081,21 +2208,30 @@ impl BrowserSession {
         let tab = tabs
             .get(index)
             .ok_or_else(|| anyhow!("tab index {index} out of range ({} tabs)", tabs.len()))?;
+        let target_id = tab.id.clone();
+        self.switch_to_target_id(&target_id).await
+    }
+
+    async fn switch_to_target_id(&mut self, target_id: &str) -> Result<()> {
         let url = format!("http://127.0.0.1:{}/json/list", self.port);
         let list: Value = reqwest::get(&url).await?.json().await?;
         let ws_url = list
             .as_array()
             .into_iter()
             .flatten()
-            .find(|p| p["id"].as_str() == Some(tab.id.as_str()))
+            .find(|p| p["id"].as_str() == Some(target_id))
             .and_then(|p| p["webSocketDebuggerUrl"].as_str())
-            .ok_or_else(|| anyhow!("tab has no websocket URL"))?
+            .ok_or_else(|| {
+                anyhow!("tab target `{target_id}` has no websocket URL (tab may be closed)")
+            })?
             .to_string();
         self.ws = connect_async(&ws_url)
             .await
-            .with_context(|| format!("switch to tab {index}"))?
+            .with_context(|| format!("switch to tab target {target_id}"))?
             .0;
-        self.target_id = tab.id.clone();
+        self.target_id = target_id.to_string();
+        self.session_id = None;
+        self.child_sessions.clear();
         tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(())
     }
@@ -3260,6 +3396,14 @@ pub struct ExtractRequest {
     pub limit: usize,
 }
 
+/// Whether `url` is Chrome's built-in network error page (`chrome-error://...`).
+/// Only that internal scheme is matched — never lookalike `https://chrome-error...` hosts.
+pub fn is_chrome_error_url(url: &str) -> bool {
+    url.trim()
+        .to_ascii_lowercase()
+        .starts_with("chrome-error://")
+}
+
 /// Build the single-evaluation extraction JavaScript for `tables`, `fields`, `links`, or `text`.
 pub fn build_extract_js(req: &ExtractRequest) -> Result<String> {
     let limit = req.limit.clamp(1, 200);
@@ -3363,6 +3507,32 @@ fn maybe_cache_selector_in_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrome_error_url_matches_only_internal_error_scheme() {
+        assert!(is_chrome_error_url("chrome-error://chromewebdata/"));
+        assert!(is_chrome_error_url("  CHROME-ERROR://chromewebdata/  "));
+        assert!(!is_chrome_error_url("https://chrome-error.example.com/"));
+        assert!(!is_chrome_error_url(
+            "https://example.com/?u=chrome-error://"
+        ));
+        assert!(!is_chrome_error_url("chrome://settings"));
+        assert!(!is_chrome_error_url("about:blank"));
+    }
+
+    #[test]
+    fn extract_js_accepts_only_concrete_modes_not_batch_selector() {
+        let base = |mode: &str| ExtractRequest {
+            mode: mode.to_string(),
+            selectors: None,
+            limit: 5,
+        };
+        for mode in ["tables", "links", "text"] {
+            assert!(build_extract_js(&base(mode)).is_ok(), "mode {mode}");
+        }
+        let batch_err = build_extract_js(&base("batch")).unwrap_err().to_string();
+        assert!(batch_err.contains("unsupported extract mode `batch`"));
+    }
 
     /// A 1440x900 viewport in a window with a 8px side border and a 78px browser
     /// bar, on a 1920x1080 screen, at 125% OS scaling.

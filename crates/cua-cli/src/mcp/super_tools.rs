@@ -104,7 +104,7 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "extract",
-            "description": "Read structured data with zero screenshots: browser `mode` `tables`/`fields`/`links`/`text`/`batch` (pass `urls` for batch, up to 8 URLs), or `source` `desktop` (window accessibility text) / `clipboard`.",
+            "description": "Read structured data with zero screenshots: browser `mode` `tables`/`fields`/`links`/`text`/`batch` (pass `urls` for batch up to 8 URLs, per-page format via `extract_mode` default `text`, auto temp session if none open), or `source` `desktop`/`clipboard`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -112,6 +112,7 @@ pub fn super_tool_defs() -> Vec<Value> {
                     "session_id": { "type": "string", "default": "default" },
                     "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
                     "mode": { "type": "string", "enum": ["tables", "fields", "links", "text", "batch"], "default": "tables" },
+                    "extract_mode": { "type": "string", "enum": ["tables", "fields", "links", "text"] },
                     "urls": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
                     "selectors": { "type": "object", "additionalProperties": { "type": "string" } },
                     "limit": { "type": "integer", "default": 20 }
@@ -871,6 +872,29 @@ mod tests {
         assert!(
             !desc.contains("`controls`"),
             "extract desc must not advertise non-existent controls mode: {desc}"
+        );
+        assert!(extract["inputSchema"]["properties"]["extract_mode"].is_object());
+    }
+
+    #[tokio::test]
+    async fn extract_batch_routes_and_validates_without_dispatching_batch_to_js() {
+        // Empty `urls` fails cleanly on URL validation (not on `mode: "batch"` mode rejection).
+        let empty = handle_extract(&json!({"mode": "batch", "urls": []})).await;
+        assert_eq!(empty["isError"].as_bool(), Some(true));
+        let msg = empty["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!msg.contains("unsupported extract mode `batch`"), "{msg}");
+        assert!(msg.contains("non-empty `urls`"), "{msg}");
+
+        // A bad per-page `extract_mode` is reported against `extract_mode`, not `batch`.
+        let bad_inner = handle_extract(
+            &json!({"mode": "batch", "extract_mode": "bogus_mode", "urls": ["https://a.example"]}),
+        )
+        .await;
+        assert_eq!(bad_inner["isError"].as_bool(), Some(true));
+        let bad_msg = bad_inner["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            bad_msg.contains("unsupported extract mode `bogus_mode`"),
+            "{bad_msg}"
         );
     }
 

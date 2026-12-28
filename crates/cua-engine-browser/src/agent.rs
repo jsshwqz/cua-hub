@@ -517,6 +517,8 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
         .build()
         .unwrap_or_default();
 
+    // `cdp::launch` already navigates and verifies `start_url` once (and tears down
+    // the session on failure); do not navigate a second time here.
     let mut session = cdp::launch(LaunchOptions {
         headed: opts.headed,
         start_url: opts.start_url.clone(),
@@ -539,10 +541,6 @@ pub async fn run_task(opts: BrowserRunOptions) -> Result<BrowserReport> {
             "pointer hint is on but no desktop input backend was supplied; nothing will be indicated"
         ),
         (false, _) => {}
-    }
-
-    if let Some(url) = &opts.start_url {
-        session.navigate(url).await?;
     }
 
     let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
