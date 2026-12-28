@@ -122,7 +122,7 @@ impl OrchestrateReport {
 pub async fn run(opts: OrchestrateOptions) -> Result<OrchestrateReport> {
     // UPG-10: Zero-LLM instant macro fast path before calling the planner LLM.
     if cua_router::try_instant_macro(&opts.task).is_some() {
-        let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
+        let run_dir = runner::prepare_run_dir(opts.run_dir.as_deref(), default_run_dir)?;
         let report = runner::run_task(RunOptions {
             task: opts.task.clone(),
             dry_run: opts.dry_run,
@@ -171,8 +171,7 @@ pub async fn run(opts: OrchestrateOptions) -> Result<OrchestrateReport> {
         .unwrap_or_default();
 
     let mut plan = plan(&http, &config, &opts.task, opts.max_plan_steps).await?;
-    let run_dir = opts.run_dir.clone().unwrap_or_else(default_run_dir);
-    std::fs::create_dir_all(&run_dir)?;
+    let run_dir = runner::prepare_run_dir(opts.run_dir.as_deref(), default_run_dir)?;
     std::fs::write(run_dir.join("plan.json"), serde_json::to_vec_pretty(&plan)?)?;
 
     eprintln!("plan ({} steps):", plan.len());
