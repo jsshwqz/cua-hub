@@ -869,10 +869,17 @@ impl AdaptiveEngine {
         let defs = protocol::tool_defs();
         let items = defs.as_array().cloned().unwrap_or_default();
         let last_name = self.data.recent.back().cloned();
+        let limit_n = limit.clamp(1, 8);
+        let mut ranked = self.rank_for_context(None, limit_n + 4);
+        // Soft anti-echo: swap #1 and #2 when #1 repeats the immediate last call, so
+        // slot 0 prefers a fresh next step without dropping the top habit candidate.
+        if ranked.len() >= 2 && last_name.as_deref() == Some(ranked[0].0.as_str()) {
+            ranked.swap(0, 1);
+        }
         let mut out = Vec::new();
-        for (name, _score, why) in self.rank_for_context(None, 30) {
-            if name.as_str() == last_name.as_deref().unwrap_or("") && out.len() < 2 {
-                continue; // prefer next-step diversity over echoing the immediate last call
+        for (name, _score, why) in ranked {
+            if out.len() >= limit_n {
+                break;
             }
             let Some(def) = items
                 .iter()
@@ -886,7 +893,7 @@ impl AdaptiveEngine {
                 "req": required_params(def),
                 "call": "direct or skill.invoke",
             }));
-            if out.len() >= limit.clamp(1, 8) {
+            if out.len() >= limit_n {
                 break;
             }
         }
