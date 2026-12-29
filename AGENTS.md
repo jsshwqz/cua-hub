@@ -64,7 +64,7 @@ change can click, type, or leak on a user's machine.
 ## Gemini API 技能（无感使用，2026-12-29 王清芝定）
 
 凡任务涉及调用 Gemini API、接哈吉米、函数调用、结构化输出、嵌入/RAG、
-图像/转写/TTS、Decisions API 或托管 Agent，开工前先读自有技能
-`https://github.com/jsshwqz/gemini-api-skill` 的
-`skills/gemini-api-own/SKILL.md` 并照着做，不等用户指定。
-技能更新走该仓库的分支+PR 规则，不直推其 main。
+图像/转写/TTS、Decisions API 或托管 Agent，开工前先读本仓库内
+`.agents/skills/gemini-api-own/SKILL.md` 并照着做，不等用户指定、
+不需联网拉取。原件在 `https://github.com/jsshwqz/gemini-api-skill`，
+技能更新走原件仓库的分支+PR 规则，合并后同步本仓副本，不直推原件 main。
