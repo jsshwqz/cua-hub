@@ -191,7 +191,7 @@ pub struct ControlPreferences {
     /// Start time (epoch ms) of the owner process, so a recycled PID is not mistaken for the owner.
     #[serde(default)]
     pub lease_owner_started_ms: u64,
-    /// Last heartbeat (epoch ms) written by the owner while it holds the lease.
+    /// Last heartbeat (`takeover::now_ms` domain, not epoch ms on Windows) written by the owner.
     #[serde(default)]
     pub lease_heartbeat_ms: u64,
 }

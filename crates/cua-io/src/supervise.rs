@@ -550,7 +550,7 @@ fn persist_global_lease_locked_mode(force: bool, operator_hold_override: Option<
     }
 }
 
-/// Refreshes `lease_heartbeat_ms` roughly once a second while this process owns the shared
+/// Refreshes `lease_heartbeat_ms` roughly every 5 seconds while this process owns the shared
 /// human lease, so `lease_health` can prove the lock owner is still alive. No-op for
 /// processes that do not own the lease, so a stdio child never extends somebody else's lock.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1676,7 +1676,17 @@ mod tests {
         let a = crate::control::process_started_ms();
         let b = crate::control::process_started_ms();
         assert_eq!(a, b, "creation time must be resolved once");
-        assert!(a <= crate::takeover::now_ms() + 5_000);
+        // process_started_ms is epoch ms (matches FILETIME / lease_owner_started_ms),
+        // NOT takeover::now_ms() which is GetTickCount64 on Windows.
+        let epoch_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        assert!(a > 1_600_000_000_000, "expected epoch ms, got {a}");
+        assert!(
+            a <= epoch_now + 5_000,
+            "creation time {a} after epoch now {epoch_now}"
+        );
     }
 
     #[test]
