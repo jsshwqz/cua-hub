@@ -2735,11 +2735,15 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         .to_ascii_lowercase();
     if !matches!(
         action.as_str(),
-        "status" | "acquire" | "release" | "toggle" | "configure"
+        "status" | "acquire" | "release" | "toggle" | "configure" | "self_test"
     ) {
         return tool_err(format!(
-            "unknown pointer_control action `{action}` (expected status, acquire, release, toggle, or configure)"
+            "unknown pointer_control action `{action}` (expected status, acquire, release, toggle, configure, or self_test)"
         ));
+    }
+
+    if action.as_str() == "self_test" {
+        return tool_ok(cua_io::supervise::run_self_test());
     }
 
     let mut parsed_policy = None;
@@ -2834,6 +2838,23 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         cua_io::supervise::set_bar_visible(show);
     }
 
+    // An operator hotkey lock belongs to the human: AI cannot release it over MCP.
+    // Physical hotkey, tray menu and bar `[交还AI]` call supervise internals directly and
+    // are never subject to this MCP-only guard.
+    if matches!(action.as_str(), "acquire" | "toggle") && cua_io::supervise::is_operator_hold() {
+        let hooks_ok = cua_io::supervise::global_state().hooks_healthy();
+        let report = cua_io::takeover::control_switch_hotkey_report(hooks_ok);
+        let rec = report["recommended_control_switch"]
+            .as_str()
+            .unwrap_or("Ctrl+Alt+M");
+        let channel = report["recommended_channel"]
+            .as_str()
+            .unwrap_or("register_hotkey");
+        return tool_err(format!(
+            "control_held_by_human: human manually locked mouse/keyboard via physical hotkey (operator_hold=true). AI is forbidden from releasing an operator lock via acquire/toggle — do NOT retry and do NOT loop. Ask the human to hand control back by pressing {rec} (channel: {channel}) or clicking [交还AI]/tray button."
+        ));
+    }
+
     match action.as_str() {
         "acquire" => {
             let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
@@ -2849,11 +2870,18 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
     }
 
     let prefs = cua_io::control::current_prefs();
+    let hooks_healthy = cua_io::supervise::global_state().hooks_healthy();
+    let hotkey_health = cua_io::takeover::control_switch_hotkey_report(hooks_healthy);
+    let recommended_control_switch = hotkey_health["recommended_control_switch"]
+        .as_str()
+        .unwrap_or("Ctrl+Alt+M")
+        .to_string();
     tool_ok(json!({
         "ok": true,
         "action": action,
         "owner": cua_io::supervise::current_owner().as_str(),
         "manual_hold": cua_io::supervise::is_manual_hold(),
+        "operator_hold": cua_io::supervise::is_operator_hold(),
         "policy": prefs.policy.as_str(),
         "motion": prefs.motion.as_str(),
         "visual_cursor": prefs.visual_cursor,
@@ -2861,9 +2889,17 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         "auto_resume_ms": prefs.auto_resume_ms,
         "auto_release_after_action": prefs.auto_release_after_action,
         "supervision_active": cua_io::supervise::is_hub_active(),
+        "automatic_yield_active": cua_io::supervise::supervision_enabled(),
+        "hooks_healthy": hooks_healthy,
         "bar_visible": cua_io::supervise::is_bar_visible(),
+        "recommended_control_switch": recommended_control_switch,
+        "recommended_control_switch_channel": hotkey_health["recommended_channel"],
+        "hotkey_health": hotkey_health,
+        "warnings": hotkey_health["warnings"],
         "hotkeys": {
             "control_switch": "Ctrl+Alt+M",
+            "control_switch_fallback": "Ctrl+Alt+P",
+            "control_switch_fallbacks": ["Ctrl+Alt+P", "Ctrl+Alt+K", "Ctrl+Alt+F9"],
             "teach_toggle": "Ctrl+Alt+T",
             "visual_switch": "Ctrl+Alt+V",
             "pause_resume": "Ctrl+Alt+H",

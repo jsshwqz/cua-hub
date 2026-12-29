@@ -1105,20 +1105,20 @@ pub(super) fn tool_defs() -> Value {
         },
         {
             "name": "pointer_control",
-            "description": "Inspect or switch Human/AI mouse & keyboard control ownership (`status`, `acquire`, `release`, `toggle`, `configure`) and configure visible smooth AI cursor / teach mode so human and agent never fight over the mouse.",
+            "description": "Inspect or switch Human/AI mouse & keyboard control ownership (`status`, `acquire`, `release`, `toggle`, `configure`, `self_test`) and configure visible smooth AI cursor / teach mode so human and agent never fight over the mouse.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "acquire", "release", "toggle", "configure"],
+                        "enum": ["status", "acquire", "release", "toggle", "configure", "self_test"],
                         "default": "status",
-                        "description": "`status`: read owner and preferences; `release`: hand control to human and lock AI out; `acquire`: hand control back to AI; `toggle`: flip owner; `configure`: update policy/motion settings"
+                        "description": "`status`: read owner, preferences, `operator_hold`, real hotkey registration conflicts (`hotkey_health`, `recommended_control_switch`, `recommended_control_switch_channel`) and hook health; `release`: hand control to human; `acquire`: hand control back to AI (refused while human holds `operator_hold` lock — never retry or loop); `toggle`: flip owner (same `operator_hold` guard); `configure`: update policy/motion settings; `self_test`: run a real SendInput takeover self-test via a one-time cookie only from clean AI state and restore AI ownership. Hotkeys: Ctrl+Alt+M with auto fallbacks Ctrl+Alt+P / Ctrl+Alt+K / Ctrl+Alt+F9, plus optional CUA_HUB_CONTROL_HOTKEY=Ctrl+Alt+<A-Z or F1-F12>"
                     },
                     "policy": {
                         "type": "string",
                         "enum": ["manual", "auto_yield", "unrestricted"],
-                        "description": "`manual`: human stays in control until switched back; `auto_yield`: auto-resume after idle; `unrestricted`: background mode without gate"
+                        "description": "`manual`: human stays in control until switched back; `auto_yield`: auto-resume after idle; `unrestricted`: background mode relaxing automatic input pauses, while human manual_hold (Ctrl+Alt+M / Ctrl+Alt+P) and stop remain enforced"
                     },
                     "motion": {
                         "type": "string",
