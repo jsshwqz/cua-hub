@@ -2872,6 +2872,24 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
     let prefs = cua_io::control::current_prefs();
     let hooks_healthy = cua_io::supervise::global_state().hooks_healthy();
     let hotkey_health = cua_io::takeover::control_switch_hotkey_report(hooks_healthy);
+    let lease_health = cua_io::supervise::lease_health_report();
+    let hook_liveness = cua_io::takeover::hook_liveness_report();
+    let mut warnings: Vec<String> = hotkey_health["warnings"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(hints) = lease_health["hints"].as_array() {
+        for hint in hints.iter().filter_map(|v| v.as_str()) {
+            warnings.push(hint.to_string());
+        }
+    }
+    if let Some(reason) = hook_liveness["degraded_reason"].as_str() {
+        warnings.push(format!("hook liveness: {reason}"));
+    }
     let recommended_control_switch = hotkey_health["recommended_control_switch"]
         .as_str()
         .unwrap_or("Ctrl+Alt+M")
@@ -2895,7 +2913,9 @@ pub(super) fn handle_pointer_control(args: &Value) -> Value {
         "recommended_control_switch": recommended_control_switch,
         "recommended_control_switch_channel": hotkey_health["recommended_channel"],
         "hotkey_health": hotkey_health,
-        "warnings": hotkey_health["warnings"],
+        "lease_health": lease_health,
+        "hook_liveness": hook_liveness,
+        "warnings": warnings,
         "hotkeys": {
             "control_switch": "Ctrl+Alt+M",
             "control_switch_fallback": "Ctrl+Alt+P",

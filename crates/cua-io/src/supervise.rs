@@ -514,6 +514,9 @@ fn persist_global_lease_locked_mode(force: bool, operator_hold_override: Option<
     };
     if force || operator_hold_override.is_some() || !already_synced {
         let last_human_ms = st.last_human_ms();
+        let me = std::process::id();
+        let started = control::process_started_ms();
+        let now = crate::takeover::now_ms();
         control::update_prefs(
             move |p| {
                 p.manual_hold = mh;
@@ -526,11 +529,187 @@ fn persist_global_lease_locked_mode(force: bool, operator_hold_override: Option<
                 if last_human_ms > p.last_human_ms {
                     p.last_human_ms = last_human_ms;
                 }
+                // Record which process owns the shared human lease, so every other process
+                // (HTTP daemon, bridge/stdin stdio children) can tell a live human lock from
+                // one whose owner died mid-task. Diagnostics only — never auto-clears.
+                if mh || paused || stopped {
+                    if p.lease_owner_pid != me || p.lease_owner_started_ms != started {
+                        p.lease_owner_pid = me;
+                        p.lease_owner_started_ms = started;
+                        p.lease_heartbeat_ms = now;
+                    }
+                } else {
+                    p.lease_owner_pid = 0;
+                    p.lease_owner_started_ms = 0;
+                    p.lease_heartbeat_ms = 0;
+                }
             },
             true,
         );
         remember_synced_lease(mh, paused, stopped, grace_until);
     }
+}
+
+/// Refreshes `lease_heartbeat_ms` roughly every 5 seconds while this process owns the shared
+/// human lease, so `lease_health` can prove the lock owner is still alive. No-op for
+/// processes that do not own the lease, so a stdio child never extends somebody else's lock.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn heartbeat_shared_lease() {
+    let _g = lock_lease_local();
+    let st = global_state();
+    if !(st.is_manual_hold() || st.is_paused() || st.is_stopped()) {
+        return;
+    }
+    let prefs = control::current_prefs();
+    if prefs.lease_owner_pid != std::process::id() {
+        return;
+    }
+    let now = crate::takeover::now_ms();
+    if now.saturating_sub(prefs.lease_heartbeat_ms) < 5000 {
+        return;
+    }
+    control::update_prefs(move |p| p.lease_heartbeat_ms = now, true);
+}
+
+/// `true` when the OS still has a live process with this PID.
+/// Does `pid` still denote the *same* process that wrote the lease?
+///
+/// A dead pid alone is not enough on Windows: the number is recycled aggressively, so an
+/// unrelated process can inherit it and make an orphaned human lock look healthy. We therefore
+/// also compare the live process creation time against `lease_owner_started_ms` when the writer
+/// recorded one (tolerance 2 s for clock/rounding skew).
+fn process_matches_owner(pid: u32, owner_started_ms: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        const FILETIME_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+        unsafe {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => {
+                    let mut code = 0u32;
+                    let mut alive =
+                        GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE;
+                    if alive && owner_started_ms != 0 {
+                        let mut created = windows::Win32::Foundation::FILETIME::default();
+                        let mut exited = windows::Win32::Foundation::FILETIME::default();
+                        let mut kernel = windows::Win32::Foundation::FILETIME::default();
+                        let mut user = windows::Win32::Foundation::FILETIME::default();
+                        if GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user)
+                            .is_ok()
+                        {
+                            let ft = ((created.dwHighDateTime as u64) << 32)
+                                | created.dwLowDateTime as u64;
+                            if ft > FILETIME_UNIX_EPOCH_100NS {
+                                let start_ms = (ft - FILETIME_UNIX_EPOCH_100NS) / 10_000;
+                                let drift = start_ms.abs_diff(owner_started_ms);
+                                if drift > 2_000 {
+                                    alive = false;
+                                }
+                            }
+                        }
+                    }
+                    let _ = CloseHandle(h);
+                    alive
+                }
+                // ERROR_INVALID_PARAMETER is exactly "no such process". Access denied instead
+                // still proves the process object exists, so we must not call it dead.
+                Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = owner_started_ms;
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = owner_started_ms;
+        // No cheap portable probe: never claim the owner is dead on other platforms.
+        true
+    }
+}
+
+/// Honest cross-process lease diagnostics for `pointer_control status`.
+///
+/// It never changes the lease: a human lock is only ever cleared by a physical hotkey, the
+/// control bar, or the tray. When the owning process died mid-task the operator instead gets
+/// `stale_owner = true` plus the exact way out, instead of an unexplainable frozen desktop.
+pub fn lease_health_report() -> serde_json::Value {
+    let prefs = control::current_prefs();
+    let active = prefs.manual_hold || prefs.control_paused || prefs.control_stopped;
+    let now = crate::takeover::now_ms();
+    let heartbeat_age = if prefs.lease_heartbeat_ms == 0 {
+        None
+    } else {
+        Some(now.saturating_sub(prefs.lease_heartbeat_ms))
+    };
+    let owner_alive = prefs.lease_owner_pid != 0
+        && process_matches_owner(prefs.lease_owner_pid, prefs.lease_owner_started_ms);
+    // Only a dead owner PID is reported: an alive-but-quiet process may simply be idle (no MCP
+    // call is touching the lease), and a false "your lock is orphaned" hint would be worse than
+    // useless. `heartbeat_age_ms` stays informational.
+    let stale_owner = active && prefs.lease_owner_pid != 0 && !owner_alive;
+    let io = control::prefs_io_diag();
+    let mut hints: Vec<String> = Vec::new();
+    let exit_hint = {
+        let hooks_ok = global_state().hooks_healthy();
+        let report = crate::takeover::control_switch_hotkey_report(hooks_ok);
+        report["recommended_control_switch"]
+            .as_str()
+            .unwrap_or("Ctrl+Alt+M")
+            .to_string()
+    };
+    let heartbeat_text = match heartbeat_age {
+        Some(ms) => format!("{ms} ms"),
+        None => "unknown".to_string(),
+    };
+    if stale_owner {
+        hints.push(format!(
+            "human lease owner pid {} no longer exists (last heartbeat {} ago) but the lock is still active; press {} or click [交还AI]/tray to clear it - cua-hub never auto-clears a human lock",
+            prefs.lease_owner_pid, heartbeat_text, exit_hint
+        ));
+    } else if active && prefs.lease_owner_pid == 0 {
+        hints.push(format!(
+            "a human lock/stop state is active but no owner process is recorded (written by an older cua-hub build); press {} or click [交还AI]/tray to clear it if you want AI back",
+            exit_hint
+        ));
+    }
+    if io.consecutive_write_failures >= 3 {
+        hints.push(format!(
+            "lease file writes are failing ({} consecutive); cross-process control state may not converge: {}",
+            io.consecutive_write_failures,
+            io.last_write_error.clone().unwrap_or_default()
+        ));
+    }
+    serde_json::json!({
+        "active": active,
+        "manual_hold": prefs.manual_hold,
+        "paused": prefs.control_paused,
+        "stopped": prefs.control_stopped,
+        "operator_hold": prefs.operator_hold,
+        "owner_pid": prefs.lease_owner_pid,
+        "owner_started_ms": prefs.lease_owner_started_ms,
+        "heartbeat_age_ms": heartbeat_age,
+        "owner_alive": owner_alive,
+        "stale_owner": stale_owner,
+        "hints": hints,
+        "prefs_file": {
+            "path": io.path.map(|p| p.to_string_lossy().to_string()),
+            "last_write_error": io.last_write_error,
+            "last_read_error": io.last_read_error,
+            "write_retries": io.write_retries,
+            "consecutive_write_failures": io.consecutive_write_failures,
+            "last_good_write_ms": io.last_good_write_ms,
+        },
+    })
 }
 
 fn persist_global_lease_locked() {
@@ -912,7 +1091,40 @@ fn run_self_test_windows() -> serde_json::Value {
     crate::takeover::nudge_modifier_release();
     let restored_owner = current_owner();
     let state_restored = !is_manual_hold() && restored_owner == ControlOwner::Agent;
-    let ok = manual_hold_observed && state_restored && send_error.is_none();
+
+    // Hardening checks (read-only wrt the live lease): can the shared lease file actually be
+    // written/read back atomically on this machine, and did our own low-level hook observe the
+    // self-test chord we just injected? Both answer failures the old self_test could not.
+    let lease_file_path = std::env::temp_dir().join(format!(
+        "cua-hub-selftest-prefs-{}-{}.json",
+        std::process::id(),
+        nanos
+    ));
+    let probe_prefs = control::ControlPreferences {
+        manual_hold: true,
+        lease_owner_pid: std::process::id(),
+        ..control::ControlPreferences::default()
+    };
+    let lease_write = control::write_prefs_to_path(&lease_file_path, &probe_prefs);
+    let lease_roundtrip = lease_write
+        .as_ref()
+        .ok()
+        .and_then(|_| control::read_prefs_from_path(&lease_file_path))
+        .is_some_and(|p| p.manual_hold && p.lease_owner_pid == std::process::id());
+    let _ = std::fs::remove_file(&lease_file_path);
+    let hook_liveness = crate::takeover::hook_liveness_report();
+    let hook_observed = hook_liveness["hook_events_total"]
+        .as_u64()
+        .is_some_and(|n| n > 0);
+
+    let lease_write_retries = lease_write.as_ref().ok().copied();
+    let lease_write_error = lease_write.as_ref().err().cloned();
+
+    let ok = manual_hold_observed
+        && state_restored
+        && send_error.is_none()
+        && lease_roundtrip
+        && hook_observed;
 
     json!({
         "ok": ok,
@@ -928,6 +1140,14 @@ fn run_self_test_windows() -> serde_json::Value {
         "elapsed_ms": start.elapsed().as_millis(),
         "send_error": send_error,
         "hooks_healthy": hooks_ok,
+        "hardening_checks": {
+            "lease_file_roundtrip": lease_roundtrip,
+            "lease_file_write_retries": lease_write_retries,
+            "lease_file_write_error": lease_write_error,
+            "our_hook_observed_events": hook_observed,
+        },
+        "hook_liveness": hook_liveness,
+        "lease_health": lease_health_report(),
         "hotkey_health": crate::takeover::control_switch_hotkey_report(hooks_ok),
     })
 }
@@ -1427,6 +1647,45 @@ mod tests {
             should_animate_flight(None, (400, 300), PointerMotion::Instant),
             None,
             "without prior virtual cursor position, fall back to ripple"
+        );
+    }
+
+    #[test]
+    fn process_identity_recognizes_self_and_rejects_absent_pids() {
+        let me = std::process::id();
+        let started = crate::control::process_started_ms();
+        assert!(started > 0, "creation time must be a real epoch timestamp");
+        assert!(
+            process_matches_owner(me, started),
+            "our own pid+start time must read as alive"
+        );
+        assert!(
+            process_matches_owner(me, 0),
+            "legacy leases without a start time fall back to a plain liveness probe"
+        );
+        assert!(!process_matches_owner(0, 0), "pid 0 is never a lease owner");
+        // 0x7FFF_FF00 is above the Windows pid ceiling and never used on Linux.
+        assert!(
+            !process_matches_owner(0x7FFF_FF00, started),
+            "an absent pid must not be reported as a live owner"
+        );
+    }
+
+    #[test]
+    fn process_started_ms_is_cached_and_not_in_the_future() {
+        let a = crate::control::process_started_ms();
+        let b = crate::control::process_started_ms();
+        assert_eq!(a, b, "creation time must be resolved once");
+        // process_started_ms is epoch ms (matches FILETIME / lease_owner_started_ms),
+        // NOT takeover::now_ms() which is GetTickCount64 on Windows.
+        let epoch_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        assert!(a > 1_600_000_000_000, "expected epoch ms, got {a}");
+        assert!(
+            a <= epoch_now + 5_000,
+            "creation time {a} after epoch now {epoch_now}"
         );
     }
 
