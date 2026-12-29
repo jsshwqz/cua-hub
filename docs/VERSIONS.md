@@ -1,6 +1,6 @@
 # 仓库内的版本对照与演进历史
 
-本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.4.5` 的核心版本演进里程碑。
+本文档记录仓库内历史分支的定位对照，以及 `main` 主干从 `0.1.3` 到 `0.4.6` 的核心版本演进里程碑。
 
 ---
 
@@ -22,6 +22,7 @@
 
 | 版本 | 发布日期 | 核心技术里程碑与重大特性 |
 | :--- | :--- | :--- |
+| **v0.4.6** | 2026-12-30 | **`super` 档输入法式自适应动态工具池与 `mcp-web-bridge v0.2.0` 动态透传（PR #151）**：新增 `tool_adapt` 离线学习引擎（半衰期词频、近期动量、原子动作搭配、App/领域上下文、任务目标关键词与成功率质量系数，持久化画像 `tool_usage_profile.json` 跨进程增量合并与原子落盘）；`tools/list` 在 8 常驻门面外按 schema 预算自动装入原子池（默认 ≤24,000 字符，个数不写死），顶层结果附 `_next_tools` 候选联想；`skill` 新增 `recommend`/`evolve` 并升级混合检索 `discover`；协议声明 `cua_hub_dynamic_tools` 能力，配合桥接未命中路由原子工具透传与 `/prompt` 长枚举预览。 |
 | **v0.4.5** | 2026-12-29 | **接管租约读写加固、跨重启热键修复与钩子活性看门狗（PR #149）**：租约读取失败保留上一份好锁防瞬时 IO 误解 `manual_hold`，落盘 `MoveFileEx` 有界重试防静默丢写；清洗跨重启持久化的 `GetTickCount64` 字段防物理热键被去重吞掉/交还宽限期卡死/暂停不恢复；按真实进程创建时间+存活状态识别死属主与 PID 复用（绝不自动清锁），新增 `lease_health`/`hook_liveness` 与 `self_test.hardening_checks`；注入计数与钩子回调观测比对识别 Windows 静默摘钩并自动交还人工。 |
 | **v0.4.4** | 2026-12-29 | **人工接管防失效/防抢鼠标、AI 拟人自测与桌面输入焦点人体工学（PR #144–#145，零新增 MCP 工具）**：全策略（含 `unrestricted`）挂载输入钩子并硬拦 `manual_hold`；钩子回调瘦身为原子判断+消息投递防超时摘钩，全局热键 350ms 去重防双通道翻转；`hotkey_health` 如实上报 `RegisterHotKey` 错误码、`hooks_healthy` 与推荐切换键；`Ctrl+Alt+M` 冲突时备用键池（P/K/F9）与 `CUA_HUB_CONTROL_HOTKEY` 自定义（支持 F1–F12）；`operator_hold` 阻止 AI 在人工接管时通过 `acquire`/`toggle` 偷解锁；`human`/`pointer_control` 新增 `self_test`（`SendInput`+一次性 cookie 穿透 `INJECTED` 过滤完成真实上锁/恢复闭环自测）。同时包含纯 ASCII `KEYEVENTF_UNICODE` 防拼音输入法串字与 `ime_modified_text` 事后校验、`focus_window` 真值回读、`window_state` 截断保留主按钮、`sense` 参数别名与未知参数告警。 |
 | **v0.4.3** | 2026-12-28 | **AI 视角浏览器操控反馈失真五项修复（PR #142，零新增 MCP 工具）**：`browser_extract` 批量模式逐条真值汇总；浏览器副作用工具纳入 `manual_hold` 门禁（参数/安全校验后、执行前拦截，只读工具放行）；`browser open` 单次导航与如实错误回报；网络错误页（`chrome-error`）真实网络诊断与错误现场保留；`browser_click` 改用同步局部 MutationObserver + 有界异步探针观测 DOM/URL/标题/弹窗/目标移除，区分真实变化、背景文本噪音（`effect=unverifiable`）与未生效（`unchanged`），根治 `browser_chain(stop_on_unchanged)` 误杀与 AI 重复点击。 |

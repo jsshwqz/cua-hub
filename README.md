@@ -13,7 +13,7 @@
 </p>
 
 > [!IMPORTANT]
-> **发布状态（2026-12-29）**：`v0.4.5` 通过 **GitHub Releases** 分发（下载下方预编译包或运行 `cua-hub update` 即可升级），聚焦人工接管可靠性二次加固（租约文件读写防瞬时失败误解锁、跨重启 `GetTickCount64` 时钟污染清洗修复重启后热键被吞、低级钩子静默摘钩看门狗、死属主与 PID 复用识别及 `lease_health`/`hook_liveness` 诊断），并延续 v0.4.4 的防抢鼠标、备用热键与 AI 拟人自测能力（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。npm 与 Official MCP Registry 当前仍为 `v0.4.1`，待维护者手动同步。
+> **发布状态（2026-12-30）**：`v0.4.6` 通过 **GitHub Releases** 分发（下载下方预编译包或运行 `cua-hub update` 即可升级）。本版本上线 **`super` 档输入法式自适应动态工具池**：在 8 个常驻门面之外，按个人半衰期词频、近期动量、动作搭配与 App/任务上下文在预算内自动装入高频原子工具（默认总 schema 预算 ≤24,000 字符，个数不写死），顶层工具结果附实时 `_next_tools` 候选联想，并升级 `skill`（混合检索 `discover`、`recommend`、`invoke`、`evolve` 自进化报告）；搭配 `mcp-web-bridge v0.2.0` 可在网页 Gemini 桥接链路直接透传未列出的动态原子工具（`CUA_HUB_ADAPTIVE_TOOLS=0` 可退回纯 8 工具）。`core`（18）与 `all`（60）档位保持不变。npm 与 Official MCP Registry 当前仍为 `v0.4.1`，待维护者手动同步。
 
 <p align="center">
   <a href="#核心亮点">核心亮点</a> ·
@@ -279,10 +279,10 @@ cua-hub console --bind 127.0.0.1:8787
 
 | 操作系统 | 架构 | 预编译包 | 验证状态 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows** | `x86_64` | `cua-hub-windows-x64-0.4.5.zip` | ✅ CI (MSVC) 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
-| **Linux** | `x86_64` | `cua-hub-linux-x64-0.4.5.tar.gz` | ✅ CI + 真实 Chromium E2E 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
-| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.4.5.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
-| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.4.5.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
+| **Windows** | `x86_64` | `cua-hub-windows-x64-0.4.6.zip` | ✅ CI (MSVC) 通过 | 支持 Win10 / Win11、Per-Monitor V2 DPI 与 WGC 截屏 |
+| **Linux** | `x86_64` | `cua-hub-linux-x64-0.4.6.tar.gz` | ✅ CI + 真实 Chromium E2E 通过 | Ubuntu 24.04 / Debian 13，原生 AT-SPI2 + Wayland/X11 |
+| **macOS** | `aarch64` (Apple Silicon) | `cua-hub-macos-arm64-0.4.6.tar.gz` | ✅ `macos-15` CI 构建 | 原生 Apple Silicon 编译包 |
+| **macOS** | `x86_64` (Intel) | `cua-hub-macos-x64-0.4.6.tar.gz` | ✅ `macos-15` 交叉构建 | 在 `macos-15` 面向 Intel 架构交叉构建 |
 
 ---
 
@@ -296,7 +296,7 @@ cua-hub console --bind 127.0.0.1:8787
 - 🗺️ **[技术演进路线图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)** —— 阶段目标、演进脉络与功能清单。
 - 🔄 **[上游生态同步指南 (`docs/UPGRADING.md`)](docs/UPGRADING.md)** —— 依赖库与行业前沿协议跟踪准则。
 - 🏭 **[工业软件集成手册 (`docs/INDUSTRIAL.md`)](docs/INDUSTRIAL.md)** —— 面向 FreeCAD / EPLAN / PLC 等复杂工程软件的规则包与接入模板。
-- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.4.5` 及历史各版本详细变更记录。
+- 📜 **[版本变更日志 (`CHANGELOG.md`)](CHANGELOG.md)** —— `0.4.6` 及历史各版本详细变更记录。
 
 ---
 
