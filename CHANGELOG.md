@@ -6,6 +6,16 @@
 
 ## Unreleased
 
+## 0.4.4 — 2026-12-29
+
+> **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本聚焦人工接管防失效/防 AI 抢鼠标与 AI 拟人自测，并打包桌面输入/焦点/快照人体工学改进（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
+
+- **全策略人工接管门禁与输入钩子健康加固**：`unrestricted` 策略不再绕过输入钩子与 `manual_hold` 硬拦截（仅放宽非手动 `paused` 自动避让）；低级键盘钩子回调瘦身为原子判断与 `PostThreadMessageW(WM_CUA_PUMP_HOTKEY)` 投递，跨进程互斥锁与写盘移至泵线程，避免超过 Windows 300ms 钩子超时被静默摘钩；增加 350ms 去重防钩子与全局热键双通道重复翻转；`human(status)` 如实输出 `hotkey_health`（各热键 `RegisterHotKey` 结果与 Win32 错误码、`hooks_healthy`、推荐切换键/通道），不再硬编码只报 `Ctrl+Alt+M`；见（PR #145）。
+- **`Ctrl+Alt+M` 热键冲突备用池与自定义热键**：`Ctrl+Alt+M` 注册失败（如 Win32 1409 被外部软件占用）时自动注册备用键池 `Ctrl+Alt+P` / `Ctrl+Alt+K` / `Ctrl+Alt+F9`（普通 `Ctrl+P`/`Ctrl+K` 不误判为切换和弦）；`CUA_HUB_CONTROL_HOTKEY` 支持严格解析 `Ctrl+Alt+A-Z` 与 `Ctrl+Alt+F1–F12` 并修复 F 键标签格式化错误；见（PR #145）。
+- **`operator_hold` 防 AI 偷解人工锁**：仅物理热键切向人工时置 `operator_hold=true`，AI 程序化调用 `pointer_control(action="acquire")`/`toggle` 拒绝执行并去掉诱导偷解锁的文案（AI 自身 `release` 后再 `acquire` 的既有契约保持兼容）；人工交还或 `set_owner` 清除该标记；见（PR #145）。
+- **AI 拟人自测 `self_test`**：`human` 与 `pointer_control` 新增 `action="self_test"`，仅在干净 Agent RUNNING 态允许执行；使用一次性随机 cookie 写入 `dwExtraInfo` 经真实 `SendInput` 发送切换组合键穿透钩子 `INJECTED` 过滤，走完整钩子上锁链路并自动恢复 AI（普通 `cookie=0` 注入按键仍视为伪造人类输入被忽略）；见（PR #145）。
+- **中文输入法安全输入与输入真值（PR #144）**：Windows 纯 ASCII 字母串改用 `KEYEVENTF_UNICODE` 注入并配 `ImeAsciiGuard`，避免拼音输入法把 URL/命令串成汉字或全角符号；`type_text` 事后校验发现被输入法改写时返回结构化 `ime_modified_text` 错误（附 `expected_text`/`observed_field`/改用 `set_value` 或剪贴板提示）；`focus_window` 聚焦后回读前台窗口真值并附 `dpi_scale`/`coordinate_space`；`window_state` 快照截断改为头/尾/优先控件预算保留主按钮与底部输入框并显式标记中间省略行；`sense` 支持 `app` 别名、`max_depth`/`baseline_reset` 归一化并对未知参数输出 `warnings`；见（PR #144）。
+
 ## 0.4.3 — 2026-12-28
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本从 AI 实际使用者视角集中修复浏览器操控反馈失真五项硬伤（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。
