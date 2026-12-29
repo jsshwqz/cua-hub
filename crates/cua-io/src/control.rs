@@ -183,6 +183,17 @@ pub struct ControlPreferences {
     pub hotkey_dedupe_ms: u64,
     /// `GetTickCount64()` deadline before which physical mouse-move re-lock after explicit handback is ignored.
     pub handback_until_ms: u64,
+    /// PID of the process that currently owns the shared human lease (0 = no owner recorded).
+    /// Diagnostic only: it lets every process tell "the human locked the machine and is still
+    /// running" apart from "the process that locked it is gone". It never auto-clears a lock.
+    #[serde(default)]
+    pub lease_owner_pid: u32,
+    /// Start time (epoch ms) of the owner process, so a recycled PID is not mistaken for the owner.
+    #[serde(default)]
+    pub lease_owner_started_ms: u64,
+    /// Last heartbeat (epoch ms) written by the owner while it holds the lease.
+    #[serde(default)]
+    pub lease_heartbeat_ms: u64,
 }
 
 impl Default for ControlPreferences {
@@ -206,6 +217,9 @@ impl Default for ControlPreferences {
             hotkey_dedupe_key: String::new(),
             hotkey_dedupe_ms: 0,
             handback_until_ms: 0,
+            lease_owner_pid: 0,
+            lease_owner_started_ms: 0,
+            lease_heartbeat_ms: 0,
         }
     }
 }
@@ -346,28 +360,260 @@ pub fn apply_env_overrides(
     }
 }
 
-fn load_persisted_prefs() -> ControlPreferences {
-    let mut prefs = prefs_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|raw| serde_json::from_str::<ControlPreferences>(&raw).ok())
-        .unwrap_or_default();
-    prefs.auto_resume_ms = prefs.auto_resume_ms.clamp(200, 60_000);
-    prefs
+/// Diagnosable I/O health of the shared `control_prefs.json` lease file.
+///
+/// The lease file is the only cross-process source of truth for "the human holds
+/// the machine". Losing a write silently (Windows `MoveFileEx` refuses to replace a
+/// file another process has open) or falling back to defaults on a failed read would
+/// either drop a human lock or wrongly release one — both surfaced here instead.
+#[derive(Clone, Debug, Default)]
+pub struct PrefsIoDiag {
+    /// Resolved lease file path (None when no config dir could be found).
+    pub path: Option<PathBuf>,
+    /// Last write failure (serialized/replace could not complete after every retry).
+    pub last_write_error: Option<String>,
+    /// How many replace attempts the last write needed (0 = first try succeeded).
+    pub write_retries: u64,
+    /// Last read failure that made this process keep its previous in-memory lease.
+    pub last_read_error: Option<String>,
+    /// Epoch ms of the last write that actually landed.
+    pub last_good_write_ms: u64,
+    /// Consecutive failed writes since the last success (a real cluster means the
+    /// lease cannot converge across processes and must be reported to the operator).
+    pub consecutive_write_failures: u64,
+}
+
+static PREFS_IO: Mutex<Option<PrefsIoDiag>> = Mutex::new(None);
+
+fn record_prefs_io(f: impl FnOnce(&mut PrefsIoDiag)) {
+    let mut guard = PREFS_IO.lock().unwrap_or_else(|p| p.into_inner());
+    let diag = guard.get_or_insert_with(PrefsIoDiag::default);
+    f(diag);
+    diag.path = prefs_path();
+}
+
+/// Snapshot of lease-file I/O health for `pointer_control status` / diagnostics.
+pub fn prefs_io_diag() -> PrefsIoDiag {
+    let mut diag = {
+        let guard = PREFS_IO.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone().unwrap_or_default()
+    };
+    diag.path = prefs_path();
+    diag
+}
+
+fn process_started_cell() -> &'static OnceLock<u64> {
+    static S: OnceLock<u64> = OnceLock::new();
+    &S
+}
+
+/// Start time (epoch ms) of this process, used as a lease-owner identity together with the PID
+/// so a recycled PID from a later process is never mistaken for the original lock owner.
+///
+/// It must be the *real* creation time, not "when we first asked": the check compares it against
+/// the live process creation time reported by the OS, and a process that acquires the lease hours
+/// after it started would otherwise look like a different (dead) owner.
+pub fn process_started_ms() -> u64 {
+    *process_started_cell().get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            // 1601-01-01 -> 1970-01-01 in 100ns units.
+            const FILETIME_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+            unsafe {
+                let mut created = FILETIME::default();
+                let mut exited = FILETIME::default();
+                let mut kernel = FILETIME::default();
+                let mut user = FILETIME::default();
+                if GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+                .is_ok()
+                {
+                    let ft = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+                    if ft > FILETIME_UNIX_EPOCH_100NS {
+                        return (ft - FILETIME_UNIX_EPOCH_100NS) / 10_000;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ms) = linux_process_started_ms(std::process::id()) {
+                return ms;
+            }
+        }
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    })
+}
+
+/// `/proc/stat` btime plus the `starttime` field of `/proc/<pid>/stat`, in epoch ms.
+#[cfg(target_os = "linux")]
+fn linux_process_started_ms(pid: u32) -> Option<u64> {
+    let btime_line = std::fs::read_to_string("/proc/stat").ok()?;
+    let btime_s: u64 = btime_line
+        .lines()
+        .find(|l| l.starts_with("btime "))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse().ok())?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22 (1-based) is starttime in clock ticks; the command name may contain spaces and
+    // is wrapped in parentheses, so count fields after the last ')'.
+    let after_comm = stat.rsplit_once(')')?.1;
+    let starttime_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+    let ticks_per_s: u64 = 100; // sysconf(_SC_CLK_TCK) is 100 on all Linux builds cua-hub targets
+    Some(btime_s * 1000 + starttime_ticks.saturating_mul(1000) / ticks_per_s)
+}
+
+/// Reads and parses the persisted lease file. `None` means "no usable file right now"
+/// (missing, unreadable, or torn/invalid JSON) — callers must then KEEP their previous
+/// good in-memory lease instead of resetting to defaults, otherwise a transient read
+/// failure would silently drop a human lock and let the agent steal control back.
+/// Sanitizes persisted timestamps that belong to an earlier boot clock (or another OS clock).
+///
+/// On Windows `now_ms()` is `GetTickCount64()` (ms since boot), which resets to 0 on reboot,
+/// while these three fields are persisted in `control_prefs.json`. A pre-reboot value that is
+/// larger than the current uptime is therefore in the *future* and never expires naturally:
+/// - `hotkey_dedupe_ms`: `now.saturating_sub(dedupe) < 350` stays true, swallowing every physical
+///   hotkey press as a "duplicate" for hours after reboot.
+/// - `handback_until_ms`: `now < grace_until` stays true, suppressing physical keyboard takeover
+///   and manual mouse lock during a grace window that never ends.
+/// - `last_human_ms`: `now.saturating_sub(last) == 0` prevents `auto_resume_if_idle` from ever
+///   firing, and `last > disk.last_human_ms` blocks persisting a fresh local timestamp.
+///
+/// Pure integer comparison, no extra I/O, safe to call from `read_prefs_from_path`.
+fn sanitize_persisted_clock_fields(prefs: &mut ControlPreferences) {
+    let now = crate::takeover::now_ms();
+    sanitize_persisted_clock_fields_at(prefs, now);
+}
+
+fn sanitize_persisted_clock_fields_at(prefs: &mut ControlPreferences, now: u64) {
+    if prefs.last_human_ms > now {
+        prefs.last_human_ms = 0;
+    }
+    if prefs.hotkey_dedupe_ms > now {
+        prefs.hotkey_dedupe_ms = 0;
+    }
+    // Legitimate handback grace is ~1.5s; anything beyond 30s from now is a stale clock domain.
+    if prefs.handback_until_ms > now.saturating_add(30_000) {
+        prefs.handback_until_ms = 0;
+    }
+    if prefs.lease_heartbeat_ms > now {
+        prefs.lease_heartbeat_ms = 0;
+    }
+}
+
+pub fn read_prefs_from_path(path: &std::path::Path) -> Option<ControlPreferences> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<ControlPreferences>(&raw) {
+            Ok(mut prefs) => {
+                prefs.auto_resume_ms = prefs.auto_resume_ms.clamp(200, 60_000);
+                sanitize_persisted_clock_fields(&mut prefs);
+                Some(prefs)
+            }
+            Err(e) => {
+                record_prefs_io(|d| d.last_read_error = Some(format!("parse: {e}")));
+                None
+            }
+        },
+        Err(e) => {
+            // A missing file is normal (first run / user deleted it) — not a lease read failure.
+            if e.kind() != std::io::ErrorKind::NotFound {
+                record_prefs_io(|d| d.last_read_error = Some(format!("read: {e}")));
+            }
+            None
+        }
+    }
+}
+
+/// Writes lease preferences to `path` with a bounded atomic-replace retry loop.
+///
+/// Windows `MoveFileEx(MOVEFILE_REPLACE_EXISTING)` fails with `ERROR_ACCESS_DENIED`
+/// while another cua-hub process has the file briefly open for a read, and a lost
+/// write means a human lock/state transition never reached the other processes.
+/// We therefore retry the atomic replace, and as a last resort fall back to an
+/// in-place rewrite (readers tolerate a torn file by keeping their last good lease).
+pub fn write_prefs_to_path(
+    path: &std::path::Path,
+    prefs: &ControlPreferences,
+) -> Result<u64, String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = serde_json::to_string_pretty(prefs).map_err(|e| format!("serialize: {e}"))?;
+    text.push('\n');
+    let mut last_err = String::new();
+    for attempt in 0..6u64 {
+        let tmp = path.with_extension(format!("json.tmp-{}-{attempt}", std::process::id()));
+        match std::fs::write(&tmp, &text) {
+            Ok(()) => match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(attempt),
+                Err(e) => {
+                    last_err = format!("replace: {e}");
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            },
+            Err(e) => {
+                last_err = format!("write: {e}");
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12 * (attempt + 1)));
+    }
+    // Last resort: never drop a lease transition silently. A single in-place write can be
+    // observed torn by a concurrent reader, but readers keep their last good lease and the
+    // next mtime change re-reads it.
+    if std::fs::write(path, &text).is_ok() {
+        return Ok(6);
+    }
+    Err(last_err)
+}
+
+fn load_persisted_prefs() -> Option<ControlPreferences> {
+    let path = prefs_path()?;
+    // A parse failure right after startup is usually a concurrent replace in flight; retry
+    // briefly instead of starting up with defaults (which would mean "no human lock").
+    for attempt in 0..3 {
+        if let Some(prefs) = read_prefs_from_path(&path) {
+            return Some(prefs);
+        }
+        if !path.exists() {
+            return None;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    None
+}
+
+fn load_persisted_prefs_or_default() -> ControlPreferences {
+    load_persisted_prefs().unwrap_or_default()
 }
 
 fn save_persisted_prefs(prefs: &ControlPreferences) {
     let Some(path) = prefs_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(prefs) {
-        // Atomic replace so concurrent cua-hub processes never read half-written JSON.
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+    match write_prefs_to_path(&path, prefs) {
+        Ok(retries) => record_prefs_io(|d| {
+            d.last_write_error = None;
+            d.write_retries = retries;
+            d.consecutive_write_failures = 0;
+            d.last_good_write_ms = crate::takeover::now_ms();
+        }),
+        Err(err) => record_prefs_io(|d| {
+            d.last_write_error = Some(err);
+            d.consecutive_write_failures = d.consecutive_write_failures.saturating_add(1);
+        }),
     }
 }
 
@@ -392,17 +638,20 @@ pub fn refresh_prefs_if_disk_changed() {
         };
         let disk_mtime = read_prefs_mtime();
         if path_changed || disk_mtime != cache.last_mtime {
-            if let Some(raw) = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-                if let Ok(mut fresh) = serde_json::from_str::<ControlPreferences>(&raw) {
-                    fresh.auto_resume_ms = fresh.auto_resume_ms.clamp(200, 60_000);
-                    cache.prefs = fresh;
-                    cache.last_mtime = disk_mtime;
+            match prefs_path() {
+                Some(path) => {
+                    if let Some(fresh) = read_prefs_from_path(&path) {
+                        cache.prefs = fresh;
+                    } else if !path.exists() {
+                        // File genuinely removed: only then fall back to defaults. A file that
+                        // exists but is momentarily unreadable/torn keeps the previous lease,
+                        // so a transient read error can never release a human lock.
+                        cache.prefs = ControlPreferences::default();
+                    }
                 }
-            } else {
-                // File removed: reset to defaults.
-                cache.prefs = ControlPreferences::default();
-                cache.last_mtime = disk_mtime;
+                None => cache.prefs = ControlPreferences::default(),
             }
+            cache.last_mtime = disk_mtime;
         }
         cache.last_checked = Instant::now();
     } else {
@@ -414,10 +663,7 @@ pub fn refresh_prefs_if_disk_changed() {
 /// Reads preferences fresh from disk bypassing the cache (used inside the cross-process mutex).
 /// Falls back to current cached in-memory preferences when the prefs file does not exist yet.
 pub fn read_prefs_fresh() -> ControlPreferences {
-    if let Some(mut fresh) = prefs_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<ControlPreferences>(&s).ok())
-    {
+    if let Some(mut fresh) = prefs_path().and_then(|p| read_prefs_from_path(&p)) {
         fresh.auto_resume_ms = fresh.auto_resume_ms.clamp(200, 60_000);
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(cache) = guard.as_mut() {
@@ -453,7 +699,7 @@ pub fn current_prefs() -> ControlPreferences {
     let mut base = {
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let cache = guard.get_or_insert_with(|| PrefsCache {
-            prefs: load_persisted_prefs(),
+            prefs: load_persisted_prefs_or_default(),
             last_checked: Instant::now(),
             last_mtime: read_prefs_mtime(),
         });
@@ -461,7 +707,12 @@ pub fn current_prefs() -> ControlPreferences {
             cache.last_checked = Instant::now();
             let disk_mtime = read_prefs_mtime();
             if disk_mtime != cache.last_mtime {
-                cache.prefs = load_persisted_prefs();
+                // Keep the last good lease on a torn/unreadable file: resetting to defaults
+                // here would silently clear a human `manual_hold` and let the agent grab
+                // the desktop back (the exact failure takeover hardening must prevent).
+                if let Some(fresh) = load_persisted_prefs() {
+                    cache.prefs = fresh;
+                }
                 cache.last_mtime = disk_mtime;
             }
         }
@@ -476,7 +727,7 @@ pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> C
     let updated = {
         let mut guard = prefs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let cache = guard.get_or_insert_with(|| PrefsCache {
-            prefs: load_persisted_prefs(),
+            prefs: load_persisted_prefs_or_default(),
             last_checked: Instant::now(),
             last_mtime: read_prefs_mtime(),
         });
@@ -485,15 +736,14 @@ pub fn update_prefs(f: impl FnOnce(&mut ControlPreferences), persist: bool) -> C
         let disk_mtime = read_prefs_mtime();
         if persist {
             // Unconditional fresh read on persisted writes eliminates same-timestamp clobber races.
-            if let Some(fresh) = prefs_path()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|raw| serde_json::from_str::<ControlPreferences>(&raw).ok())
-            {
+            if let Some(fresh) = prefs_path().and_then(|p| read_prefs_from_path(&p)) {
                 cache.prefs = fresh;
             }
             cache.last_mtime = disk_mtime;
         } else if disk_mtime != cache.last_mtime {
-            cache.prefs = load_persisted_prefs();
+            if let Some(fresh) = load_persisted_prefs() {
+                cache.prefs = fresh;
+            }
             cache.last_mtime = disk_mtime;
         }
         f(&mut cache.prefs);
@@ -786,6 +1036,137 @@ pub(crate) mod tests {
             assert_eq!(*y, 200, "horizontal drag must stay collinear");
             assert!((100..=500).contains(x));
         }
+    }
+
+    fn unique_prefs_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "cua-hub-prefs-{tag}-{}-{}.json",
+            std::process::id(),
+            crate::takeover::now_ms()
+        ))
+    }
+
+    #[test]
+    fn cross_boot_clock_fields_from_previous_uptime_are_reset() {
+        let mut p = ControlPreferences {
+            last_human_ms: 30_149_062,
+            hotkey_dedupe_ms: 29_960_062,
+            handback_until_ms: 18_750_406,
+            lease_heartbeat_ms: 29_000_000,
+            ..ControlPreferences::default()
+        };
+        let now_after_reboot = 1_200_000u64;
+        sanitize_persisted_clock_fields_at(&mut p, now_after_reboot);
+        assert_eq!(
+            p.last_human_ms, 0,
+            "stale future last_human must not block auto-resume"
+        );
+        assert_eq!(
+            p.hotkey_dedupe_ms, 0,
+            "stale future dedupe must not swallow hotkeys"
+        );
+        assert_eq!(
+            p.handback_until_ms, 0,
+            "stale grace from old boot must be cleared"
+        );
+        assert_eq!(p.lease_heartbeat_ms, 0);
+
+        // Same-boot normal values are untouched.
+        p.last_human_ms = now_after_reboot - 10_000;
+        p.hotkey_dedupe_ms = now_after_reboot - 500;
+        p.handback_until_ms = now_after_reboot + 1_500;
+        p.lease_heartbeat_ms = now_after_reboot - 1_000;
+        sanitize_persisted_clock_fields_at(&mut p, now_after_reboot);
+        assert_eq!(p.last_human_ms, now_after_reboot - 10_000);
+        assert_eq!(p.hotkey_dedupe_ms, now_after_reboot - 500);
+        assert_eq!(p.handback_until_ms, now_after_reboot + 1_500);
+        assert_eq!(p.lease_heartbeat_ms, now_after_reboot - 1_000);
+    }
+
+    #[test]
+    fn lease_file_write_round_trips_and_torn_json_reads_as_none() {
+        let path = unique_prefs_path("roundtrip");
+        let prefs = ControlPreferences {
+            manual_hold: true,
+            operator_hold: true,
+            control_paused: true,
+            lease_owner_pid: 4242,
+            lease_owner_started_ms: 111,
+            lease_heartbeat_ms: 222,
+            ..Default::default()
+        };
+        let retries = write_prefs_to_path(&path, &prefs).expect("lease write must succeed");
+        assert_eq!(retries, 0, "clean path must not need retries");
+        let back = read_prefs_from_path(&path).expect("lease read-back must succeed");
+        assert!(back.manual_hold, "human lock must survive the round trip");
+        assert!(
+            back.operator_hold,
+            "operator lock must survive the round trip"
+        );
+        assert_eq!(back.lease_owner_pid, 4242);
+        assert_eq!(back.lease_heartbeat_ms, 222);
+
+        // A torn/partial file must be reported as "no usable lease" (None) so every caller
+        // keeps its previous good state, and must never panic or silently mean defaults.
+        std::fs::write(&path, "{\"manual_hold\": tru").unwrap();
+        assert!(read_prefs_from_path(&path).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_or_unreadable_lease_file_never_releases_a_human_lock() {
+        let _guard = TEST_CONTROL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let path = unique_prefs_path("torn-lease");
+        std::env::set_var("CUA_HUB_PREFS_PATH", &path);
+        let prefs = ControlPreferences {
+            manual_hold: true,
+            control_paused: true,
+            lease_owner_pid: 999,
+            ..Default::default()
+        };
+        write_prefs_to_path(&path, &prefs).unwrap();
+        reset_for_tests();
+        refresh_prefs_if_disk_changed();
+        assert!(
+            current_prefs().manual_hold,
+            "a valid shared lease must load on first refresh"
+        );
+
+        // Simulate a concurrent writer that got torn: mtime changes, content is unusable.
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&path, "{\"manual_hold\": tru").unwrap();
+        refresh_prefs_if_disk_changed();
+        assert!(
+            current_prefs().manual_hold,
+            "an unreadable/torn lease must keep the last good human lock, never reset to defaults"
+        );
+        assert!(
+            prefs_io_diag().last_read_error.is_some(),
+            "read failure must be surfaced in the I/O diagnostics"
+        );
+
+        // Only a genuinely removed lease file resets to defaults.
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = std::fs::remove_file(&path);
+        refresh_prefs_if_disk_changed();
+        assert!(!current_prefs().manual_hold);
+
+        reset_for_tests();
+        std::env::remove_var("CUA_HUB_PREFS_PATH");
+    }
+
+    #[test]
+    fn lease_owner_identity_fields_default_to_no_owner() {
+        let prefs = ControlPreferences::default();
+        assert_eq!(prefs.lease_owner_pid, 0);
+        assert_eq!(prefs.lease_owner_started_ms, 0);
+        assert_eq!(prefs.lease_heartbeat_ms, 0);
+        // Old lease files (written before these fields existed) must still parse.
+        let legacy = "{\"policy\":\"manual\",\"manual_hold\":true}";
+        let parsed: ControlPreferences = serde_json::from_str(legacy).expect("legacy lease parses");
+        assert!(parsed.manual_hold);
+        assert_eq!(parsed.lease_owner_pid, 0);
+        assert!(process_started_ms() > 0);
     }
 
     #[test]

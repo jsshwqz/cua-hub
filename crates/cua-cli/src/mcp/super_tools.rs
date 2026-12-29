@@ -179,7 +179,7 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "human",
-            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`self_test`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`). `status` reports `operator_hold` (human physical-hotkey lock that AI cannot release via `acquire`/`toggle` — do not retry), real hotkey registration conflicts and hook health (`recommended_control_switch` + `recommended_control_switch_channel` tell which key and channel actually work; auto fallbacks Ctrl+Alt+P/K/F9 when Ctrl+Alt+M is occupied, plus CUA_HUB_CONTROL_HOTKEY=Ctrl+Alt+<A-Z|F1-F12>); `self_test` runs a safe end-to-end SendInput takeover self-test from clean AI state and restores AI ownership.",
+            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`self_test`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`). `status` reports `operator_hold` (human physical-hotkey lock that AI cannot release via `acquire`/`toggle` — do not retry), real hotkey registration conflicts, hook health, `hook_liveness` and `lease_health` (human-lock owner PID/heartbeat; stale owners are reported, never auto-cleared) (`recommended_control_switch` + `recommended_control_switch_channel` tell which key and channel actually work; auto fallbacks Ctrl+Alt+P/K/F9 when Ctrl+Alt+M is occupied, plus CUA_HUB_CONTROL_HOTKEY=Ctrl+Alt+<A-Z|F1-F12>); `self_test` runs a safe end-to-end SendInput takeover self-test from clean AI state and restores AI ownership.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

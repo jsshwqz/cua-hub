@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+- **跨重启时钟时间戳清洗（修重启后热键被吞/不自恢复）**：Windows 的 `now_ms()` 来自 `GetTickCount64()`（开机毫秒数，重启归零），但 `last_human_ms`、`handback_until_ms`、`hotkey_dedupe_ms` 会持久化到 `control_prefs.json`。重启后磁盘上更大的旧时间戳会让热键去重 `now.saturating_sub(dedupe) < 350` 恒成立（物理接管热键被当重复键吞掉）、交还宽限期永不结束、自动恢复空闲时间恒为 0。现在读取租约时纯整数比对把晚于当前时钟（或超过宽限合理上限）的字段归零，零额外磁盘 I/O。
+- **跨进程人工锁租约属主与心跳诊断**：`control_prefs.json` 新增 `lease_owner_pid` / `lease_owner_started_ms` / `lease_heartbeat_ms`，持有租约的进程在泵线程约每 5s 刷新心跳，退出释放时清零；`pointer_control(status)` 新增 `lease_health`（`owner_alive`、`heartbeat_age_ms`、`stale_owner`、`prefs_file` 读写诊断与可执行 `hints`）。只对属主进程确实已退出（含 PID 被其他进程复用）的情况给出死属主提示，并且一律不自动清锁——手动锁只由物理热键、悬浮条或托盘交还，符合既有红线。
+- **租约文件读写加固（防 AI 误解锁）**：落盘改为有界重试的原子替换（Windows `MoveFileEx` 在别的进程正读文件时会 `ERROR_ACCESS_DENIED`，旧实现会静默丢写），重试耗尽后退化为就地重写并记录 `last_write_error`；读取侧改为「解析失败保留上一份好租约」，并在启动时短暂重试，只有文件确实被删除才回落默认值——此前一次瞬时读失败/半截 JSON 会把 `manual_hold` 重置为 `false`，等于悄悄把桌面交还给 AI。
+- **低级钩子活性看门狗**：低级钩子回调只做三个原子自增（观测总数、注入观测数、时间戳）；注入侧对每次成功 `SendInput` 计数。泵线程约每 1s 比对「本进程注入的事件」与「本进程钩子收到的注入事件」，连续 1.5s 无回音且本窗口注入 ≥2 事件即判定 Windows 已静默摘钩，立刻 `mark_hooks_degraded` 并把控制交还人工，`pointer_control(status)` 新增 `hook_liveness`（含 `degraded_reason`）。
+- **`self_test` 增加落盘与钩子实证**：新增 `hardening_checks`（租约文件临时路径写入/读回、写入重试次数、错误原因）与 `hook_liveness`、`lease_health` 字段；`ok` 现在同时要求自测弦被本进程钩子真实观测到、租约文件能原子写入并读回，避免「状态机通了但钩子已死 / 落盘失效」的假绿。
+
 ## 0.4.4 — 2026-12-29
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本聚焦人工接管防失效/防 AI 抢鼠标与 AI 拟人自测，并打包桌面输入/焦点/快照人体工学改进（零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算）。

@@ -83,6 +83,23 @@ pub const MOUSE_PREEMPT_THRESHOLD_PX: i32 = 12;
 /// Window (ms) within which two physical `Esc` presses trigger emergency stop.
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 1000;
 
+/// Total low-level hook events observed by this process (physical + injected).
+static HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Injected hook events observed by this process (i.e. events this process can verify).
+static HOOK_INJECTED_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// `GetTickCount64()` of the last hook callback this process received.
+static HOOK_LAST_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+/// Events this process pushed through `SendInput` since the last liveness window.
+static AGENT_INJECTED_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Lifetime count of events this process injected (diagnostics only).
+static AGENT_INJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// `true` once this process installed its own low-level hooks (liveness probing only applies then).
+static HOOKS_MOUNTED_HERE: AtomicBool = AtomicBool::new(false);
+/// Why the hook liveness watchdog declared the hooks dead (reported by `status`).
+static HOOK_DEGRADE_REASON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Monotonic count of liveness windows that were checked (diagnostics only).
+static HOOK_PROBE_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
 impl Default for TakeoverState {
     fn default() -> Self {
         Self::new()
@@ -390,6 +407,111 @@ impl TakeoverState {
         }
         false
     }
+}
+
+/// Cheap hook-callback bookkeeping: three relaxed atomics, no locks, no allocation —
+/// safe inside a `WH_KEYBOARD_LL`/`WH_MOUSE_LL` callback (300ms budget).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_hook_event(injected: bool) {
+    HOOK_EVENTS.fetch_add(1, Ordering::Relaxed);
+    if injected {
+        HOOK_INJECTED_EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
+    HOOK_LAST_EVENT_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Records `count` events this process just pushed through `SendInput`.
+///
+/// Every `SendInput` event is delivered back to the injecting process's own low-level
+/// hook, so "we injected, but our own hook saw nothing" is proof the hook is gone.
+pub fn note_agent_injected_events(count: u64) {
+    if count == 0 {
+        return;
+    }
+    AGENT_INJECTED_EVENTS.fetch_add(count, Ordering::Relaxed);
+    AGENT_INJECTED_TOTAL.fetch_add(count, Ordering::Relaxed);
+}
+
+/// Marks that this process installed the low-level hooks (liveness probing applies).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mark_hooks_mounted_here(mounted: bool) {
+    HOOKS_MOUNTED_HERE.store(mounted, Ordering::Relaxed);
+    if mounted {
+        if let Ok(mut g) = HOOK_DEGRADE_REASON.lock() {
+            *g = None;
+        }
+        HOOK_LAST_EVENT_MS.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+/// Pure verdict for one liveness window; `Some(reason)` means the hooks look dead.
+///
+/// Conservative by design: only events this process injected count as evidence, so an idle
+/// desktop, another app's typing, or a process that never injects can never fake a failure.
+pub(crate) fn liveness_verdict(
+    injected_by_us: u64,
+    seen_injected: u64,
+    last_event_ms: u64,
+    now_ms: u64,
+    agent_busy: bool,
+    hooks_healthy: bool,
+    hooks_mounted_here: bool,
+) -> Option<&'static str> {
+    if !hooks_mounted_here || !hooks_healthy || !agent_busy || injected_by_us < 2 {
+        return None;
+    }
+    if seen_injected > 0 {
+        return None;
+    }
+    if last_event_ms != 0 && now_ms.saturating_sub(last_event_ms) <= 1500 {
+        return None;
+    }
+    Some("hook_silent_while_injecting")
+}
+
+/// Runs one liveness window. Returns `true` when the hooks were just declared dead
+/// (control has been handed to the human by `mark_hooks_degraded`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn check_hook_liveness(state: &TakeoverState) -> bool {
+    let injected = AGENT_INJECTED_EVENTS.swap(0, Ordering::Relaxed);
+    let seen = HOOK_INJECTED_EVENTS.swap(0, Ordering::Relaxed);
+    HOOK_PROBE_WINDOWS.fetch_add(1, Ordering::Relaxed);
+    let verdict = liveness_verdict(
+        injected,
+        seen,
+        HOOK_LAST_EVENT_MS.load(Ordering::Relaxed),
+        now_ms(),
+        state.is_agent_busy(),
+        state.hooks_healthy(),
+        HOOKS_MOUNTED_HERE.load(Ordering::Relaxed),
+    );
+    if let Some(reason) = verdict {
+        if let Ok(mut g) = HOOK_DEGRADE_REASON.lock() {
+            *g = Some(format!(
+                "{reason}: injected {injected} event(s) in the last window but this process's own low-level hook saw none (Windows silently unhooks a callback that blocks past LowLevelHooksTimeout); control handed to the human"
+            ));
+        }
+        state.mark_hooks_degraded();
+        true
+    } else {
+        false
+    }
+}
+
+/// Diagnostics for `pointer_control status`: are the low-level hooks actually alive?
+pub fn hook_liveness_report() -> serde_json::Value {
+    let now = now_ms();
+    let last = HOOK_LAST_EVENT_MS.load(Ordering::Relaxed);
+    let reason = HOOK_DEGRADE_REASON.lock().ok().and_then(|g| g.clone());
+    serde_json::json!({
+        "hooks_mounted_here": HOOKS_MOUNTED_HERE.load(Ordering::Relaxed),
+        "hook_events_total": HOOK_EVENTS.load(Ordering::Relaxed),
+        "injected_events_seen_by_our_hook": HOOK_INJECTED_EVENTS.load(Ordering::Relaxed),
+        "agent_injected_events_total": AGENT_INJECTED_TOTAL.load(Ordering::Relaxed),
+        "last_hook_event_age_ms": if last == 0 { serde_json::Value::Null } else { serde_json::json!(now.saturating_sub(last)) },
+        "probe_windows": HOOK_PROBE_WINDOWS.load(Ordering::Relaxed),
+        "degraded_reason": reason,
+    })
 }
 
 /// Fail-safe RAII guard for the low-level hook message loop.
@@ -874,6 +996,12 @@ mod imp {
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let msg = wparam.0 as u32;
+        if code >= 0 {
+            // Liveness bookkeeping first (3 relaxed atomics): a hook that Windows silently
+            // removed can never reach this point, which is what the watchdog detects.
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            super::note_hook_event((kb.flags.0 & LLKHF_INJECTED.0) != 0);
+        }
         if code >= 0 && (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let custom_vk = crate::takeover::custom_control_switch_vk();
@@ -946,6 +1074,10 @@ mod imp {
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let msg = wparam.0 as u32;
+        if code >= 0 {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            super::note_hook_event(is_injected_mouse_event(ms.flags));
+        }
         if code >= 0 && msg == WM_MOUSEMOVE {
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             if !is_injected_mouse_event(ms.flags)
@@ -1100,6 +1232,10 @@ mod imp {
                 );
                 state.mark_hooks_degraded();
             }
+            if kb_hook.is_ok() && mouse_hook.is_ok() {
+                super::mark_hooks_mounted_here(true);
+            }
+            // Hook handles must stay alive for the whole pump loop or Windows unhooks them.
             let _keep_hooks = (kb_hook, mouse_hook);
 
             // Ensure this thread's message queue exists before any keyboard hook
@@ -1216,6 +1352,7 @@ mod imp {
                 0x52,
             );
 
+            let mut liveness_ticks: u32 = 0;
             loop {
                 // Drain all queued messages (hotkeys + low-level hook callbacks + pump actions).
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1260,6 +1397,18 @@ mod imp {
                     // the stray modifiers so the agent's next injected
                     // keystroke can't combine with them into a shortcut.
                     nudge_modifier_release();
+                }
+
+                // Hook liveness watchdog (~1s cadence over the 40ms wait): compare the events
+                // this process injected with what its own low-level hook actually saw back.
+                // Windows silently unhooks a slow callback without any API reporting it, so a
+                // dead hook would otherwise leave the agent driving an unsupervised desktop.
+                liveness_ticks = liveness_ticks.wrapping_add(1);
+                if liveness_ticks % 25 == 0 {
+                    super::check_hook_liveness(&state);
+                    // Keep the shared lease heartbeat fresh so every other process (HTTP daemon,
+                    // bridge/stdin stdio children) can tell a live human lock from a dead owner.
+                    crate::supervise::heartbeat_shared_lease();
                 }
 
                 // Event-driven wait: wakes immediately (<0.1ms) on any input
@@ -1907,5 +2056,70 @@ mod tests {
             }),
             "expected non-contradictory conflict warning in {warnings:?}"
         );
+    }
+
+    #[test]
+    fn hook_liveness_verdict_only_blames_dead_hooks_on_real_evidence() {
+        let mounted = true;
+        let busy = true;
+        let healthy = true;
+        // Silently dead hook: we injected, our own hook saw nothing, no event for >1.5s.
+        assert_eq!(
+            super::liveness_verdict(4, 0, 0, 10_000, busy, healthy, mounted),
+            Some("hook_silent_while_injecting")
+        );
+        assert_eq!(
+            super::liveness_verdict(2, 0, 1_000, 10_000, busy, healthy, mounted),
+            Some("hook_silent_while_injecting")
+        );
+        // Healthy hook echoed at least one of our injected events.
+        assert_eq!(
+            super::liveness_verdict(4, 1, 9_900, 10_000, busy, healthy, mounted),
+            None
+        );
+        // Recent hook traffic proves the callback still runs even if the echo lagged.
+        assert_eq!(
+            super::liveness_verdict(4, 0, 9_500, 10_000, busy, healthy, mounted),
+            None
+        );
+        // No injection in this window: absence of hook events proves nothing.
+        assert_eq!(
+            super::liveness_verdict(1, 0, 0, 10_000, busy, healthy, mounted),
+            None
+        );
+        // Agent idle / already degraded / hooks not mounted here: never re-blame.
+        assert_eq!(
+            super::liveness_verdict(9, 0, 0, 10_000, false, healthy, mounted),
+            None
+        );
+        assert_eq!(
+            super::liveness_verdict(9, 0, 0, 10_000, busy, false, mounted),
+            None
+        );
+        assert_eq!(
+            super::liveness_verdict(9, 0, 0, 10_000, busy, healthy, false),
+            None
+        );
+    }
+
+    #[test]
+    fn injected_event_counters_feed_the_liveness_report() {
+        let before = super::hook_liveness_report()["agent_injected_events_total"]
+            .as_u64()
+            .unwrap_or(0);
+        super::note_agent_injected_events(3);
+        super::note_hook_event(true);
+        let report = super::hook_liveness_report();
+        assert_eq!(
+            report["agent_injected_events_total"].as_u64().unwrap_or(0),
+            before + 3
+        );
+        assert!(
+            report["injected_events_seen_by_our_hook"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert!(report["last_hook_event_age_ms"].is_u64());
     }
 }

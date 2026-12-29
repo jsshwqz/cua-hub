@@ -474,6 +474,7 @@ fn send_ascii_unicode_paced_windows(text: &str, interval_ms: u64) -> Result<()> 
                 inputs.len()
             )));
         }
+        crate::takeover::note_agent_injected_events(sent as u64);
         std::thread::sleep(pause);
     }
     Ok(())
@@ -513,6 +514,7 @@ fn send_unicode_batch_windows(text: &str) -> Result<()> {
             inputs.len()
         )));
     }
+    crate::takeover::note_agent_injected_events(sent as u64);
     Ok(())
 }
 
@@ -548,6 +550,7 @@ pub(crate) fn send_self_test_control_chord(vk: u16, cookie: u64) -> Result<()> {
                 "self-test SendInput failed for vk {code:#x}: dispatched {sent}/1"
             )));
         }
+        crate::takeover::note_agent_injected_events(1);
         std::thread::sleep(Duration::from_millis(25));
         Ok(())
     };
