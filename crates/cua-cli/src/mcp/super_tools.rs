@@ -151,12 +151,13 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Skills, recorder, discovery (`discover`/`invoke`), plus `list`/`inspect`/`compile`/`run`/`delete`/`record_*`/`retro`/`prune`/`update`.",
+            "description": "Invoke atomic tool(tool,args); discover/recommend. Skills/recorder/evolve.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["discover", "invoke", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status", "retro", "prune", "update"] },
+                    "action": { "type": "string", "enum": ["discover", "invoke", "recommend", "evolve", "list", "inspect", "compile", "run", "delete", "record_start", "record_stop", "record_status", "retro", "prune", "update"] },
                     "query": { "type": "string" },
+                    "goal": { "type": "string" },
                     "tool": { "type": "string" },
                     "args": { "type": "object" },
                     "name": { "type": "string" },
@@ -179,7 +180,7 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "human",
-            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`self_test`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`). `status` reports `operator_hold` (human physical-hotkey lock that AI cannot release via `acquire`/`toggle` — do not retry), real hotkey registration conflicts, hook health, `hook_liveness` and `lease_health` (human-lock owner PID/heartbeat; stale owners are reported, never auto-cleared) (`recommended_control_switch` + `recommended_control_switch_channel` tell which key and channel actually work; auto fallbacks Ctrl+Alt+P/K/F9 when Ctrl+Alt+M is occupied, plus CUA_HUB_CONTROL_HOTKEY=Ctrl+Alt+<A-Z|F1-F12>); `self_test` runs a safe end-to-end SendInput takeover self-test from clean AI state and restores AI ownership.",
+            "description": "pointer_control + HITL (`status`/`acquire`/`release`/`toggle`/`configure`/`self_test`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`). `status` reports `operator_hold` (human physical-hotkey lock that AI cannot release via `acquire`/`toggle` — do not retry), real hotkey registration conflicts, hook health, `hook_liveness` and `lease_health` (human-lock owner PID/heartbeat; stale owners are reported, never auto-cleared) (`recommended_control_switch` + `recommended_control_switch_channel` tell which key and channel actually work; auto fallbacks Ctrl+Alt+P/K/F9 when Ctrl+Alt+M is occupied, plus CUA_HUB_CONTROL_HOTKEY=Ctrl+Alt+<A-Z|F1-F12>); `self_test` runs a safe end-to-end SendInput takeover self-test from clean AI state and restores AI ownership.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -524,28 +525,21 @@ async fn handle_skill(args: &Value) -> Value {
 
     match action.as_str() {
         "discover" => {
-            // 动态发现：平时只暴露 8 个超级工具省上下文，需要细粒度能力时
-            // 按关键词搜全部工具目录，命中才返回完整 schema。
-            let query = args["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            // Hybrid discovery: keyword/synonym relevance + personal frequency/context boost
+            // over the full atomic catalog, returning schemas ready for `invoke`.
+            let query = args["query"].as_str().unwrap_or("").trim();
             let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 60) as usize;
-            let defs = super::protocol::tool_defs();
-            let mut hits = Vec::new();
-            if let Some(items) = defs.as_array() {
-                for item in items {
-                    let name = item["name"].as_str().unwrap_or("");
-                    if SUPER_TOOL_NAMES.contains(&name) { continue; }
-                    let desc = item["description"].as_str().unwrap_or("");
-                    if query.is_empty() {
-                        hits.push(json!({"name": name, "description": desc}));
-                    } else if name.to_ascii_lowercase().contains(&query)
-                        || desc.to_ascii_lowercase().contains(&query) {
-                        hits.push(json!({"name": name, "description": desc, "inputSchema": item["inputSchema"]}));
-                    }
-                    if hits.len() >= limit { break; }
-                }
-            }
-            tool_ok(json!({"ok": true, "action": "discover", "query": query, "count": hits.len(), "tools": hits,
-                "hint": "Call skill(action=\"invoke\", tool=\"<name>\", args={...}) to run one."}))
+            let hits = super::tool_adapt::hybrid_discover(query, limit);
+            let count = hits.len();
+            tool_ok(json!({"ok": true, "action": "discover", "query": query, "count": count, "tools": hits,
+                "hint": "Call directly by name (if listed or on dynamic bridges) or skill(action=\"invoke\", tool=\"<name>\", args={...})."}))
+        }
+        "recommend" => {
+            let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
+            tool_ok(super::tool_adapt::recommend_tools(args["goal"].as_str(), limit))
+        }
+        "evolve" => {
+            tool_ok(super::tool_adapt::evolve_now())
         }
         "invoke" => {
             let Some(tool) = args["tool"].as_str().filter(|s| !s.trim().is_empty()) else {
@@ -814,7 +808,7 @@ async fn handle_skill(args: &Value) -> Value {
             }
         }
         other => tool_err(format!(
-            "unknown skill action `{other}` (expected discover, invoke, list, inspect, compile, run, delete, record_start, record_stop, record_status, retro, prune, or update)"
+            "unknown skill action `{other}` (expected discover, invoke, recommend, evolve, list, inspect, compile, run, delete, record_start, record_stop, record_status, retro, prune, or update)"
         )),
     }
 }
@@ -950,8 +944,8 @@ mod tests {
         let names: Vec<&str> = defs.iter().filter_map(|d| d["name"].as_str()).collect();
         assert_eq!(names, SUPER_TOOL_NAMES);
         let serialized = serde_json::to_string(&defs).unwrap();
-        // Keep super compact schema within the AGENTS.md 9,000-char budget
-        // (~8.1k chars after schema alignment, ~2.1k tokens).
+        // Keep the 8 base facades within the 9,000-char compact base budget;
+        // extra adaptive atomic tools are packed separately under a total budget.
         assert!(
             serialized.len() <= 9_000,
             "super schema too large: {} bytes",

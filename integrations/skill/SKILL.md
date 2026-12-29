@@ -16,7 +16,7 @@ compatibility: Requires the `cua-hub` native binary (`v0.4.5+`) installed from G
 `cua-hub` runs **on demand** over `stdio` (spawns when the Agent starts, exits cleanly when done):
 
 ```bash
-# Recommended: --tools super (8 orthogonal tools, <=9,000 compact schema chars / ~2.1k tokens — ~90% smaller schema than all)
+# Recommended: --tools super (8 base facades + learned adaptive atomic pool, default schema budget <=24,000 chars — ~73% smaller than all)
 cua-hub mcp-config --client antigravity --tools super
 # Other clients: claude-desktop, claude-code, cursor, codex, json
 # Other profiles: --tools core (18 tools), --tools all (60 tools, 100% backward-compatible)
@@ -27,13 +27,20 @@ cua-hub update
 
 | Profile | Tools | Schema Budget | Best For |
 | :--- | :--- | :--- | :--- |
-| **`super`** *(Recommended)* | `sense`, `run_flow`, `extract`, `browser`, `skill`, `human`, `app_fast`, `raw` | **<=9k chars (~2.1k tokens)** | Daily coding/desktop/browser agents needing minimal context overhead |
+| **`super`** *(Recommended)* | 8 facades (`sense`, `run_flow`, `extract`, `browser`, `skill`, `human`, `app_fast`, `raw`) **+ adaptive high-frequency atomic tools** | **<=24k chars default budget** (env `CUA_HUB_SUPER_BUDGET_CHARS`, `9k..80k`) | Daily coding/desktop/browser agents wanting low context cost without losing direct atomic tools |
 | **`core`** | 18 essential desktop, CDP browser, task & `pointer_control` tools | ~5.2k tokens | Legacy MCP clients expecting flat tool names (`window_state`, `browser_open`, etc.) |
 | **`all`** | Full 60-tool catalog (`super` + `core` + fine-grained mouse/key/replay) | ~10k tokens | Deep debugging, custom canvas mouse-down/up sequences, run replay |
 
 ---
 
 ## 2. Golden Operating Rules
+
+0. **Adaptive Dynamic Tools in `--tools super` (IME-like learning + live `_next_tools`)**:
+   - `super` keeps the 8 facades stable and dynamically lists your most-used/recent/context-matching atomic tools (personal decayed frequency + session momentum + tool pairing + current app/domain). Tool count is budget-driven, not fixed at 8.
+   - You can ALWAYS call any of the 60 tools directly by exact name via `tools/call` (the server never blocks unlisted atomic tool names), or via `skill { action: "invoke", tool: "<name>", args: {...} }`. Use `human { action: "status" | "acquire" | ... }` directly for `pointer_control` operations.
+   - Find tools with `skill { action: "discover", query: "<keywords>" }` (supports multi-word queries and Chinese synonyms like `截图`, `点击`) or `skill { action: "recommend", goal: "<what you want to do>" }`.
+   - Read the compact **`_next_tools`** array attached to top-level tool results: it is a live "candidate strip" of likely next-step tools tailored to the current context (works mid-session without re-fetching `tools/list`).
+   - Usage habits persist across processes in `tool_usage_profile.json` next to `control_prefs.json`. `skill { action: "evolve" }` consolidates decayed memory and reports promoted/demoted direct tools. Set `CUA_HUB_ADAPTIVE_TOOLS=0` to fall back to the classic fixed 8-tool list.
 
 1. **Text-First Wide Read + Instant `active_dialog` (`sense` / `window_state` — No Piecemeal Polling)**:
    - Always inspect UIA/AX structure before screenshots (`include_screenshot: false`), and **read wide & deep in a single round**: pass `include_related: true`, `interactive_only: true`, `max_nodes: 400`, and `depth: 16`.

@@ -295,7 +295,7 @@ enum Command {
         /// Non-obstructive visual indicator mode: `ambient`, `cursor_only`, `border_only`, or `off`.
         #[arg(long, env = "CUA_HUB_VISUAL_MODE")]
         visual_mode: Option<String>,
-        /// Tool exposure profile: `super` (8 ultra-compact tools), `core` (~18 essential tools), or `all` (default).
+        /// Tool exposure profile: `super` (8 facades + adaptive high-frequency atomic tools), `core` (~18 essential tools), or `all` (default).
         #[arg(long, value_enum, env = "CUA_HUB_TOOLS", default_value_t = mcp::ToolProfile::All)]
         tools: mcp::ToolProfile,
     },

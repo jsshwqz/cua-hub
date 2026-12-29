@@ -242,7 +242,7 @@ pub(super) const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Tool exposure profile for `cua-hub serve --tools <super|core|all>` (or `CUA_HUB_TOOLS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ToolProfile {
-    /// Compact 8-tool orthogonal facade (schema <=9,000 chars, ~2.1k tokens): sense, run_flow, extract, browser, skill, human, app_fast, raw.
+    /// 8 compact facades + frequency/context-adaptive atomic pool (default schema budget <=24,000 chars).
     Super,
     /// Curated core automation & browser tools (~18 essential tools).
     Core,
@@ -349,7 +349,7 @@ pub async fn handle_request_with_profile(request: Value, profile: ToolProfile) -
 
     Some(match method {
         "initialize" => {
-            let mut instructions = "Tools to see and control this desktop. Prefer accessibility_tree + invoke_control for precise work; use run_task for natural-language goals. Read a window with window_state, then act on the element_index values it returned. Several deterministic actions can be sent at once with then:[{\"do\":\"<tool>\"}]: the chain stops at the first failure and returns one trace plus one fresh observation instead of a round trip per action. Check or install updates anytime via skill(action=\"update\") (dry_run:true to check only).".to_string();
+            let mut instructions = "Tools to see and control this desktop. Prefer accessibility_tree + invoke_control for precise work; use run_task for natural-language goals. Read a window with window_state, then act on the element_index values it returned. Several deterministic actions can be sent at once with then:[{\"do\":\"<tool>\"}]: the chain stops at the first failure and returns one trace plus one fresh observation instead of a round trip per action. Check or install updates anytime via skill(action=\"update\") (dry_run:true to check only). Dynamic tool catalog: `super` lists the 8 facades plus your learned high-frequency atomic tools (adapting by usage, recency and context). Any atomic tool (e.g. pointer_control, window_input, click, type_text) can ALSO be called by its exact name directly via tools/call, or via skill(action=\"invoke\", tool=\"<name>\", args={...}). Use skill(action=\"discover\", query=\"...\") or skill(action=\"recommend\", goal=\"...\") to find the best tool, check `_next_tools` in tool results for live context suggestions, and `skill(action=\"evolve\")` to consolidate learned habits.".to_string();
             if let Some(notice) = crate::updater::current_update_notice() {
                 instructions.push_str("\n[cua-hub update] ");
                 instructions.push_str(&notice.message);
@@ -358,7 +358,7 @@ pub async fn handle_request_with_profile(request: Value, profile: ToolProfile) -
                 id,
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": { "listChanged": false }, "experimental": { "cua_hub_dynamic_tools": true } },
                     "serverInfo": {
                         "name": "cua-hub",
                         "version": env!("CARGO_PKG_VERSION")
@@ -376,6 +376,9 @@ pub async fn handle_request_with_profile(request: Value, profile: ToolProfile) -
             let mut result = call_tool(tool, &params["arguments"]).await;
             if let Some(notice) = crate::updater::take_pending_mcp_notice() {
                 attach_update_notice_to_tool_result(&mut result, &notice);
+            }
+            if profile == ToolProfile::Super && super::tool_adapt::adaptive_enabled() {
+                result = super::tool_adapt::attach_next_tools(result);
             }
             success_response(id, result)
         }
@@ -1318,7 +1321,7 @@ pub(super) fn tool_defs() -> Value {
 /// Filter tool definitions according to the requested [`ToolProfile`].
 pub(super) fn tool_defs_for_profile(profile: ToolProfile) -> Value {
     if profile == ToolProfile::Super {
-        return Value::Array(super::super_tools::super_tool_defs());
+        return Value::Array(super::tool_adapt::adaptive_super_tool_defs());
     }
     let defs = tool_defs();
     if profile == ToolProfile::All {
