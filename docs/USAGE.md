@@ -99,7 +99,7 @@ cua-hub mcp-config --client codex --tools core
 
 | 参数 | 暴露工具数量 | 适用场景 |
 | :--- | :--- | :--- |
-| `--tools super`（推荐默认） | **8 个统一超级工具** | `sense` / `run_flow` / `extract` / `browser` / `skill` / `human` / `app_fast` / `raw`（schema ≤ 9000 字符），最低上下文开销，推荐日常 Agent 默认开启。 |
+| `--tools super`（推荐默认） | **8 个常驻门面 + 词频自适应原子池** | 8 门面（`sense` / `run_flow` / `extract` / `browser` / `skill` / `human` / `app_fast` / `raw`）常驻；额外直出工具由个人词频、时间衰减、上下文搭配与 App 语境自动学习决定（总 schema 预算默认 ≤24,000 字符，`CUA_HUB_SUPER_BUDGET_CHARS` 可调），顶层结果附 `_next_tools` 实时候选联想；`CUA_HUB_ADAPTIVE_TOOLS=0` 退回纯 8 工具。 |
 | `--tools core` | **18 个核心高频工具** | `run_task` / `start_task` / `task_status` / `task_cancel` / `browser_task` / `resume_task` / `capture_screen` / `window_state` / `invoke_element` / `set_element_value` / `browser_open` / `browser_state` / `browser_click` / `browser_type` / `browser_fill_form` / `browser_extract` / `browser_close` / `pointer_control`。 |
 | `--tools all`（CLI 默认） | **全部 60 个工具** | 仅在需要细粒度像素/原子工具（`drag`、`mouse_down`、`window_input`）、多标签顺序批量提取（`browser_batch_extract`）、网络/控制台环形日志或历史回放时启用。 |
 

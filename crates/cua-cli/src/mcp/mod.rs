@@ -9,6 +9,7 @@ mod flow;
 mod protocol;
 mod snapshot_spill;
 mod super_tools;
+pub(super) mod tool_adapt;
 mod tools_browser;
 mod tools_desktop;
 mod tools_task;
@@ -73,6 +74,15 @@ fn attach_standalone_dialog_note(res: &mut Value, learned: bool, drained: &[Valu
 }
 
 pub(super) async fn call_tool_single_inner(name: &str, args: &Value) -> Value {
+    // Single funnel for every executed tool (direct calls, chains, skill(invoke), facades).
+    // Boxed to keep the future type finite across skill(invoke) recursion.
+    let res = Box::pin(call_tool_single_dispatch(name, args)).await;
+    let is_err = res["isError"].as_bool().unwrap_or(false);
+    tool_adapt::record_tool_use(name, args, is_err);
+    res
+}
+
+async fn call_tool_single_dispatch(name: &str, args: &Value) -> Value {
     if let Some(res) = Box::pin(super_tools::handle_super_tool(name, args)).await {
         return res;
     }
@@ -1492,10 +1502,11 @@ mod tests {
 
     #[tokio::test]
     async fn tool_budget_guard_counts_and_schema_size() {
-        // 管控：工具只许合并/替换，不许无上限堆。新增工具突破任一上限时，
-        // 必须先合并或下线旧工具，或在 PR 中说明并同步上调本守卫。
+        // 管控：工具只许合并/替换，不许无上限堆。2026-12-29 用户拍板：super 由写死
+        // 8 工具改为“8 门面常驻 + 按词频/上下文动态调优的原子池”，个数由 schema
+        // 字符预算决定（默认 ≤24,000 字符、总数仍不超过全量目录 60），core/all 不变。
         for (profile, max_tools, max_schema_chars) in [
-            (ToolProfile::Super, 8usize, 9_000usize),
+            (ToolProfile::Super, 60usize, 24_000usize),
             (ToolProfile::Core, 18, 32_000),
             (ToolProfile::All, 60, 100_000),
         ] {
@@ -1636,7 +1647,13 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(super_names.len(), 8);
+        assert!(
+            super_names.len() >= 8 && super_names.len() <= 60,
+            "adaptive super count out of range: {}",
+            super_names.len()
+        );
+        let super_prefix: Vec<&str> = super_names.iter().take(8).copied().collect();
+        assert_eq!(super_prefix, super::super_tools::SUPER_TOOL_NAMES);
         assert!(super_names.contains(&"run_flow"));
         assert!(super_names.contains(&"sense"));
         assert!(super_names.contains(&"skill"));

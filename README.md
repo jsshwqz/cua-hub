@@ -41,7 +41,7 @@
 | :--- | :--- | :--- |
 | **极速底层热路径** | 零像素显示指标、去重截屏（`3→1`）、线程局部 UIA 复用 & 窗口直达、单次 `SendInput` 批量注入 | 桌面控件与高频键鼠操作提速 **3×～20×**，Console/MCP 后台 CPU 降 **70%+**。 |
 | **System 1/2 & 多动作浏览器** | Text-First 按需截图、`f0-N` `ref_id` 直连、单轮 4 步预测执行、可选 System 1 快慢脑 + PromptCache | 浏览器任务提速 **3×～5×**，Token 成本直降 **60%～80%**；支持 `browser_fill_form` / `browser_extract` / 8-URL 后台多标签批量提取。 |
-| **8 工具极速面 & 本地自愈 `run_flow`** | `--tools super`（8 正交超级工具，紧凑 Schema ≤9,000 字符 / 约 2.1k Tokens）+ `run_flow` 单次 1–30 步混合工作流 + 三级零 Token 本地自愈（`self_heal`） + `data/snapshots/` 大树自动落盘 | 往返次数直降 **5×～10×**，Prompt 成本省 **80%+**；控件微改版自动靠 `element_cache` / 锚点模糊匹配 / `rel_xy` 毫秒级恢复（内置高危按钮熔断守卫）。 |
+| **8 工具极速面 & 本地自愈 `run_flow`** | `--tools super`（8 正交门面常驻 + 词频/上下文自学习原子池，Schema 预算 ≤24,000 字符可调）+ `run_flow` 单次 1–30 步混合工作流 + 三级零 Token 本地自愈（`self_heal`） + `data/snapshots/` 大树自动落盘 | 往返次数直降 **5×～10×**，Prompt 成本省 **80%+**；控件微改版自动靠 `element_cache` / 锚点模糊匹配 / `rel_xy` 毫秒级恢复（内置高危按钮熔断守卫）。 |
 | **人类演示录制 → 零模型微技能** | `Ctrl+Alt+R` / 控制条 `[● 录制]/[■ 停止]` / MCP `skill(record_start/stop)` 实时采集键鼠与弹窗 UIA 语义，一键编译为带 `{{param}}` 默认值的 `run_flow` 微技能 | 人类演示 10 秒即可教会 AI 复杂行业软件宏操作；密码框自动转 `secret_env`；复跑 **0 LLM 调用、0 Token**。 |
 | **标准 Skill 与一键更新** | 原生提供 `skills/cua-hub/SKILL.md` + `.claude-plugin/plugin.json` + `cua-hub update`（`SHA256SUMS.txt` 校验） | 一套仓库兼容各大 Skill/Plugin 市场；支持 Windows `.old` 安全热替换并同步更新本机 Skill。 |
 | **可视教学光标与人机切权** | 平滑弧线轨迹（Teach Mode）+ `WDA_EXCLUDEFROMCAPTURE` AI 专属光环/波纹 + `Ctrl+Alt+M` / 控制条 `[AI 控]/[人工控]` + `pointer_control` | 人类可清晰观摩 AI 鼠标操作轨迹，且一键锁权给人类后 AI 彻底停手、绝不抢鼠标。 |
@@ -189,14 +189,18 @@ cua-hub console --bind 127.0.0.1:8787
 
 ## MCP 60 工具三档全景
 
-- **`--tools super`（推荐）**：仅暴露 **8 个高密度正交超级工具**（`sense`、`run_flow`、`extract`、`browser`、`skill`、`human`、`app_fast`、`raw`），紧凑 Schema 预算 **≤9,000 字符**（v0.4.0 实测 7,964 字符，`o200k_base` 2,060 tokens / `cl100k_base` 1,897 tokens，较 `all` 档 Schema 上下文省约 90%）。
+- **`--tools super`（推荐）**：**8 个高密度正交超级工具常驻**（`sense`、`run_flow`、`extract`、`browser`、`skill`、`human`、`app_fast`、`raw`）+ **输入法式的词频/上下文自学习原子工具池**（个数不固定，按使用频率、时间衰减、会话近期热度、动作搭配和 App/任务语境自动升降级，在 **≤24,000 字符** Schema 预算内能装多少装多少，较 `all` 的约 8.9 万字符仍省约 73% 上下文）：
+  - **实时候选联想 `_next_tools`**：每次顶层工具调用结果自动附带当前上下文最可能接下来用到的 4 个原子工具及必填参数提示——无需客户端重新拉 `tools/list` 即可实时跟随场景调整。
+  - **全量 52 原子工具永远可达**：`tools/call` 服务端不按档位拦截已知工具名，可直接点名调用；或通过 `skill(action="invoke", tool="<名>", args={...})`、`skill(action="discover", query="...")`（支持多关键词与中文同义词混合排序）、`skill(action="recommend", goal="...")` 调用。
+  - **自进化与持久化**：学习习惯跨进程增量合并落盘到 `control_prefs.json` 同目录的 `tool_usage_profile.json`（可用 `CUA_HUB_TOOL_USAGE_PATH` 指定）；`skill(action="evolve")` 立即压缩整理衰减记忆、输出晋级/降级工具与易失败工具报告。
+  - **可调开关**：`CUA_HUB_SUPER_BUDGET_CHARS`（`9,000..=80,000`，默认 `24,000`）调总预算；`CUA_HUB_ADAPTIVE_TOOLS=0` 退回固定纯 8 工具模式（Schema ≤9,000 字符）。
 - **`--tools core`**：暴露标有 **`[core]`** 的 **18 个核心平铺工具**（紧凑 Schema 实测 26,748 字符 / 约 6.1k `o200k_base` tokens）。
 - **`--tools all`（默认）**：暴露全部 **60 个工具**（紧凑 Schema 实测 88,749 字符 / 约 20.7k `o200k_base` tokens，支持 `then` 动作链、`stop_on_unchanged` 与 `CUA_HUB_MCP_TOKEN` 鉴权；注：`--tools` 只控制 `tools/list` 暴露档位以节省上下文，服务端不按档位拦截已知工具名的 `tools/call`，需要工具隔离时请在宿主客户端工具白名单配置）：
 
 <details>
 <summary><strong>点击展开全部 60 个 MCP 工具（8 Super + 52 原子工具）按层分类清单</strong></summary>
 
-#### 0. 高密度正交超级工具面（8 个，`--tools super`）
+#### 0. 高密度正交超级工具面（常驻 8 门面 + 动态原子池，`--tools super`）
 - **`sense`** `[super]`：统一 Text-First 感知（`desktop`、`window`、`browser`、`screen`），超大树自动落盘 `data/snapshots/`。
 - **`run_flow`** `[super]`：单次往返执行 1–30 步桌面/浏览器确定性工作流，支持语义选择器、`secret_env`、`background_preferred` 与三级零 Token 本地自愈（`self_heal`）。
 - **`extract`** `[super]`：零截图结构化直抽（浏览器 `tables`/`fields`/`links`/`text`/`batch`，桌面 `window_text`/`clipboard`）。

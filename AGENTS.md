@@ -55,11 +55,16 @@ change can click, type, or leak on a user's machine.
   It must exit 0. A red validator blocks the release; fix the manifest,
   do not relax the check.
 
-## 工具数量管控（2026-12-20 用户拍板）
+## 工具数量管控（2026-12-29 更新：super 改词频自适应预算池）
 
-- 三档预算：`super` ≤ 8 工具、`core` ≤ 18、`all` ≤ 60；schema 字符预算 super ≤ 9000、core ≤ 32000、all ≤ 100000（实测 0.3.2：7524 / 26649 / 88210 字符，all 档约 2.2 万 token 上下文）。
-- 新增工具准入：先证明现有 super/raw 入口做不到；突破预算必须合并或下线旧工具（一进一出），或在 PR 中说明理由并同步上调 `tool_budget_guard_counts_and_schema_size` 守卫，禁止悄悄堆工具。
-- 默认推荐 super；all 只在明确需要细粒度原子工具时开启。
+- 三档预算：
+  - `super`：**8 个核心聚合门面常驻**（`sense`、`run_flow`、`extract`、`browser`、`skill`、`human`、`app_fast`、`raw`），外加**按词频/上下文自学习的动态原子工具池**——个数不写死，由 schema 字符预算决定（默认总预算 **≤24,000 字符**，可用 `CUA_HUB_SUPER_BUDGET_CHARS` 在 `9,000..=80,000` 内调整，且总数永不超过全量目录 60）。设置 `CUA_HUB_ADAPTIVE_TOOLS=0` 可退回经典纯 8 工具固定模式。
+  - `core`：固定 ≤ 18 工具、schema ≤ 32,000 字符（平铺常用工具，不启用动态池）。
+  - `all`：全量 ≤ 60 工具、schema ≤ 100,000 字符。
+- 动态学习落盘：画像存于 `control_prefs.json` 同目录的 `tool_usage_profile.json`（可用 `CUA_HUB_TOOL_USAGE_PATH` 覆盖），含时间衰减词频、会话近期热度、工具转移搭配、App/领域上下文、目标关键词；多进程增量合并 + 原子替换落盘，I/O 失败只降级为内存学习，绝不影响工具执行。
+- 会话内实时自适应（不依赖客户端重拉 `tools/list`）：`super` 档顶层 `tools/call` 结果附带紧凑 `_next_tools` 候选联想；`skill` 提供 `discover`（关键词/中文同义 + 词频上下文混合排序）、`recommend(goal)`（按目标推荐）、`invoke`（直调任意原子工具）、`evolve`（自进化压缩整理记忆、汇报晋级/降级工具）。
+- 新增工具准入：先证明现有 super/raw 入口做不到；突破上述预算必须合并或下线旧工具（一进一出），或在 PR 中说明理由并同步上调 `tool_budget_guard_counts_and_schema_size` 守卫，禁止悄悄堆工具。
+- 默认推荐 super（兼顾低上下文与全量原子能力发现）；all 只在需要全部原子工具常驻平铺时开启。
 
 ## Gemini API 技能（无感使用，2026-12-29 王清芝定）
 
