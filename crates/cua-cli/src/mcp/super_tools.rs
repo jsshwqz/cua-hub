@@ -179,11 +179,11 @@ pub fn super_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "human",
-            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`).",
+            "description": "Control switch, cursor, HITL resume & dialog rules (`status`/`acquire`/`release`/`toggle`/`configure`/`self_test`/`resume`/`resume_chain`/`resume_task`/`annotate`/`dialog_rules`). `status` reports `operator_hold` (human physical-hotkey lock that AI cannot release via `acquire`/`toggle` — do not retry), real hotkey registration conflicts and hook health (`recommended_control_switch` + `recommended_control_switch_channel` tell which key and channel actually work; auto fallbacks Ctrl+Alt+P/K/F9 when Ctrl+Alt+M is occupied, plus CUA_HUB_CONTROL_HOTKEY=Ctrl+Alt+<A-Z|F1-F12>); `self_test` runs a safe end-to-end SendInput takeover self-test from clean AI state and restores AI ownership.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "resume", "resume_chain", "resume_task", "annotate", "dialog_rules"], "default": "status" },
+                    "action": { "type": "string", "enum": ["status", "acquire", "release", "toggle", "configure", "self_test", "resume", "resume_chain", "resume_task", "annotate", "dialog_rules"], "default": "status" },
                     "policy": { "type": "string", "enum": ["manual", "auto_yield", "unrestricted"] },
                     "motion": { "type": "string", "enum": ["smooth", "instant"] },
                     "visual_mode": { "type": "string", "enum": ["ambient", "cursor_only", "border_only", "off", "cycle"] },

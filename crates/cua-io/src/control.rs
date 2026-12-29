@@ -166,6 +166,11 @@ pub struct ControlPreferences {
     pub auto_release_after_action: bool,
     /// Shared cross-process explicit human lock (`true` = human holds desktop lease).
     pub manual_hold: bool,
+    /// Explicit human hotkey takeover flag (`true` = lock was engaged by a physical
+    /// control-switch hotkey, NOT by programmatic/MCP `release`). AI MCP `acquire`/`toggle`
+    /// must not clear this flag; only physical hotkey, tray, or bar hand-back clears it.
+    #[serde(default)]
+    pub operator_hold: bool,
     /// Shared cross-process paused flag (`true` = agent is paused).
     pub control_paused: bool,
     /// Shared cross-process stopped flag (`true` = stopped by human).
@@ -194,6 +199,7 @@ impl Default for ControlPreferences {
             click_dwell_ms: 55,
             auto_release_after_action: false,
             manual_hold: false,
+            operator_hold: false,
             control_paused: false,
             control_stopped: false,
             last_human_ms: 0,

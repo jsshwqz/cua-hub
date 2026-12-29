@@ -1733,10 +1733,90 @@ mod tests {
         // isolated temp file so nothing is written to the real user prefs file.
         let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
         cua_io::supervise::global_state().reset_running();
+        cua_io::control::refresh_prefs_if_disk_changed();
         match prev_prefs_path {
             Some(v) => std::env::set_var("CUA_HUB_PREFS_PATH", v),
             None => std::env::remove_var("CUA_HUB_PREFS_PATH"),
         }
+        cua_io::control::refresh_prefs_if_disk_changed();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcp_acquire_and_toggle_cannot_steal_operator_hotkey_lock() {
+        let _guard = TEST_GLOBAL_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-mcp-operator-lock-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let prev_prefs_path = std::env::var_os("CUA_HUB_PREFS_PATH");
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        cua_io::control::refresh_prefs_if_disk_changed();
+        cua_io::supervise::global_state().reset_running();
+        let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
+
+        // Legacy programmatic release -> acquire remains intact.
+        let rel = call_tool_single("pointer_control", &json!({ "action": "release" })).await;
+        assert_ne!(rel["isError"], true);
+        let acq = call_tool_single("pointer_control", &json!({ "action": "acquire" })).await;
+        assert_ne!(acq["isError"], true);
+        let acq_json: Value =
+            serde_json::from_str(acq["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(acq_json["manual_hold"], false);
+        assert_eq!(acq_json["operator_hold"], false);
+
+        // Human presses physical takeover hotkey -> operator_hold = true.
+        assert_eq!(
+            cua_io::supervise::handle_control_switch_hotkey(),
+            cua_io::control::ControlOwner::Human
+        );
+        assert!(cua_io::supervise::is_operator_hold());
+
+        // AI tries acquire and toggle over MCP -> both refused, lock untouched.
+        let steal_acq = call_tool_single("pointer_control", &json!({ "action": "acquire" })).await;
+        assert_eq!(steal_acq["isError"], true, "{steal_acq}");
+        let steal_text = steal_acq["content"][0]["text"].as_str().unwrap_or("");
+        assert!(steal_text.contains("operator_hold=true"), "{steal_text}");
+        let steal_toggle =
+            call_tool_single("pointer_control", &json!({ "action": "toggle" })).await;
+        assert_eq!(steal_toggle["isError"], true, "{steal_toggle}");
+
+        let st = call_tool_single("pointer_control", &json!({ "action": "status" })).await;
+        let st_json: Value =
+            serde_json::from_str(st["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(st_json["owner"], "human");
+        assert_eq!(st_json["manual_hold"], true);
+        assert_eq!(st_json["operator_hold"], true);
+
+        // Self-test also refuses to run and never unlocks a human-held lock.
+        let self_t = call_tool_single("pointer_control", &json!({ "action": "self_test" })).await;
+        let st_self: Value =
+            serde_json::from_str(self_t["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(st_self["ok"], false);
+        #[cfg(windows)]
+        assert_eq!(st_self["refused"], true);
+        assert!(cua_io::supervise::is_manual_hold());
+        assert!(cua_io::supervise::is_operator_hold());
+
+        // Human presses physical hotkey again to hand control back (after dedupe window).
+        std::thread::sleep(std::time::Duration::from_millis(380));
+        assert_eq!(
+            cua_io::supervise::handle_control_switch_hotkey(),
+            cua_io::control::ControlOwner::Agent
+        );
+        assert!(!cua_io::supervise::is_operator_hold());
+        assert!(!cua_io::supervise::is_manual_hold());
+
+        // Clean up in isolated temp prefs before restoring previous env.
+        let _ = cua_io::supervise::set_owner(cua_io::control::ControlOwner::Agent);
+        cua_io::supervise::global_state().reset_running();
+        cua_io::control::refresh_prefs_if_disk_changed();
+        match prev_prefs_path {
+            Some(v) => std::env::set_var("CUA_HUB_PREFS_PATH", v),
+            None => std::env::remove_var("CUA_HUB_PREFS_PATH"),
+        }
+        cua_io::control::refresh_prefs_if_disk_changed();
         let _ = std::fs::remove_file(&tmp);
     }
 

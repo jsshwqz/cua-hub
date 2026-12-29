@@ -516,6 +516,52 @@ fn send_unicode_batch_windows(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Sends a real human-like `Ctrl+Alt+<key>` chord through Win32 `SendInput`, stamping
+/// every keyboard event with a one-time self-test cookie in `dwExtraInfo`.
+///
+/// Used exclusively by `supervise::run_self_test` (`pointer_control`/`human`
+/// `action="self_test"`) so cua-hub's own `WH_KEYBOARD_LL` hook can tell this explicit
+/// self-test apart from normal agent typing (`dwExtraInfo == 0`), which stays ignored.
+#[cfg(windows)]
+pub(crate) fn send_self_test_control_chord(vk: u16, cookie: u64) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY, VK_CONTROL, VK_MENU,
+    };
+
+    let send_one = |code: u16, flags: KEYBD_EVENT_FLAGS| -> Result<()> {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(code),
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: cookie as usize,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        if sent != 1 {
+            return Err(Error::Input(format!(
+                "self-test SendInput failed for vk {code:#x}: dispatched {sent}/1"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        Ok(())
+    };
+
+    let none = KEYBD_EVENT_FLAGS(0);
+    send_one(VK_CONTROL.0, none)?;
+    send_one(VK_MENU.0, none)?;
+    send_one(vk, none)?;
+    send_one(vk, KEYEVENTF_KEYUP)?;
+    send_one(VK_MENU.0, KEYEVENTF_KEYUP)?;
+    send_one(VK_CONTROL.0, KEYEVENTF_KEYUP)?;
+    Ok(())
+}
+
 /// Common interface for keyboard, mouse button, and pointer movement injection.
 pub trait InputDevice {
     fn send_key(&mut self, key: Key, direction: Direction) -> Result<()>;

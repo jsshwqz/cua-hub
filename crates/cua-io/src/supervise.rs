@@ -233,8 +233,11 @@ pub fn ensure_for_input() -> Option<Arc<Supervision>> {
         return Some(existing);
     }
     // --no-supervise only keeps the legacy bar hidden; human-input hooks and manual hotkeys
-    // must remain live so the operator can always seize the mouse back from AI.
-    if !supervise_env_enabled() || control::current_policy() == ControlPolicy::Unrestricted {
+    // must remain live so the operator can always seize the mouse back from AI — in EVERY
+    // policy, including `Unrestricted`. Under `Unrestricted` the InputOnly mount keeps the
+    // bar hidden and `supervision_enabled()` stays false (no automatic physical preemption),
+    // while manual hotkeys (`Ctrl+Alt+M` / `Ctrl+Alt+P`) and `manual_hold` gates stay live.
+    if !supervise_env_enabled() {
         return None;
     }
     #[cfg(windows)]
@@ -284,7 +287,22 @@ pub fn is_manual_hold() -> bool {
     global_state().is_manual_hold()
 }
 
+/// True when the human explicitly locked input via a physical control-switch hotkey.
+/// Synchronized via shared `control_prefs.json` (`operator_hold`) so MCP processes
+/// can refuse to unlock a lock they did not create.
+pub fn is_operator_hold() -> bool {
+    let _g = lock_lease_local();
+    sync_global_from_prefs_locked();
+    control::current_prefs().operator_hold
+}
+
 pub fn set_owner(owner: ControlOwner) -> ControlOwner {
+    // Programmatic/UI hand-back always clears operator_hold. Only the physical
+    // hotkey entry (`handle_control_switch_hotkey`) passes `operator_hold = true`.
+    set_owner_with_operator(owner, false)
+}
+
+fn set_owner_with_operator(owner: ControlOwner, operator_hold: bool) -> ControlOwner {
     {
         let _g = lock_lease_local();
         let state = global_state();
@@ -310,7 +328,7 @@ pub fn set_owner(owner: ControlOwner) -> ControlOwner {
         }
         // Persist while still holding the lease lock so a concurrent sync timer cannot
         // observe stale disk state and overwrite our fresh local state before write.
-        force_persist_global_lease_locked();
+        persist_global_lease_locked_mode(true, Some(operator_hold));
     }
     if owner == ControlOwner::Human {
         hide_cursor_overlay();
@@ -479,7 +497,7 @@ fn sync_global_from_prefs_locked() {
     );
 }
 
-fn persist_global_lease_locked_mode(force: bool) {
+fn persist_global_lease_locked_mode(force: bool, operator_hold_override: Option<bool>) {
     let st = global_state();
     let mh = st.is_manual_hold();
     let paused = st.is_paused();
@@ -494,7 +512,7 @@ fn persist_global_lease_locked_mode(force: bool) {
             .unwrap_or_else(|p| p.into_inner());
         g.as_ref() == Some(&key)
     };
-    if force || !already_synced {
+    if force || operator_hold_override.is_some() || !already_synced {
         let last_human_ms = st.last_human_ms();
         control::update_prefs(
             move |p| {
@@ -502,6 +520,9 @@ fn persist_global_lease_locked_mode(force: bool) {
                 p.control_paused = paused;
                 p.control_stopped = stopped;
                 p.handback_until_ms = grace_until;
+                if let Some(oh) = operator_hold_override {
+                    p.operator_hold = oh;
+                }
                 if last_human_ms > p.last_human_ms {
                     p.last_human_ms = last_human_ms;
                 }
@@ -513,11 +534,11 @@ fn persist_global_lease_locked_mode(force: bool) {
 }
 
 fn persist_global_lease_locked() {
-    persist_global_lease_locked_mode(false);
+    persist_global_lease_locked_mode(false, None);
 }
 
 fn force_persist_global_lease_locked() {
-    persist_global_lease_locked_mode(true);
+    persist_global_lease_locked_mode(true, None);
 }
 
 pub fn sync_global_from_prefs() {
@@ -672,9 +693,12 @@ fn run_deduped_hotkey(key: &str, f: impl FnOnce()) {
 pub fn handle_control_switch_hotkey() -> ControlOwner {
     run_deduped_hotkey("control_switch", || {
         if current_owner() == ControlOwner::Human {
-            set_owner(ControlOwner::Agent);
+            // Human pressed the control-switch hotkey again to hand back to AI.
+            set_owner_with_operator(ControlOwner::Agent, false);
         } else {
-            set_owner(ControlOwner::Human);
+            // Human pressed a physical takeover hotkey -> engage operator_hold so
+            // AI-initiated MCP acquire/toggle cannot silently unlock it.
+            set_owner_with_operator(ControlOwner::Human, true);
         }
     });
     current_owner()
@@ -753,19 +777,30 @@ pub fn is_hub_active() -> bool {
 
 /// Gate checked before agent input injection to guarantee AI and human never fight over input.
 pub fn check_agent_control() -> Result<()> {
-    if control::current_policy() == ControlPolicy::Unrestricted {
-        return Ok(());
-    }
+    let unrestricted = control::current_policy() == ControlPolicy::Unrestricted;
     sync_global_from_prefs();
     let state = global_state();
     if state.is_stopped() {
         return Err(Error::Input(
-            "control_stopped_by_human: supervision was stopped by human takeover; reset task or call pointer_control(action=\"acquire\")".into(),
+            "control_stopped_by_human: supervision was stopped by human takeover. Stop issuing input and do not loop retries; wait for human hand-back via hotkey or [交还AI]/tray".into(),
         ));
     }
-    if state.is_paused() {
+    // Human's explicit manual hold (Ctrl+Alt+M / fallbacks P, K, F9 / custom) is an escape
+    // hatch and must block AI in EVERY policy (including `Unrestricted`). `Unrestricted`
+    // only relaxes automatic (non-manual-hold) `PAUSED` states.
+    if state.is_manual_hold() {
+        if control::current_prefs().operator_hold {
+            return Err(Error::Input(
+                "control_held_by_human: human locked input via physical hotkey (operator_hold=true). AI is forbidden from calling pointer_control(acquire/toggle) — do NOT retry input. Tell the human to hand back via hotkey or [交还AI]/tray button".into(),
+            ));
+        }
         return Err(Error::Input(
-            "control_held_by_human: human holds desktop input control; click [交还AI]/[切人工], press Ctrl+Alt+M, or call pointer_control(action=\"acquire\")".into(),
+            "control_held_by_human: human holds desktop input control; click [交还AI]/[切人工], press Ctrl+Alt+M (or fallback Ctrl+Alt+P/K/F9), or if this was an AI-initiated release call pointer_control(action=\"acquire\")".into(),
+        ));
+    }
+    if !unrestricted && state.is_paused() {
+        return Err(Error::Input(
+            "control_held_by_human: human input detected (auto-yield pause); pause briefly before next action, click [交还AI], press Ctrl+Alt+M (or fallback Ctrl+Alt+P/K/F9), or call pointer_control(action=\"acquire\")".into(),
         ));
     }
     Ok(())
@@ -773,12 +808,128 @@ pub fn check_agent_control() -> Result<()> {
 
 /// Fast non-blocking check used mid-glide to abort smooth motion immediately on human takeover.
 pub fn is_agent_interrupted() -> bool {
-    if control::current_policy() == ControlPolicy::Unrestricted {
-        return false;
-    }
+    let unrestricted = control::current_policy() == ControlPolicy::Unrestricted;
     sync_global_from_prefs();
     let state = global_state();
-    state.is_paused() || state.is_stopped()
+    state.is_stopped() || state.is_manual_hold() || (!unrestricted && state.is_paused())
+}
+
+/// Runs an end-to-end human-takeover self-test using real `SendInput` keystrokes stamped
+/// with a one-time cookie, so AI can verify the hook -> pump -> state-machine chain itself
+/// without breaking the human-lock security model.
+///
+/// Safety rules:
+/// - Refuses to run unless AI currently holds a clean `RUNNING` lease (never unlocks
+///   a human manual_hold, pause, or stop).
+/// - Immediately disarms the one-shot cookie once keystrokes are dispatched.
+/// - Restores `ControlOwner::Agent` and releases any leftover modifier state afterwards.
+pub fn run_self_test() -> serde_json::Value {
+    #[cfg(not(windows))]
+    {
+        serde_json::json!({
+            "ok": false,
+            "action": "self_test",
+            "supported": false,
+            "message": "self_test requires Windows low-level keyboard hooks",
+        })
+    }
+    #[cfg(windows)]
+    {
+        run_self_test_windows()
+    }
+}
+
+#[cfg(windows)]
+fn run_self_test_windows() -> serde_json::Value {
+    use serde_json::json;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    // Make sure the hook + hotkey pump is mounted (InputOnly hides the bar; Unrestricted
+    // keeps automatic preemption off while manual hotkeys and manual_hold gates stay live).
+    let _ = ensure_for_input();
+    let owner_before = current_owner();
+    let before_hold = is_manual_hold();
+    let before_paused = global_state().is_paused();
+    let before_stopped = global_state().is_stopped();
+    let hooks_ok = global_state().hooks_healthy();
+
+    if before_hold || before_paused || before_stopped || owner_before != ControlOwner::Agent {
+        return json!({
+            "ok": false,
+            "action": "self_test",
+            "supported": true,
+            "refused": true,
+            "reason": "not_in_clean_agent_state",
+            "message": "self_test only runs when AI holds a clean RUNNING lease so it never unlocks a human-held lock; call it while AI owns input",
+            "owner_before": owner_before.as_str(),
+            "manual_hold": before_hold,
+            "hooks_healthy": hooks_ok,
+            "hotkey_health": crate::takeover::control_switch_hotkey_report(hooks_ok),
+        });
+    }
+    if !hooks_ok {
+        return json!({
+            "ok": false,
+            "action": "self_test",
+            "supported": true,
+            "reason": "hooks_degraded",
+            "hooks_healthy": false,
+            "hotkey_health": crate::takeover::control_switch_hotkey_report(false),
+        });
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let cookie = (nanos ^ (u64::from(std::process::id()) << 20) ^ 0x5E1F_7E57_C0DE_4242).max(1);
+
+    let start = Instant::now();
+    let mut send_error: Option<String> = None;
+    if crate::takeover::arm_self_test_cookie(cookie) {
+        if let Err(e) = crate::input::send_self_test_control_chord(0x4D, cookie) {
+            send_error = Some(e.to_string());
+        }
+    } else {
+        send_error = Some("failed to arm self-test cookie".to_string());
+    }
+    crate::takeover::disarm_self_test_cookie();
+
+    // Poll for the pump thread to apply the switch to Human/manual_hold (up to 2s).
+    let mut manual_hold_observed = false;
+    let mut owner_after_press = owner_before;
+    while start.elapsed() < Duration::from_millis(2000) {
+        if is_manual_hold() {
+            manual_hold_observed = true;
+            owner_after_press = current_owner();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Restore pre-test AI ownership no matter what, and clear any stray modifiers.
+    set_owner(ControlOwner::Agent);
+    crate::takeover::nudge_modifier_release();
+    let restored_owner = current_owner();
+    let state_restored = !is_manual_hold() && restored_owner == ControlOwner::Agent;
+    let ok = manual_hold_observed && state_restored && send_error.is_none();
+
+    json!({
+        "ok": ok,
+        "action": "self_test",
+        "supported": true,
+        "combo_sent": "Ctrl+Alt+M",
+        "method": "SendInput chord with one-time self-test cookie -> real WH_KEYBOARD_LL hook -> pump -> state machine",
+        "owner_before": owner_before.as_str(),
+        "manual_hold_after_press": manual_hold_observed,
+        "owner_after_press": owner_after_press.as_str(),
+        "owner_after_restore": restored_owner.as_str(),
+        "state_restored": state_restored,
+        "elapsed_ms": start.elapsed().as_millis(),
+        "send_error": send_error,
+        "hooks_healthy": hooks_ok,
+        "hotkey_health": crate::takeover::control_switch_hotkey_report(hooks_ok),
+    })
 }
 
 pub fn refresh_bar() {
@@ -1280,11 +1431,15 @@ mod tests {
     }
 
     #[test]
-    fn control_lease_blocks_agent_when_human_and_respects_unrestricted() {
+    fn control_lease_blocks_agent_when_human_and_keeps_manual_hold_escape_in_unrestricted() {
         let _guard = control::tests::TEST_CONTROL_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let tmp = std::env::temp_dir().join("cua-hub-test-supervise-prefs.json");
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-supervise-prefs-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
         std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
         control::reset_for_tests();
         global_state().reset_running();
@@ -1295,12 +1450,48 @@ mod tests {
         let err = check_agent_control().unwrap_err().to_string();
         assert!(err.contains("control_held_by_human"), "{err}");
 
-        // Unrestricted policy bypasses the gate even if paused.
-        control::update_prefs(|p| p.policy = ControlPolicy::Unrestricted, false);
-        assert!(check_agent_control().is_ok());
+        // Unrestricted policy relaxes only automatic (non-manual-hold) pauses: an explicit
+        // human manual_hold and an explicit human STOP must still gate AI input so the human
+        // escape hatch can never be bypassed by policy.
+        control::update_prefs(|p| p.policy = ControlPolicy::Unrestricted, true);
+        assert!(is_manual_hold());
+        assert!(
+            check_agent_control().is_err(),
+            "Unrestricted must NOT bypass explicit manual_hold"
+        );
+        assert!(
+            is_agent_interrupted(),
+            "in-flight motion must abort on explicit human hold even in Unrestricted"
+        );
 
-        // Switching back to ManualSwitch re-enforces gate until Agent reacquires.
-        control::update_prefs(|p| p.policy = ControlPolicy::ManualSwitch, false);
+        // Non-manual-hold automatic PAUSED is relaxed under Unrestricted, but STOP is not.
+        control::update_prefs(
+            |p| {
+                p.manual_hold = false;
+                p.control_paused = true;
+                p.control_stopped = false;
+            },
+            true,
+        );
+        assert!(check_agent_control().is_ok());
+        assert!(!is_agent_interrupted());
+        control::update_prefs(
+            |p| {
+                p.control_stopped = true;
+            },
+            true,
+        );
+        assert!(check_agent_control().is_err());
+        assert!(is_agent_interrupted());
+
+        // Switching back to ManualSwitch re-enforces gate on ordinary pause until Agent reacquires.
+        control::update_prefs(
+            |p| {
+                p.policy = ControlPolicy::ManualSwitch;
+                p.control_stopped = false;
+            },
+            true,
+        );
         assert!(check_agent_control().is_err());
         assert_eq!(set_owner(ControlOwner::Agent), ControlOwner::Agent);
         assert!(check_agent_control().is_ok());
@@ -1362,6 +1553,60 @@ mod tests {
         global_state().reset_running();
         control::reset_for_tests();
         // Keep CUA_HUB_PREFS_PATH pointed at a throwaway file (never user's real prefs).
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn operator_hold_engages_only_from_physical_hotkey_and_clears_on_handback() {
+        let _guard = control::tests::TEST_CONTROL_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "cua-hub-test-operator-hold-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("CUA_HUB_PREFS_PATH", &tmp);
+        control::reset_for_tests();
+        global_state().reset_running();
+        set_owner(ControlOwner::Agent);
+        assert!(!is_operator_hold());
+
+        // 1) Programmatic release (what MCP `release` calls) does NOT set operator_hold.
+        set_owner(ControlOwner::Human);
+        assert!(is_manual_hold());
+        assert!(!is_operator_hold());
+        set_owner(ControlOwner::Agent);
+        assert!(!is_manual_hold());
+
+        // 2) Physical hotkey switch to Human sets manual_hold AND operator_hold on disk.
+        assert_eq!(handle_control_switch_hotkey(), ControlOwner::Human);
+        assert!(is_manual_hold());
+        assert!(is_operator_hold());
+
+        // Simulate a fresh process RAM state -> syncs from shared prefs file.
+        global_state().reset_running();
+        assert!(
+            is_operator_hold(),
+            "operator_hold must survive cross-process prefs sync"
+        );
+        assert!(is_manual_hold());
+        let err = check_agent_control().unwrap_err().to_string();
+        assert!(err.contains("control_held_by_human"), "{err}");
+        assert!(err.contains("operator_hold=true"), "{err}");
+        assert!(err.contains("forbidden"), "{err}");
+
+        // 3) Human hands back via bar / tray (internal set_owner(Agent)): clears operator_hold.
+        set_owner(ControlOwner::Agent);
+        assert_eq!(current_owner(), ControlOwner::Agent);
+        assert!(!is_operator_hold());
+        assert!(!is_manual_hold());
+        assert!(check_agent_control().is_ok());
+
+        // Clean up while still pointed at isolated temp prefs.
+        set_owner(ControlOwner::Agent);
+        global_state().reset_running();
+        control::reset_for_tests();
         let _ = std::fs::remove_file(&tmp);
     }
 
