@@ -60,3 +60,11 @@ change can click, type, or leak on a user's machine.
 - 三档预算：`super` ≤ 8 工具、`core` ≤ 18、`all` ≤ 60；schema 字符预算 super ≤ 9000、core ≤ 32000、all ≤ 100000（实测 0.3.2：7524 / 26649 / 88210 字符，all 档约 2.2 万 token 上下文）。
 - 新增工具准入：先证明现有 super/raw 入口做不到；突破预算必须合并或下线旧工具（一进一出），或在 PR 中说明理由并同步上调 `tool_budget_guard_counts_and_schema_size` 守卫，禁止悄悄堆工具。
 - 默认推荐 super；all 只在明确需要细粒度原子工具时开启。
+
+## Gemini API 技能（无感使用，2026-12-29 王清芝定）
+
+凡任务涉及调用 Gemini API、接哈吉米、函数调用、结构化输出、嵌入/RAG、
+图像/转写/TTS、Decisions API 或托管 Agent，开工前先读自有技能
+`https://github.com/jsshwqz/gemini-api-skill` 的
+`skills/gemini-api-own/SKILL.md` 并照着做，不等用户指定。
+技能更新走该仓库的分支+PR 规则，不直推其 main。
