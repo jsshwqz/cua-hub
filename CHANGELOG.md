@@ -6,6 +6,17 @@
 
 ## Unreleased
 
+## 0.4.6 — 2026-12-30
+
+> **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本将 `super` 档由固定 8 工具升级为“8 常驻门面 + 输入法式自适应动态原子池”（默认 schema 预算 ≤24,000 字符），并配套桥接 `mcp-web-bridge v0.2.0` 动态透传能力（PR #151）。
+
+- **输入法式词频/上下文学习引擎（`mcp/tool_adapt.rs`）**：本地毫秒级离线学习，不在热路径调用网络模型。综合长期半衰期衰减词频与成功率质量系数、会话位置衰减近期动量、纯原子工具搭配转移（忽略 `skill` 等外层门面，避免假转移边）、当前 App 与工具领域上下文桶、任务目标关键词（30 分钟半衰期）及温和冷启动先验，对原子工具实时打分排序。
+- **动态工具池（`tools/list`）**：`super` 档前 8 个仍为常驻门面（基础 schema 仍 ≤9,000 字符），其后按排序在 `CUA_HUB_SUPER_BUDGET_CHARS`（默认 `24,000`，可调范围 `9,000..=80,000`）总字符预算内贪心装入原子工具；个数完全由预算决定不写死，过大 schema 自动跳过不阻塞后续较小工具。
+- **实时 `_next_tools` 候选联想**：`super` 档顶层 `tools/call` 结果自动附带 4 个最可能的下一步工具候选（含工具名、推荐理由 `why`、必填参数提示 `req` 与调用方式 `call`），无需重拉 `tools/list` 即可在会话中途感知习惯与上下文变化。
+- **`skill` 智能目录与自进化**：`discover` 升级为混合检索（驼峰/下划线分词、轻量词干归一、中文同义词表与词频上下文加权，支持多词与中文检索如“截图”“后台输入”）；新增 `recommend`（按自然语言目标推荐工具与必填参数）和 `evolve`（压缩衰减记忆、立即持久化并报告相对上次直出池晋级/降级的工具、Top 使用习惯与高失败率工具）。
+- **跨进程画像持久化与降级安全**：画像默认存于 `control_prefs.json` 同目录 `tool_usage_profile.json`（可用 `CUA_HUB_TOOL_USAGE_PATH` 覆盖），多进程并发采用增量 delta read-merge-write + 临时文件原子替换（失败有界重试/原地写兜底），2 秒节流刷盘；任何磁盘 I/O 异常只降级为内存学习，绝不阻断工具执行。设 `CUA_HUB_ADAPTIVE_TOOLS=0` 可退回固定 8 工具行为。
+- **协议能力声明与网页桥接协同**：`initialize` 在 `capabilities.experimental` 声明 `cua_hub_dynamic_tools: true` 并补全动态工具目录说明；配套 `mcp-web-bridge v0.2.0` 对已声明该能力的后端透传路由表未列出的原子工具（非动态后端行为不变），并在 `/prompt` 中加入动态目录规则、`format_type` 对长枚举输出前 8 项预览。内置 `SKILL.md`、README、USAGE 与预算守卫同步更新（`core` 18 / `all` 60 不变）。
+
 ## 0.4.5 — 2026-12-29
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本聚焦人工接管租约可靠性二次加固（修复重启后物理热键失效、瞬时读失败误解人工锁与 Windows 静默摘钩，零新增 MCP 工具，严格维持 `8 Super / 18 Core / 60 All` 预算），对应（PR #149）。

@@ -1,8 +1,8 @@
-# cua-hub 完整使用手册 (v0.4.5)
+# cua-hub 完整使用手册 (v0.4.6)
 
 本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
-> **发布状态声明（2026-12-29）**：`v0.4.5` 通过 GitHub Releases 分发，运行 `cua-hub update` 或下载 GitHub Releases 压缩包即可升级。升级到 `v0.4.5+` 后启用租约读写容错、跨重启时钟时间戳清洗、静默摘钩看门狗与 `lease_health`/`hook_liveness` 接管诊断；自 `v0.4.4` 起启用全策略（含 `unrestricted`）人工接管硬门禁、输入钩子回调瘦身与热键健康如实上报（`hotkey_health`）、`Ctrl+Alt+M` 冲突时备用热键池（`Ctrl+Alt+P`/`K`/`F9`）与 `CUA_HUB_CONTROL_HOTKEY` 自定义、`operator_hold` 防 AI 偷解人工锁、`human`/`pointer_control` 的 `self_test` 拟人自测，以及纯 ASCII 中文输入法防串字、`focus_window` 前台真值回读、`window_state` 快照主按钮保留与 `sense` 参数别名容错。npm 与 Official MCP Registry 当前仍提供 `v0.4.1`，待手动同步后更新。
+> **发布状态声明（2026-12-30）**：`v0.4.6` 通过 GitHub Releases 分发，运行 `cua-hub update` 或下载 GitHub Releases 压缩包即可升级。`super` 档升级为 8 常驻门面 + 输入法式自适应原子工具池（默认预算 `CUA_HUB_SUPER_BUDGET_CHARS=24,000`）与 `_next_tools` 实时联想，支持 `skill(discover/recommend/invoke/evolve)` 动态检索与自进化。npm 与 Official MCP Registry 当前仍提供 `v0.4.1`，待手动同步后更新。
 
 ---
 
@@ -24,9 +24,9 @@
 
 前往 [Releases 页面](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应平台压缩包并加入系统 `PATH`：
 
-- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.4.5.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
-- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.4.5.tar.gz` → `tar -xzf cua-hub-linux-x64-0.4.5.tar.gz && sudo mv cua-hub /usr/local/bin/`
-- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.4.5.tar.gz` 或 `cua-hub-macos-x64-0.4.5.tar.gz`
+- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.4.6.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
+- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.4.6.tar.gz` → `tar -xzf cua-hub-linux-x64-0.4.6.tar.gz && sudo mv cua-hub /usr/local/bin/`
+- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.4.6.tar.gz` 或 `cua-hub-macos-x64-0.4.6.tar.gz`
 
 ### 一键本地自更新与标准 Skill 同步 (`update`)
 
