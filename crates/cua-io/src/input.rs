@@ -209,6 +209,22 @@ pub fn apply(action: &Action, scale: f32) -> Result<()> {
             })?;
         }
         Action::Type { text, interval_ms } => {
+            // Pure-ASCII bursts (URLs like `edge://...`, paths, commands) must land
+            // as literal characters, never as phonetic pinyin in an open CJK IME.
+            // Primary defense: inject UTF-16 code units via `KEYEVENTF_UNICODE`
+            // (`wVk = 0`) so letters and `:` never pass through VkKeyScan virtual
+            // keys / Shift chords that TSF pinyin intercepts (MS Pinyin converts
+            // VkKeyScan bursts like `edge` into `须敷` and `:` into full-width `：`).
+            // Secondary best-effort: `ImeAsciiGuard` lowers IMM32 open status where
+            // an HIMC is reachable. Non-ASCII text (intended Chinese) is untouched.
+            #[cfg(windows)]
+            if text_needs_ime_bypass(text) {
+                let _ime_guard = ImeAsciiGuard::engage();
+                let unicode_ok = send_ascii_unicode_paced_windows(text, *interval_ms).is_ok();
+                if unicode_ok {
+                    return Ok(());
+                }
+            }
             if !try_batch_unicode_type(text, *interval_ms)? {
                 // Qt/FreeCAD and some industrial apps ignore Unicode key events for
                 // characters that need Shift (uppercase, (), {}, quotes...). Send
@@ -426,6 +442,44 @@ fn try_batch_unicode_type(text: &str, interval_ms: u64) -> Result<bool> {
 }
 
 #[cfg(windows)]
+fn send_ascii_unicode_paced_windows(text: &str, interval_ms: u64) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        VIRTUAL_KEY,
+    };
+
+    let pause = Duration::from_millis(interval_ms.clamp(2, 25));
+    for ch in text.chars() {
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(2);
+        for unit in ch.encode_utf16(&mut [0u16; 2]) {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: *unit,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(Error::Input(format!(
+                "ASCII Unicode SendInput dispatched {sent}/{} events",
+                inputs.len()
+            )));
+        }
+        std::thread::sleep(pause);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn send_unicode_batch_windows(text: &str) -> Result<()> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -568,6 +622,158 @@ impl<'a, D: InputDevice> Drop for InputGuard<'a, D> {
                 HeldInput::Key(k) => self.device.send_key(k, Direction::Release),
                 HeldInput::Button(b) => self.device.send_button(b, Direction::Release),
             };
+        }
+    }
+}
+
+/// Decide whether a typing burst must bypass an active CJK IME composition mode.
+///
+/// Pure-ASCII bursts that contain letters (URLs like `edge://...`, file paths,
+/// shell commands, identifiers) are always intended to land as Latin characters,
+/// never as phonetic pinyin candidates. Text containing non-ASCII characters
+/// (e.g. Chinese prose or mixed pinyin) is left untouched so intentional Chinese
+/// input keeps working.
+pub fn text_needs_ime_bypass(text: &str) -> bool {
+    !text.is_empty() && text.is_ascii() && text.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn is_mask_char(ch: char) -> bool {
+    matches!(ch, '*' | '•' | '●' | '∙')
+}
+
+/// Truthful post-check for `type`: did a pure-ASCII burst produce text that could
+/// not have come from direct Latin keystrokes (e.g. Chinese candidate characters
+/// or full-width punctuation from an IME, or most letters swallowed by a candidate
+/// window)?
+///
+/// Masked password fields (`•`, `*`) are explicitly excluded so masked readback
+/// never triggers a false positive. Returns `false` whenever the field's text
+/// cannot be read back, because unknown is not evidence of failure.
+pub fn ascii_input_was_ime_corrupted(
+    text: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> bool {
+    if !text_needs_ime_bypass(text) {
+        return false;
+    }
+    let Some(after) = after else {
+        return false;
+    };
+
+    let delta = match before {
+        Some(prev) if !prev.is_empty() && after.starts_with(prev) => &after[prev.len()..],
+        _ => {
+            // Insertion into the middle or full-field replacement: compare the tail
+            // window (wide enough for the burst plus minor completion noise).
+            let keep_chars = text.chars().count().saturating_add(12);
+            let total = after.chars().count();
+            let skip = total.saturating_sub(keep_chars);
+            let start_byte = after
+                .char_indices()
+                .nth(skip)
+                .map(|(idx, _)| idx)
+                .unwrap_or(after.len());
+            &after[start_byte..]
+        }
+    };
+
+    // 1) Non-ASCII characters (Han characters, full-width `：`/`／` punctuation,
+    //    curly quotes) appearing in the delta of a pure-ASCII burst.
+    let unexpected_non_ascii = delta
+        .chars()
+        .any(|c| !c.is_ascii() && !is_mask_char(c) && !c.is_whitespace());
+    if unexpected_non_ascii {
+        return true;
+    }
+
+    // 2) Most letters vanished into a candidate popup that got cancelled: the
+    //    burst was ASCII-only and non-empty, yet almost nothing landed.
+    let typed_len = text.chars().count();
+    // Masked bullets (`•`, `*`) still count as landed characters for length checks.
+    let landed_visible = delta.chars().filter(|c| !c.is_whitespace()).count();
+    let expected_visible = text.chars().filter(|c| !c.is_whitespace()).count();
+    typed_len >= 4 && expected_visible >= 4 && landed_visible * 2 < expected_visible
+}
+
+#[cfg(windows)]
+struct ImeAsciiGuard {
+    hwnd: windows::Win32::Foundation::HWND,
+    himc: windows::Win32::UI::Input::Ime::HIMC,
+    switched: bool,
+}
+
+#[cfg(windows)]
+impl ImeAsciiGuard {
+    fn inactive() -> Self {
+        Self {
+            hwnd: windows::Win32::Foundation::HWND::default(),
+            himc: windows::Win32::UI::Input::Ime::HIMC::default(),
+            switched: false,
+        }
+    }
+
+    fn engage() -> Self {
+        use windows::Win32::UI::Input::Ime::{
+            ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetOpenStatus,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+        };
+
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return Self::inactive();
+            }
+            // GetFocus() is thread-local and returns NULL from another process.
+            // GetGUIThreadInfo resolves the real keyboard-focus HWND of the
+            // foreground thread so we target the correct IME input context.
+            let tid = GetWindowThreadProcessId(fg, None);
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let target = if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndFocus.0.is_null()
+            {
+                info.hwndFocus
+            } else {
+                fg
+            };
+            let himc = ImmGetContext(target);
+            if himc.0.is_null() {
+                return Self::inactive();
+            }
+            if !ImmGetOpenStatus(himc).as_bool() {
+                let _ = ImmReleaseContext(target, himc);
+                return Self::inactive();
+            }
+            if !ImmSetOpenStatus(himc, false).as_bool() {
+                let _ = ImmReleaseContext(target, himc);
+                return Self::inactive();
+            }
+            Self {
+                hwnd: target,
+                himc,
+                switched: true,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ImeAsciiGuard {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Input::Ime::{ImmReleaseContext, ImmSetOpenStatus};
+        unsafe {
+            if self.switched {
+                // Restore the user's original Chinese-input mode so we never leave
+                // their IME silently switched to English after an automation step.
+                let _ = ImmSetOpenStatus(self.himc, true);
+            }
+            if !self.himc.0.is_null() {
+                let _ = ImmReleaseContext(self.hwnd, self.himc);
+            }
         }
     }
 }
@@ -932,6 +1138,71 @@ mod tests {
         control::reset_for_tests();
         std::env::remove_var("CUA_HUB_PREFS_PATH");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ime_bypass_only_targets_pure_ascii_bursts() {
+        assert!(text_needs_ime_bypass("edge://extensions"));
+        assert!(text_needs_ime_bypass("D:\\mcp-web-bridge\\extension"));
+        assert!(text_needs_ime_bypass("hello world"));
+        assert!(!text_needs_ime_bypass(""));
+        assert!(!text_needs_ime_bypass("打开记事本"));
+        assert!(!text_needs_ime_bypass("hello 世界"));
+        assert!(!text_needs_ime_bypass("12345"));
+    }
+
+    #[test]
+    fn ascii_ime_corruption_detects_han_and_fullwidth_and_dropped_letters() {
+        // Reproduces the exact observed failure: `edge` became pinyin candidate `须敷：`
+        // before the rest of the URL landed in the box.
+        assert!(ascii_input_was_ime_corrupted(
+            "edge://extensions",
+            Some(""),
+            Some("须敷：/extensions")
+        ));
+        // Suffix delta after pre-existing text.
+        assert!(ascii_input_was_ime_corrupted(
+            "edge",
+            Some("prefix "),
+            Some("prefix 须敷")
+        ));
+        // Letters mostly swallowed by cancelled candidate composition.
+        assert!(ascii_input_was_ime_corrupted(
+            "extensions",
+            Some(""),
+            Some("s")
+        ));
+        // Normal ASCII landing must NOT be flagged (with whitespace, punctuation, URLs).
+        assert!(!ascii_input_was_ime_corrupted(
+            "edge://extensions",
+            Some(""),
+            Some("edge://extensions")
+        ));
+        assert!(!ascii_input_was_ime_corrupted(
+            "hello world",
+            Some("say: "),
+            Some("say: hello world")
+        ));
+        // Middle insertion / full replacement with identical ASCII still clean.
+        assert!(!ascii_input_was_ime_corrupted(
+            "path",
+            Some("ab"),
+            Some("apathb")
+        ));
+        // Password-masked fields use bullets, which are expected masking, not Han.
+        assert!(!ascii_input_was_ime_corrupted(
+            "secretpass",
+            Some(""),
+            Some("••••••••••")
+        ));
+        // Unreadable field (None after) is unverifiable, not a failure.
+        assert!(!ascii_input_was_ime_corrupted("edge://x", Some(""), None));
+        // Intentional Chinese input is never checked as IME corruption.
+        assert!(!ascii_input_was_ime_corrupted(
+            "你好",
+            Some(""),
+            Some("你好")
+        ));
     }
 
     #[test]

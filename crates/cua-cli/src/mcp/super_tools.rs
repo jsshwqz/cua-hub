@@ -29,6 +29,7 @@ pub fn super_tool_defs() -> Vec<Value> {
                 "properties": {
                     "target": { "type": "string", "enum": ["desktop", "window", "browser", "screen"], "default": "window" },
                     "window": { "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 1 }] },
+                    "app": { "type": "string", "description": "App selector (alias of window)" },
                     "session_id": { "type": "string", "default": "default" },
                     "include_screenshot": { "type": "boolean", "default": false },
                     "include_related": { "type": "boolean", "default": false },
@@ -262,22 +263,131 @@ pub async fn handle_super_tool(name: &str, args: &Value) -> Option<Value> {
     }
 }
 
-async fn handle_sense(args: &Value) -> Value {
-    let target = args["target"]
+/// Infer `sense` target from explicit `target`, window/app selector, or browser
+/// session. Passing `app` must never silently fall through to `"desktop"` (which
+/// has no UIA tree and returns an empty window).
+fn sense_target_for(args: &Value) -> String {
+    if let Some(t) = args["target"]
         .as_str()
-        .unwrap_or_else(|| {
-            if args.get("window").is_some() {
-                "window"
-            } else if args.get("session_id").is_some() {
-                "browser"
-            } else {
-                "desktop"
-            }
-        })
-        .trim()
-        .to_ascii_lowercase();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return t.to_ascii_lowercase();
+    }
+    if args.get("window").is_some_and(|v| !v.is_null())
+        || args
+            .get("app")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        "window".to_string()
+    } else if args.get("session_id").is_some_and(|v| !v.is_null()) {
+        "browser".to_string()
+    } else {
+        "desktop".to_string()
+    }
+}
 
-    match target.as_str() {
+/// Normalize common caller aliases (`app` -> `window`, `max_depth` -> `depth`,
+/// `baseline_reset` -> `reset_baseline`) and collect unknown parameter names so
+/// typos are surfaced via `warnings` instead of silently ignored.
+fn sense_param_plan(args: &Value) -> (Value, Vec<String>) {
+    let allowed: std::collections::BTreeSet<&str> = [
+        "target",
+        "window",
+        "app",
+        "session_id",
+        "include_screenshot",
+        "include_related",
+        "interactive_only",
+        "container",
+        "filter",
+        "root_ref",
+        "query",
+        "include_minimized",
+        "disable_diffing",
+        "max_nodes",
+        "depth",
+        "max_depth",
+        "baseline_reset",
+        "reset_baseline",
+        "include_text",
+        "mode",
+        "limit",
+        "selector",
+        "urls",
+        "max_edge",
+        "quality",
+        "region",
+        "fps",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut out = json!({});
+    let mut unknown: Vec<String> = Vec::new();
+    if let Some(obj) = args.as_object() {
+        for (k, v) in obj {
+            if allowed.contains(k.as_str()) {
+                out[k] = v.clone();
+            } else {
+                unknown.push(k.clone());
+            }
+        }
+    }
+    unknown.sort();
+
+    if out.get("window").is_none() || out["window"].is_null() {
+        if let Some(app) = out.get("app").and_then(Value::as_str) {
+            if !app.trim().is_empty() {
+                out["window"] = json!(app.trim());
+            }
+        }
+    }
+    // `window_state` resolves `window` (string/int); strip `app` so forwarded args
+    // don't carry redundant selectors.
+    if let Some(m) = out.as_object_mut() {
+        m.remove("app");
+        m.remove("max_depth");
+        m.remove("baseline_reset");
+    }
+    if let Some(d) = args.get("max_depth").and_then(Value::as_u64) {
+        if args.get("depth").is_none() {
+            out["depth"] = json!(d);
+        }
+    }
+    if let Some(b) = args.get("baseline_reset").and_then(Value::as_bool) {
+        if args.get("reset_baseline").is_none() {
+            out["reset_baseline"] = json!(b);
+        }
+    }
+    (out, unknown)
+}
+
+fn attach_sense_warnings(mut res: Value, unknown: &[String]) -> Value {
+    if unknown.is_empty() {
+        return res;
+    }
+    let warnings: Vec<String> = vec![format!(
+        "unknown sense parameter(s) ignored: {}. Valid parameters: target, window, app, session_id, include_screenshot, include_related, interactive_only, container, filter, root_ref, query, include_minimized, disable_diffing, max_nodes, depth (alias max_depth).",
+        unknown.join(", ")
+    )];
+    if let Some(text) = res["content"][0]["text"].as_str().map(str::to_string) {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&text) {
+            if parsed.is_object() {
+                parsed["warnings"] = json!(warnings);
+                res["content"][0]["text"] = json!(parsed.to_string());
+            }
+        }
+    }
+    res
+}
+
+async fn handle_sense(args: &Value) -> Value {
+    let target = sense_target_for(args);
+    let (normalized, unknown) = sense_param_plan(args);
+
+    let res = match target.as_str() {
         "desktop" => {
             let mut win_args = json!({});
             if let Some(q) = args["query"].as_str().or_else(|| args["filter"].as_str()) {
@@ -300,7 +410,7 @@ async fn handle_sense(args: &Value) -> Value {
             }))
         }
         "window" => {
-            let mut forwarded = args.clone();
+            let mut forwarded = normalized.clone();
             if let Some(map) = forwarded.as_object_mut() {
                 map.entry("include_screenshot").or_insert(json!(false));
                 map.entry("include_text").or_insert(json!(true));
@@ -325,17 +435,19 @@ async fn handle_sense(args: &Value) -> Value {
             res
         }
         "browser" => {
-            let mut forwarded = args.clone();
+            let mut forwarded = normalized.clone();
             if let Some(map) = forwarded.as_object_mut() {
                 map.entry("include_screenshot").or_insert(json!(false));
             }
             call_tool_single_inner("browser_state", &forwarded).await
         }
-        "screen" => call_tool_single_inner("capture_screen", args).await,
+        "screen" => call_tool_single_inner("capture_screen", &normalized).await,
         other => tool_err(format!(
             "unknown sense target `{other}` (expected desktop, window, browser, or screen)"
         )),
-    }
+    };
+
+    attach_sense_warnings(res, &unknown)
 }
 
 async fn handle_extract(args: &Value) -> Value {
@@ -845,6 +957,46 @@ mod tests {
             "super schema too large: {} bytes",
             serialized.len()
         );
+    }
+
+    #[test]
+    fn sense_accepts_app_and_flags_unknown_params_instead_of_silently_returning_desktop() {
+        let defs = super_tool_defs();
+        let sense = defs.iter().find(|d| d["name"] == "sense").unwrap();
+        assert!(sense["inputSchema"]["properties"]["app"].is_object());
+
+        // `app` alone must infer target `window`, map to `window` selector, and
+        // route `max_depth` -> `depth` cleanly without unknown warnings.
+        let args = json!({"app": "Notepad", "max_depth": 5, "include_screenshot": false});
+        assert_eq!(sense_target_for(&args), "window");
+        let (norm, unknown) = sense_param_plan(&args);
+        assert!(unknown.is_empty(), "unexpected unknowns: {unknown:?}");
+        assert_eq!(norm["window"], json!("Notepad"));
+        assert_eq!(norm["depth"], json!(5));
+        assert!(norm.get("app").is_none());
+        assert!(norm.get("max_depth").is_none());
+
+        // `window` explicit selector still works and unknown typos are reported.
+        let typo_args = json!({"window": "Edge", "max_dept": 3, "unknown_knob": true});
+        assert_eq!(sense_target_for(&typo_args), "window");
+        let (norm2, unknown2) = sense_param_plan(&typo_args);
+        assert_eq!(
+            unknown2,
+            vec!["max_dept".to_string(), "unknown_knob".to_string()]
+        );
+        assert!(norm2.get("max_dept").is_none());
+        let decorated =
+            attach_sense_warnings(tool_ok(json!({"ok": true, "target": "window"})), &unknown2);
+        let text = decorated["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert!(parsed["warnings"][0]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_dept"));
+
+        // Desktop fallback still preserved when neither window nor app is given.
+        assert_eq!(sense_target_for(&json!({})), "desktop");
     }
 
     #[test]

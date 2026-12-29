@@ -1687,6 +1687,18 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                                 );
                                 map.insert("total_bytes".into(), json!(spill.total_bytes));
                                 map.insert("omitted_lines".into(), json!(spill.omitted_lines));
+                                map.insert(
+                                    "total_interactive".into(),
+                                    json!(spill.total_interactive),
+                                );
+                                map.insert(
+                                    "kept_interactive".into(),
+                                    json!(spill.kept_interactive),
+                                );
+                                map.insert(
+                                    "preview_mode".into(),
+                                    json!("head+tail+priority-controls"),
+                                );
                             }
                         }
                         if let Some(note) = cua_engine_access::unreadable_note(&unreadable) {
@@ -1764,6 +1776,11 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                 "observation_id": observation_id,
                 "window": window_brief(&window),
                 "foreground": window.focused,
+                "dpi_scale": cua_io::dpi_scale(),
+                "coordinate_space": {
+                    "unit": "physical_pixels",
+                    "note": "window rects and accessibility.tree (x,y,w,h) are already physical screen pixels; do NOT multiply by dpi_scale again. Prefer element_index with observation_id over manual x/y math.",
+                },
                 "focused_element": focused.map(|node| json!({
                     "control_type": node.control_type,
                     "name": node.name,
@@ -1866,20 +1883,40 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
             }
             match cua_engine_access::focus_window(window.id) {
                 Ok(()) => {
+                    // Re-query live foreground state and fresh window snapshot:
+                    // the pre-focus `window` still had `focused: false`, which
+                    // produced a self-contradictory response (`foreground: true`
+                    // alongside `window.focused: false`).
+                    let is_fg = cua_engine_access::is_foreground_window(window.id);
+                    let fresh = cua_io::list_windows(None, true)
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|w| w.id == window.id))
+                        .unwrap_or_else(|| window.clone());
+                    let mut brief = window_brief(&fresh);
+                    brief["focused"] = json!(is_fg);
                     let focus_pt = (
-                        window.x + (window.width as i32 / 2),
-                        window.y + (window.height as i32 / 2).min(36),
+                        fresh.x + (fresh.width as i32 / 2),
+                        fresh.y + (fresh.height as i32 / 2).min(36),
                     );
                     cua_io::supervise::notify_uia_action(
-                        &format!("聚焦: {}", window.app),
+                        &format!("聚焦: {}", fresh.app),
                         Some(focus_pt),
                         cua_io::control::RippleKind::UiaInvoke,
                     );
-                    tool_ok(json!({
+                    let mut out = json!({
                         "ok": true,
-                        "foreground": true,
-                        "window": window_brief(&window),
-                    }))
+                        "foreground": is_fg,
+                        "window": brief,
+                        "dpi_scale": cua_io::dpi_scale(),
+                        "coordinate_space": "physical_pixels",
+                    });
+                    if !is_fg {
+                        out["warning"] = json!(format!(
+                            "focus_window returned success but window {} is still NOT the foreground window (Windows foreground lock, an elevated dialog, or another app holds focus). Do not blind-send `key` or `type`; call window_state or click inside the target window first.",
+                            window.id
+                        ));
+                    }
+                    tool_ok(out)
                 }
                 Err(e) => tool_err(json!({
                     "ok": false,
@@ -2517,6 +2554,28 @@ pub(super) async fn handle_desktop_tool(name: &str, args: &Value) -> Value {
                     std::thread::sleep(std::time::Duration::from_millis(80));
                     let after = read_focused_value();
                     let effect = typed_effect(before.as_deref(), after.as_deref());
+                    if cua_io::ascii_input_was_ime_corrupted(
+                        &text,
+                        before.as_deref(),
+                        after.as_deref(),
+                    ) {
+                        return tool_err(json!({
+                            "ok": false,
+                            "error": {
+                                "code": "ime_modified_text",
+                                "message": format!(
+                                    "sent {} ASCII characters but the focused field content was altered by an active IME (effect={}; observed field text: {:?})",
+                                    text.chars().count(),
+                                    effect.as_str(),
+                                    after.as_deref().unwrap_or("<unreadable>")
+                                ),
+                                "expected_text": text,
+                                "observed_field": after,
+                                "hint": "Do NOT blindly re-run type (IME is still open). Use set_value with element_index on the target Edit control (UIA bypasses IME), or clipboard_set then key `ctrl+v` to paste.",
+                                "retry": false
+                            }
+                        }));
+                    }
                     tool_ok(type_note(text.chars().count(), effect, after.as_deref()))
                 }
                 Err(e) => tool_err(e),
