@@ -6,6 +6,14 @@
 
 ## Unreleased
 
+## 0.4.7 — 2026-12-31
+
+> **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本聚焦 Windows 桌面体验细节：彻底治理退出后残留的托盘“幽灵图标”与每次工具执行时闪出的控制台窗口图标（PR #158）。
+
+- **托盘幽灵图标治理（固定 GUID + 退出同步注销 + 启动自清）**：原托盘图标使用系统默认 `IDI_APPLICATION` 图标且只依赖 HUD 循环末尾的 `NIM_DELETE` 注销；由于消息循环不处理通道断开且全局实例位于 `OnceLock` 静态变量中（Rust 进程退出不会 Drop），正常退出与桥接 `kill_on_drop`（`TerminateProcess`）强杀均导致注销代码不执行，日积月累留下大量死图标。现改为固定 `NIF_GUID` 标识，新持锁者 `NIM_ADD` 前先按同 GUID 执行 `NIM_DELETE` 自清历史残留；补齐 `HudCmd::Shutdown`、通道断开/`WM_QUIT` 退出分支、`Drop` 与 `main()` 返回前显式 `shutdown_passive_visual_hud()`（通过 `done_rx` 有界等待最多 600ms，不阻塞卡死退出），确保正常退出前在 HUD 线程真实完成托盘注销与窗口销毁。
+- **工具子进程隐藏控制台窗口（`CREATE_NO_WINDOW`）**：为 `exec` 工具 shell 命令（PowerShell/Cmd/Bash，`cua-io/src/exec.rs`）、浏览器 CDP 辅助的 PowerShell 进程发现与 `taskkill`/`tasklist`（`cua-engine-browser/src/cdp.rs`）以及 Tesseract OCR 子进程（`cua-engine-perception/src/ocr/tesseract.rs`）统一添加 Windows `CREATE_NO_WINDOW`（`0x08000000`）创建标志。每次工具执行不再在无控制台宿主的任务栏上闪出并关闭窗口图标。
+- **零工具清单变化**：延续 `super` 输入法式动态池、`core` 18 与 `all` 60 工具预算，不改变对外工具 schema 契约。
+
 ## 0.4.6 — 2026-12-30
 
 > **分发状态**：本版本通过 GitHub Releases 分发（四平台预编译包与 `SHA256SUMS.txt`）；npm 与 Official MCP Registry 暂保持 `v0.4.1`，待维护者手动同步。本版本将 `super` 档由固定 8 工具升级为“8 常驻门面 + 输入法式自适应动态原子池”（默认 schema 预算 ≤24,000 字符），并配套桥接 `mcp-web-bridge v0.2.0` 动态透传能力（PR #151）。

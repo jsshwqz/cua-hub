@@ -1,8 +1,8 @@
-# cua-hub 完整使用手册 (v0.4.6)
+# cua-hub 完整使用手册 (v0.4.7)
 
 本手册面向开发者与 AI Agent 使用者，覆盖安装与一键自更新、标准跨平台 Skill 挂载、MCP 客户端接入（推荐按需无常驻）、System 1/2 极速浏览器引擎、零模型轨迹微技能编译、桌面原子控制及安全护栏配置。
 
-> **发布状态声明（2026-12-30）**：`v0.4.6` 通过 GitHub Releases 分发，运行 `cua-hub update` 或下载 GitHub Releases 压缩包即可升级。`super` 档升级为 8 常驻门面 + 输入法式自适应原子工具池（默认预算 `CUA_HUB_SUPER_BUDGET_CHARS=24,000`）与 `_next_tools` 实时联想，支持 `skill(discover/recommend/invoke/evolve)` 动态检索与自进化。npm 与 Official MCP Registry 当前仍提供 `v0.4.1`，待手动同步后更新。
+> **发布状态声明（2026-12-31）**：`v0.4.7` 通过 GitHub Releases 分发，运行 `cua-hub update` 或下载 GitHub Releases 压缩包即可升级。本版本修复 Windows 托盘退出后残留幽灵图标（固定 GUID 启动自清 + 正常退出同步注销）与工具执行时控制台子进程闪出任务栏窗口（统一加 `CREATE_NO_WINDOW`）的问题，延续 `super` 输入法式动态工具池。npm 与 Official MCP Registry 当前仍提供 `v0.4.1`，待手动同步后更新。
 
 ---
 
@@ -24,9 +24,9 @@
 
 前往 [Releases 页面](https://github.com/jsshwqz/cua-hub/releases/latest) 下载对应平台压缩包并加入系统 `PATH`：
 
-- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.4.6.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
-- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.4.6.tar.gz` → `tar -xzf cua-hub-linux-x64-0.4.6.tar.gz && sudo mv cua-hub /usr/local/bin/`
-- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.4.6.tar.gz` 或 `cua-hub-macos-x64-0.4.6.tar.gz`
+- **Windows (`x86_64`)**：`cua-hub-windows-x64-0.4.7.zip` → 解压到如 `D:\Tools\cua-hub\` 并把目录加入 `PATH`
+- **Linux (`x86_64`)**：`cua-hub-linux-x64-0.4.7.tar.gz` → `tar -xzf cua-hub-linux-x64-0.4.7.tar.gz && sudo mv cua-hub /usr/local/bin/`
+- **macOS (`Apple Silicon / Intel`)**：`cua-hub-macos-arm64-0.4.7.tar.gz` 或 `cua-hub-macos-x64-0.4.7.tar.gz`
 
 ### 一键本地自更新与标准 Skill 同步 (`update`)
 
