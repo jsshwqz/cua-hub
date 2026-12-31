@@ -109,11 +109,11 @@ mod imp {
     };
     use crate::control::{self, VisualMode};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use windows::core::PCWSTR;
+    use windows::core::{GUID, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
         POINT, WPARAM,
@@ -127,8 +127,8 @@ mod imp {
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -139,12 +139,14 @@ mod imp {
         IDI_APPLICATION, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
         PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_HOTKEY, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+        WM_HOTKEY, WM_LBUTTONUP, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 42;
     const TRAY_UID: u32 = 1;
+    // Fixed identity so a dead process's orphaned icon can be deleted on next startup.
+    const TRAY_ICON_GUID: GUID = GUID::from_u128(0x6c74678b8d424a91b7c3e5d20f1a9042u128);
     const HK_VISUAL_CYCLE: i32 = 77;
     const ACTIVE_BORDER_HOLD_MS: u64 = 3100;
 
@@ -159,6 +161,7 @@ mod imp {
         Pulse(AmbientPhase),
         RefreshMode,
         HideBorder,
+        Shutdown,
     }
 
     struct EdgeShared {
@@ -168,6 +171,7 @@ mod imp {
     pub struct WindowsAmbientHud {
         tx: Sender<HudCmd>,
         alive: Arc<AtomicBool>,
+        done_rx: Arc<Mutex<Receiver<()>>>,
     }
 
     impl WindowsAmbientHud {
@@ -176,14 +180,19 @@ mod imp {
             let alive = Arc::new(AtomicBool::new(true));
             let alive_clone = alive.clone();
             let (init_tx, init_rx) = channel::<bool>();
+            let (done_tx, done_rx) = channel::<()>();
 
             std::thread::Builder::new()
                 .name("cua-ambient-hud".into())
-                .spawn(move || run_hud_loop(rx, init_tx, alive_clone))
+                .spawn(move || run_hud_loop(rx, init_tx, done_tx, alive_clone))
                 .ok()?;
 
             match init_rx.recv_timeout(Duration::from_millis(800)) {
-                Ok(true) => Some(Self { tx, alive }),
+                Ok(true) => Some(Self {
+                    tx,
+                    alive,
+                    done_rx: Arc::new(Mutex::new(done_rx)),
+                }),
                 _ => None,
             }
         }
@@ -205,6 +214,24 @@ mod imp {
                 let _ = self.tx.send(HudCmd::HideBorder);
             }
         }
+
+        /// Send `HudCmd::Shutdown` and wait (bounded) until the HUD thread has called
+        /// `Shell_NotifyIconW(NIM_DELETE)` so no ghost tray icon survives process exit.
+        pub fn shutdown(&self) {
+            if !self.alive.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = self.tx.send(HudCmd::Shutdown);
+            if let Ok(rx) = self.done_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_millis(600));
+            }
+        }
+    }
+
+    impl Drop for WindowsAmbientHud {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
     }
 
     fn write_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
@@ -219,8 +246,9 @@ mod imp {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TRAY_UID,
-            uFlags: NIF_MESSAGE | NIF_TIP,
+            uFlags: NIF_MESSAGE | NIF_TIP | NIF_GUID,
             uCallbackMessage: WM_TRAYICON,
+            guidItem: TRAY_ICON_GUID,
             ..Default::default()
         };
         if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
@@ -238,7 +266,12 @@ mod imp {
         nid
     }
 
-    fn run_hud_loop(rx: Receiver<HudCmd>, init_tx: Sender<bool>, alive: Arc<AtomicBool>) {
+    fn run_hud_loop(
+        rx: Receiver<HudCmd>,
+        init_tx: Sender<bool>,
+        done_tx: Sender<()>,
+        alive: Arc<AtomicBool>,
+    ) {
         let shared = Arc::new(Mutex::new(EdgeShared {
             color_bgr: phase_bgr_color(AmbientPhase::Active),
         }));
@@ -300,6 +333,10 @@ mod imp {
             if let Ok(h_mutex) = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) {
                 if GetLastError() != ERROR_ALREADY_EXISTS {
                     tray_mutex = Some(h_mutex);
+                    // Purge any stale icon left by a previous owner that died before
+                    // running NIM_DELETE (e.g. TerminateProcess via kill_on_drop).
+                    let stale_nid = make_nid(host_hwnd);
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &stale_nid);
                     let nid = make_nid(host_hwnd);
                     tray_added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
                     hotkey_registered = RegisterHotKey(
@@ -362,7 +399,10 @@ mod imp {
 
             'pump: loop {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == WM_CLOSE || msg.message == WM_DESTROY {
+                    if msg.message == WM_CLOSE
+                        || msg.message == WM_DESTROY
+                        || msg.message == WM_QUIT
+                    {
                         break 'pump;
                     }
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HK_VISUAL_CYCLE {
@@ -380,9 +420,14 @@ mod imp {
                     DispatchMessageW(&msg);
                 }
 
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        HudCmd::Pulse(new_phase) => {
+                let mut channel_done = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(HudCmd::Shutdown) => {
+                            channel_done = true;
+                            break;
+                        }
+                        Ok(HudCmd::Pulse(new_phase)) => {
                             phase = new_phase;
                             last_pulse = Some(Instant::now());
                             if let Ok(mut s) = shared.lock() {
@@ -392,16 +437,24 @@ mod imp {
                                 let _ = InvalidateRect(Some(eh), None, false);
                             }
                         }
-                        HudCmd::RefreshMode => {
+                        Ok(HudCmd::RefreshMode) => {
                             if tray_added {
                                 let updated = make_nid(host_hwnd);
                                 let _ = Shell_NotifyIconW(NIM_MODIFY, &updated);
                             }
                         }
-                        HudCmd::HideBorder => {
+                        Ok(HudCmd::HideBorder) => {
                             last_pulse = None;
                         }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            channel_done = true;
+                            break;
+                        }
                     }
+                }
+                if channel_done {
+                    break 'pump;
                 }
 
                 // Auto-elevate border phase while demo recording is active.
@@ -473,6 +526,7 @@ mod imp {
                 let _ = DestroyWindow(eh);
             }
             let _ = DestroyWindow(host_hwnd);
+            let _ = done_tx.send(());
             alive.store(false, Ordering::SeqCst);
         }
     }

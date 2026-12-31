@@ -13,6 +13,18 @@ use image::{ImageEncoder, RgbImage};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+fn tesseract_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("tesseract");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Default recognition languages for the CLI backend (`-l` value).
 pub const DEFAULT_LANGUAGES: &str = "eng";
 
@@ -29,7 +41,7 @@ impl TesseractCli {
     }
 
     pub fn with_languages(languages: &str) -> Result<Self, OcrError> {
-        let probe = Command::new("tesseract")
+        let probe = tesseract_command()
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -60,7 +72,7 @@ impl OcrBackend for TesseractCli {
             .write_image(image.as_raw(), w, h, image::ExtendedColorType::Rgb8)
             .map_err(|e| OcrError::Backend(format!("png encode failed: {e}")))?;
 
-        let mut child = Command::new("tesseract")
+        let mut child = tesseract_command()
             .arg("stdin")
             .arg("stdout")
             .arg("-l")

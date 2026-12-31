@@ -441,7 +441,7 @@ fn pids_using_profile(profile_dir: &Path) -> Vec<u32> {
              Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{literal}') }} | \
              ForEach-Object {{ $_.ProcessId }}"
         );
-        let out = Command::new("powershell")
+        let out = hidden_console_command("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -492,11 +492,24 @@ fn pids_using_profile(profile_dir: &Path) -> Vec<u32> {
     found
 }
 
+#[cfg(windows)]
+fn hidden_console_command(bin: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Force a process we do not own to exit.
 fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = hidden_console_command("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -672,7 +685,7 @@ fn fresh_profile_dir() -> Result<PathBuf> {
 fn process_is_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        let Ok(out) = Command::new("tasklist")
+        let Ok(out) = hidden_console_command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output()
         else {

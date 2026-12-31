@@ -108,6 +108,12 @@ fn build(command: &str, shell: ShellKind) -> Command {
         }
     };
     cmd.env("TERM", "dumb");
+    #[cfg(windows)]
+    {
+        // Never flash a console window on the taskbar for tool subprocesses.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 

@@ -127,6 +127,19 @@ pub fn init_passive_visual_hud() {
     }
 }
 
+/// Synchronously remove the passive system tray icon before process exit.
+/// Bounded wait so a stuck HUD thread can never hang shutdown.
+pub fn shutdown_passive_visual_hud() {
+    #[cfg(windows)]
+    {
+        if let Some(hud) = passive_hud() {
+            if let Some(ref ambient) = hud.ambient {
+                ambient.shutdown();
+            }
+        }
+    }
+}
+
 fn remember_virtual_xy(x: i32, y: i32) {
     LAST_VIRTUAL_X.store(x, Ordering::Relaxed);
     LAST_VIRTUAL_Y.store(y, Ordering::Relaxed);
