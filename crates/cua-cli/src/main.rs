@@ -680,6 +680,14 @@ fn log_show_target() -> bool {
 }
 
 fn main() -> Result<()> {
+    let result = run_main();
+    // Ensure NIM_DELETE runs on normal exit instead of relying on Drop of a
+    // `OnceLock` static (which Rust never drops on process exit).
+    cua_io::supervise::shutdown_passive_visual_hud();
+    result
+}
+
+fn run_main() -> Result<()> {
     // One physical-pixel coordinate space for capture, accessibility and input.
     cua_io::make_dpi_aware();
     tracing_subscriber::fmt()
